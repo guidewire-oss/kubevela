@@ -82,6 +82,24 @@ const (
 	reasonProbeSucceeded     = "ProbeSucceeded"
 	reasonDiscoveryFailed    = "DiscoveryFailed"
 	reasonDiscoveryOK        = "DiscoveryOK"
+
+	// A provider spoke's credential is resolved by cluster-gateway, not here, so
+	// CredentialValid is reported from the probe: ProviderResolved when a request went
+	// through, ProviderPending until the first probe has an answer.
+	reasonProviderResolved = "ProviderResolved"
+	reasonProviderPending  = "ProviderPending"
+)
+
+// Reasons cluster-gateway gives when it cannot get a credential for a provider spoke. It
+// returns one of them as details.causes[].reason on the proxied response, and the probe
+// copies it onto CredentialValid=False. The strings are a contract with cluster-gateway.
+const (
+	reasonFeatureDisabled       = "FeatureDisabled"
+	reasonProviderNotRegistered = "ProviderNotRegistered"
+	reasonProviderIncompatible  = "ProviderIncompatible"
+	reasonProviderUnavailable   = "ProviderUnavailable"
+	reasonAccessDenied          = "AccessDenied"
+	reasonConfigInvalid         = "ConfigInvalid"
 )
 
 // Reconcile brings one SpokeCluster's status in line with the spoke's live state.
@@ -142,7 +160,34 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 	// The Connected *condition* must move to Unknown as well. status.connection alone left
 	// kubectl describe showing Connected=True "spoke answered the authenticated probe" after a
 	// credential or registration failure.
-	provider, err := r.Providers.For(sc.Spec.Credential.Type)
+	//
+	// A provider spoke (type provider, or the typed aws arm, which is treated as provider
+	// "aws" without touching the stored object) has nothing to materialize: the gateway
+	// Secret names the provider and cluster-gateway resolves the credential on request.
+	//
+	// The credential is read through its effective form, so the typed arms and the
+	// generic spelling take the same path: provider "kubeconfig" is materialized here
+	// exactly like the typed kubeconfig arm, and every other provider goes to
+	// cluster-gateway.
+	effective, err := credential.EffectiveCredential(sc.Spec.Credential)
+	if err != nil {
+		// Validate above already refuses everything EffectiveCredential does, so this is
+		// a backstop that keeps a malformed config from being written to the Secret.
+		setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonSpecInvalid, err.Error())
+		markConnectionUnobserved(status, reasonSpecInvalid, err.Error())
+		return r.finish(ctx, sc, status, probeInterval(sc), nil)
+	}
+	if effective != nil && effective.Ref != nil {
+		return r.reconcileProviderConnect(ctx, sc, status, effective.Ref)
+	}
+
+	// The registry is keyed by credential type. The built-in kubeconfig provider is
+	// registered under the kubeconfig type, whichever spelling the object uses.
+	registryKey := sc.Spec.Credential.Type
+	if effective.IsBuiltinKubeconfig() {
+		registryKey = v1beta1.CredentialTypeKubeconfig
+	}
+	provider, err := r.Providers.For(registryKey)
 	if err != nil {
 		setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonNoProvider, err.Error())
 		markConnectionUnobserved(status, reasonNoProvider, err.Error())
@@ -150,12 +195,11 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 	}
 
 	// A credential still well short of its refresh deadline is reused rather than
-	// re-derived. Every Materialize on the aws arm is an sts:AssumeRole plus an
-	// eks:DescribeCluster, so an uncached loop spends two AWS calls per spoke per probe
-	// interval to rebuild an endpoint and CA fixed for the cluster's lifetime and a token
-	// good for another twelve minutes. It also rewrote the gateway Secret every pass,
-	// because a freshly presigned token never repeats byte for byte, making every pass a
-	// real etcd write.
+	// re-derived. Only the kubeconfig path reaches this point, so a Materialize is a read
+	// of the source Secret, a parse of the kubeconfig and a DNS check of its endpoint.
+	// Reusing the result spares that work on every probe interval for a credential whose
+	// expiry is known (a JWT with exp, or a client certificate) and whose source Secret is
+	// watched, so a change to it is seen at once anyway.
 	//
 	// The margin is one probe interval, so anything served here stays valid past the next
 	// scheduled pass rather than merely valid now; see nextRequeue and the probe-failure
@@ -165,8 +209,7 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 	if !cached {
 		materialized, err = provider.Materialize(ctx, r.secretReader(), sc)
 		// Counted here and not on the cache-hit path: the counter measures real provider
-		// work (an sts:AssumeRole plus an eks:DescribeCluster on the aws arm), not
-		// reconcile passes.
+		// work (a read and parse of the source kubeconfig Secret), not reconcile passes.
 		observeCredentialRefresh(sc, err)
 		if err != nil {
 			r.credentials.Invalidate(client.ObjectKeyFromObject(sc))
@@ -210,15 +253,9 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 
 	outcome, err := r.register(ctx, sc, materialized)
 	if err != nil {
-		setCondition(status, v1beta1.SpokeClusterConditionRegistered, metav1.ConditionFalse, reasonRegisterFailed, err.Error())
-		markConnectionUnobserved(status, reasonRegisterFailed, err.Error())
-		return r.finish(ctx, sc, status, 0, err)
+		return r.finishRegisterFailed(ctx, sc, status, err)
 	}
-	// Emitted from the pass that did the write rather than from finish: this is an event
-	// about the Secret, not about a status transition, and it has no condition to compare.
-	r.emitGatewaySecretEvent(sc, outcome)
-	setCondition(status, v1beta1.SpokeClusterConditionRegistered, metav1.ConditionTrue, reasonSecretMaterialized,
-		"gateway secret is up to date")
+	r.markRegistered(sc, status, outcome)
 
 	latency, probeErr := r.probeSpoke(ctx, sc)
 	probedAt := metav1.Now()
@@ -233,18 +270,17 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 		klog.InfoS("Spoke probe failed", "spokecluster", klog.KObj(sc), "endpoint", materialized.Endpoint,
 			"timeout", probeTimeout(sc), "err", probeErr)
 		// A 401 is the only probe outcome carrying credential information: the spoke read
-		// the token and rejected it. Drop the cached copy so the next pass remints rather
-		// than serving the same rejected credential until its refresh deadline, which an
-		// out-of-band revocation (role deleted, trust policy narrowed, access entry
-		// removed) would otherwise stretch to the full reuse window.
+		// the token and rejected it. Drop the cached copy so the next pass re-reads the
+		// source Secret rather than serving the same rejected credential until its refresh
+		// deadline, which an out-of-band revocation (ServiceAccount or token deleted on
+		// the spoke, certificate revoked) would otherwise stretch to the full reuse window.
 		//
 		// Deliberately not any other failure. A 403 means the token authenticated and RBAC
-		// refused it, so reminting cannot help. A timeout, a gateway 5xx, a refused
-		// connection or a TLS error never tested the credential at all, and evicting on
-		// those would turn a regional outage into a synchronized AssumeRole burst against
-		// an account-wide STS quota exactly when it can least absorb one.
+		// refused it, so re-reading cannot help. A timeout, a gateway 5xx, a refused
+		// connection or a TLS error never tested the credential at all, so there is
+		// nothing to learn from reading it again.
 		//
-		// A permanently rejected credential therefore remints once per probe interval,
+		// A permanently rejected credential is therefore re-read once per probe interval,
 		// which is what this controller did on every pass before the cache existed.
 		if apierrors.IsUnauthorized(probeErr) {
 			r.credentials.Invalidate(client.ObjectKeyFromObject(sc))
@@ -252,7 +288,7 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 		// Deliberately no error: an unreachable spoke is state to report, not a controller
 		// fault to back off on. The plain probe interval also skips the refresh cap, so a
 		// disconnected spoke with an expiring credential can idle up to one interval past
-		// expiry; harmless, because the next pass remints before probing.
+		// expiry; harmless, because the next pass re-reads the source before probing.
 		return r.finish(ctx, sc, status, probeInterval(sc), nil)
 	}
 	// The measured latency belongs in clusterInfo.latencyMillis, not in this message: a
@@ -272,8 +308,8 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 		setCondition(status, v1beta1.SpokeClusterConditionInfoSynced, metav1.ConditionFalse, reasonDiscoveryFailed, discoverErr.Error())
 		// Discovery runs authenticated API reads. A 401 here means the credential was
 		// rejected after the probe succeeded (or the probe path was somehow still
-		// anonymous). Drop the cache so the next pass remints; leave 403 alone, because
-		// reminting cannot fix missing get/list RBAC on nodes or version.
+		// anonymous). Drop the cache so the next pass re-reads the source; leave 403
+		// alone, because a re-read cannot fix missing get/list RBAC on nodes or version.
 		if apierrors.IsUnauthorized(discoverErr) {
 			r.credentials.Invalidate(client.ObjectKeyFromObject(sc))
 		}
@@ -290,6 +326,121 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 	}
 
 	return r.finish(ctx, sc, status, nextRequeue(sc, materialized), nil)
+}
+
+// reconcileProviderConnect is the connect sequence for a provider spoke: register, probe,
+// discover. It has no credential step. Nothing is materialized, nothing is cached and
+// nothing is refreshed here, because the credential never reaches this process:
+// cluster-gateway asks the provider for it when it proxies a request.
+//
+// CredentialValid is therefore an observation made through the probe rather than a fact
+// established before it:
+//
+//   - the probe went through: True, ProviderResolved.
+//   - cluster-gateway refused to proxy and named a cause: False, with that cause as the
+//     reason (one of the six provider reasons) and the provider's message.
+//   - the probe failed for any other reason: the credential was not what failed, or
+//     nothing says so. A previous True is left alone; a previous provider failure is not
+//     kept, because it describes a refusal that did not just happen.
+func (r *Reconciler) reconcileProviderConnect(ctx context.Context, sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus, ref *credential.ProviderRef) (ctrl.Result, error) {
+	// A spoke that was a kubeconfig spoke a moment ago may still have a credential cached
+	// under the same key. It must not outlive the switch.
+	r.credentials.Invalidate(client.ObjectKeyFromObject(sc))
+
+	outcome, err := r.registerProvider(ctx, sc, ref)
+	if err != nil {
+		return r.finishRegisterFailed(ctx, sc, status, err)
+	}
+	r.markRegistered(sc, status, outcome)
+
+	pending := fmt.Sprintf("provider %q resolves the credential when cluster-gateway proxies a request; waiting for the first probe", ref.Name)
+	current := meta.FindStatusCondition(status.Conditions, v1beta1.SpokeClusterConditionCredentialValid)
+	if current == nil || !isProviderCredentialReason(current.Reason) {
+		// Nothing yet, or a condition left by another credential type (Materialized,
+		// MaterializeFailed, SpecInvalid): neither says anything about this provider.
+		setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionUnknown, reasonProviderPending, pending)
+	}
+
+	endpointHint := fmt.Sprintf("the endpoint provider %q resolves", ref.Name)
+	latency, probeErr := r.probeSpoke(ctx, sc)
+	probedAt := metav1.Now()
+	status.LastProbeTime = &probedAt
+	if probeErr != nil {
+		status.Connection = v1beta1.ConnectionStateDisconnected
+		if reason, message, ok := providerFailureCause(probeErr); ok {
+			// Not describeProbeFailure: it would read the 503 or 403 that carries the cause
+			// as an unreachable spoke or as missing RBAC on the spoke, and neither is true.
+			// The request never left cluster-gateway.
+			setCondition(status, v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonProbeFailed,
+				fmt.Sprintf("spoke %q was not probed: cluster-gateway could not get a credential from provider %q (%s): %s",
+					sc.Name, ref.Name, reason, message))
+			setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reason,
+				fmt.Sprintf("provider %q: %s", ref.Name, message))
+			klog.InfoS("Provider could not resolve a credential for the spoke", "spokecluster", klog.KObj(sc),
+				"provider", ref.Name, "reason", reason, "message", message)
+		} else {
+			setCondition(status, v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonProbeFailed,
+				describeProbeFailure(sc, endpointHint, probeErr))
+			if cond := meta.FindStatusCondition(status.Conditions, v1beta1.SpokeClusterConditionCredentialValid); cond != nil && cond.Status == metav1.ConditionFalse {
+				setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionUnknown, reasonProviderPending,
+					fmt.Sprintf("provider %q: the last probe failed without a credential cause; see the Connected condition", ref.Name))
+			}
+			klog.InfoS("Spoke probe failed", "spokecluster", klog.KObj(sc), "provider", ref.Name,
+				"timeout", probeTimeout(sc), "err", probeErr)
+		}
+		// No error, for the reason given on the kubeconfig path: an unreachable spoke, or
+		// a provider that refuses, is state to report and not a controller fault.
+		return r.finish(ctx, sc, status, probeInterval(sc), nil)
+	}
+	setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionTrue, reasonProviderResolved,
+		fmt.Sprintf("provider %q resolved a credential that the spoke accepted", ref.Name))
+	setCondition(status, v1beta1.SpokeClusterConditionConnected, metav1.ConditionTrue, reasonProbeSucceeded,
+		"spoke answered the authenticated probe")
+	status.Connection = v1beta1.ConnectionStateConnected
+	observeProbeLatency(sc, latency)
+
+	// nil Materialized: the endpoint and the region are not known in this process.
+	// discover takes the endpoint from the ClusterGateway object and the region from the
+	// node labels instead.
+	info, discoverErr := r.discoverSpoke(ctx, sc, nil, latency)
+	if discoverErr != nil {
+		setCondition(status, v1beta1.SpokeClusterConditionInfoSynced, metav1.ConditionFalse, reasonDiscoveryFailed, discoverErr.Error())
+	} else {
+		syncedAt := metav1.Now()
+		info.LastSyncedTime = &syncedAt
+		setCondition(status, v1beta1.SpokeClusterConditionInfoSynced, metav1.ConditionTrue, reasonDiscoveryOK,
+			"cluster inventory refreshed")
+		status.ClusterInfo = info
+		observeInventory(sc, info)
+	}
+
+	return r.finish(ctx, sc, status, probeInterval(sc), nil)
+}
+
+// isProviderCredentialReason reports whether a CredentialValid reason was set by the
+// provider path, as opposed to left behind by the kubeconfig path or by validation.
+func isProviderCredentialReason(reason string) bool {
+	switch reason {
+	case reasonProviderResolved, reasonProviderPending:
+		return true
+	}
+	return isProviderFailureReason(reason)
+}
+
+// finishRegisterFailed ends a pass whose gateway Secret write failed.
+func (r *Reconciler) finishRegisterFailed(ctx context.Context, sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus, err error) (ctrl.Result, error) {
+	setCondition(status, v1beta1.SpokeClusterConditionRegistered, metav1.ConditionFalse, reasonRegisterFailed, err.Error())
+	markConnectionUnobserved(status, reasonRegisterFailed, err.Error())
+	return r.finish(ctx, sc, status, 0, err)
+}
+
+// markRegistered records a successful gateway Secret write. The event is emitted from the
+// pass that did the write rather than from finish: it is about the Secret, not about a
+// status transition, and it has no condition to compare.
+func (r *Reconciler) markRegistered(sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus, outcome registerOutcome) {
+	r.emitGatewaySecretEvent(sc, outcome)
+	setCondition(status, v1beta1.SpokeClusterConditionRegistered, metav1.ConditionTrue, reasonSecretMaterialized,
+		"gateway secret is up to date")
 }
 
 // probeSpoke dispatches to the probe seam when a test set one, and to the real probe
@@ -434,9 +585,10 @@ func probeInterval(sc *v1beta1.SpokeCluster) time.Duration {
 }
 
 // nextRequeue is the probe interval, capped by the credential's own refresh deadline. That
-// cap is what keeps an AWS spoke reconciling before its minted token expires, rather than
-// on whatever cadence someone chose for probing. A static kubeconfig spoke reports a zero
-// NextRefresh and so just follows the probe interval.
+// cap is what gets a kubeconfig whose credential has a known expiry (a JWT with exp, or a
+// client certificate) re-read before that expiry, rather than on whatever cadence someone
+// chose for probing. An opaque token reports a zero NextRefresh and so just follows the
+// probe interval, as does a provider spoke, whose credential never reaches this process.
 //
 // The result can be zero or negative when the deadline has already passed; finish applies
 // the floor.
@@ -511,23 +663,21 @@ func Setup(mgr ctrl.Manager, args oamctrl.Args, credentialCacheTTL time.Duration
 		return nil
 	}
 	// The TTL is a ceiling, never an extension: an entry is served until the earlier of it
-	// and the credential's own refresh deadline, so a value above the default cannot make
-	// any credential live longer than its provider allows today. It does disarm the
-	// backstop that stops a provider reporting an implausible deadline from pinning a
-	// credential in memory, which is worth saying out loud rather than leaving to be
-	// discovered when the azure or gcp arms start reporting deadlines of their own.
+	// and the credential's own refresh deadline, so no value can make a credential outlive
+	// its expiry. What a larger value gives up is the backstop: the TTL bounds how long a
+	// missed source-Secret event can leave a rotated kubeconfig unread, and a client
+	// certificate valid for a year has no nearer deadline of its own.
 	switch {
 	case credentialCacheTTL <= 0:
-		klog.InfoS("Spoke credential caching is disabled; every reconcile will re-derive its credential, "+
-			"which for aws spokes is an sts:AssumeRole and an eks:DescribeCluster per spoke per probe interval",
+		klog.InfoS("Spoke credential caching is disabled; every reconcile will re-read and parse the "+
+			"source kubeconfig Secret of each kubeconfig spoke",
 			"credentialCacheTTL", credentialCacheTTL)
 	case credentialCacheTTL > DefaultCredentialCacheTTL:
-		// The chart refuses to render above the default, so reaching this means the flag was
-		// set directly. Log rather than fail: the value is inert while every provider reports
-		// a nearer deadline of its own, and refusing to start would be a harsh response to a
-		// setting that changes nothing today.
-		klog.InfoS("Spoke credential cache TTL is above the default, weakening the ceiling on how long a "+
-			"credential may be reused if a provider ever reports an implausibly distant refresh deadline",
+		// Allowed, and it takes effect for a credential with a distant expiry such as a
+		// long-lived client certificate. Logged because it lengthens the window described
+		// above.
+		klog.InfoS("Spoke credential cache TTL is above the default; a kubeconfig credential with a distant "+
+			"expiry may be reused for this long if a change to its source Secret is ever missed",
 			"credentialCacheTTL", credentialCacheTTL, "default", DefaultCredentialCacheTTL)
 	default:
 		klog.V(1).InfoS("Spoke credential cache enabled", "credentialCacheTTL", credentialCacheTTL)

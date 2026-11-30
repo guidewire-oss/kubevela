@@ -719,6 +719,28 @@ var _ = Describe("vela cluster spokes create", func() {
 		Expect(spokeUsesKubeconfigSecret(sc, "demo-kubeconfig")).To(BeTrue())
 		Expect(spokeUsesKubeconfigSecret(sc, "other-kubeconfig")).To(BeFalse())
 		Expect(spokeUsesKubeconfigSecret(nil, "demo-kubeconfig")).To(BeFalse())
+
+		// The generic spelling names the same Secret through provider "kubeconfig".
+		generic := newSpokeCluster("demo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeProvider)
+		generic.Spec.Credential.Provider = &v1beta1.ProviderCredential{
+			Name:   "kubeconfig",
+			Config: runtime.RawExtension{Raw: []byte(`{"secretRef":{"name":"demo-kubeconfig"}}`)},
+		}
+		Expect(spokeUsesKubeconfigSecret(generic, "demo-kubeconfig")).To(BeTrue())
+		Expect(spokeUsesKubeconfigSecret(generic, "other-kubeconfig")).To(BeFalse())
+		// A cluster-gateway provider has no kubeconfig Secret, whatever its config says.
+		generic.Spec.Credential.Provider.Name = "aws"
+		Expect(spokeUsesKubeconfigSecret(generic, "demo-kubeconfig")).To(BeFalse())
+	})
+
+	It("shows the provider name as the auth of a generic spoke", func() {
+		for name, want := range map[string]string{"kubeconfig": "kubeconfig", "aws": "aws", "test": "test"} {
+			sc := newSpokeCluster("demo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeProvider)
+			sc.Spec.Credential.Provider = &v1beta1.ProviderCredential{Name: name, Config: runtime.RawExtension{Raw: []byte(`{}`)}}
+			var buf bytes.Buffer
+			printSpokeCluster(sc, &buf)
+			Expect(buf.String()).To(ContainSubstring("Auth:       " + want + "\n"))
+		}
 	})
 
 	It("rejects an unknown deletion policy", func() {

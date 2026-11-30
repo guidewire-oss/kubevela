@@ -178,9 +178,14 @@ spec:
 #         -> "credential requires TLS server name X, but cluster-gateway always
 #            verifies against the endpoint host Y"
 #
-#    c. kubeconfig with an exec plugin (aws eks get-token, gke-gcloud-auth-plugin)
-#         -> "has no embedded token or client cert/key; exec and file-path
-#            credentials are not supported for connect"
+#    c. kubeconfig with an exec plugin (aws eks get-token, gke-gcloud-auth-plugin),
+#       also when the user has an embedded token or certificate next to it
+#         -> "uses the exec credential helper "aws"; exec credentials are not
+#            supported for connect; use credential type "provider" with provider
+#            "aws" instead"
+#       and a kubeconfig with a pasted EKS token (prefix k8s-aws-v1.)
+#         -> "carries an EKS token ..., which expires in minutes and cannot be
+#            renewed from a kubeconfig"
 #
 #    d. a SpokeCluster whose name collides with a gateway Secret written by
 #       `vela cluster join` (no owner annotation)

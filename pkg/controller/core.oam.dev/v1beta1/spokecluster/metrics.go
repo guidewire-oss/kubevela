@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
+	"github.com/oam-dev/kubevela/pkg/spokecluster/credential"
 )
 
 // Every family is labelled by the SpokeCluster it describes. A fleet-wide gauge that
@@ -141,8 +142,9 @@ func observeProbeLatency(sc *v1beta1.SpokeCluster, latency time.Duration) {
 	spokeProbeLatency.With(spokeMetricLabels(sc)).Observe(latency.Seconds())
 }
 
-// observeCredentialRefresh counts one real Materialize call, which for the aws arm is an
-// sts:AssumeRole plus an eks:DescribeCluster. Cache hits never reach here, which is what
+// observeCredentialRefresh counts one real Materialize call: a read and parse of a
+// kubeconfig spoke's source Secret. Provider spokes are not counted, because their
+// credential is resolved by cluster-gateway. Cache hits never reach here, which is what
 // makes the counter a measure of provider work rather than of reconcile passes.
 //
 // A materialize failure counts as error. An endpoint revalidation failure on a cache hit
@@ -153,7 +155,7 @@ func observeCredentialRefresh(sc *v1beta1.SpokeCluster, err error) {
 	if err != nil {
 		result = metricResultError
 	}
-	spokeCredentialRefresh.WithLabelValues(sc.Namespace, sc.Name, string(sc.Spec.Credential.Type), result).Inc()
+	spokeCredentialRefresh.WithLabelValues(sc.Namespace, sc.Name, credential.EffectiveProviderName(sc.Spec.Credential), result).Inc()
 }
 
 // forgetSpokeMetrics drops every series belonging to one SpokeCluster.

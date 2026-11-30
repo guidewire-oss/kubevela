@@ -85,37 +85,20 @@ var _ = It("DefaultRegistryKeyedByType", func() {
 	}
 })
 
-var _ = It("DefaultRegistryHasAllArms", func() {
+var _ = It("DefaultRegistryHasOnlyKubeconfig", func() {
 	t := GinkgoT()
-	// All four credential arms are registered so lookups never fall through to a
-	// generic "no provider" error.
+	// Cloud identities are resolved by credential providers behind
+	// cluster-gateway, so no cloud arm is registered in this process.
 	reg := DefaultRegistry()
+	_, err := reg.For(v1beta1.CredentialTypeKubeconfig)
+	require.NoError(t, err)
 	for _, ct := range []v1beta1.CredentialType{
-		v1beta1.CredentialTypeKubeconfig,
 		v1beta1.CredentialTypeAWS,
 		v1beta1.CredentialTypeAzure,
 		v1beta1.CredentialTypeGCP,
+		v1beta1.CredentialTypeProvider,
 	} {
 		_, err := reg.For(ct)
-		require.NoError(t, err, "credential type %q should be registered", ct)
-	}
-})
-
-var _ = It("StubProvidersNotImplemented", func() {
-	t := GinkgoT()
-	// The azure and gcp arms are registered stubs: they materialize to an
-	// arm-specific not-implemented error, not a partial result. When they are
-	// implemented, these assertions flip and signal the tests to update.
-	sc := &v1beta1.SpokeCluster{}
-	for name, p := range map[string]Provider{
-		"azure": NewAzureProvider(),
-		"gcp":   NewGCPProvider(),
-	} {
-		By(name, func() {
-			m, err := p.Materialize(context.Background(), nil, sc)
-			require.Nil(t, m)
-			require.Error(t, err)
-			require.Contains(t, err.Error(), "not implemented")
-		})
+		require.Error(t, err, "credential type %q must not be materialized in-tree", ct)
 	}
 })

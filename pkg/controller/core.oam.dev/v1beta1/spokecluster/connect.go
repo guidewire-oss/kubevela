@@ -18,9 +18,12 @@ limitations under the License.
 // credential through the registered providers, upserts the cluster-gateway Secret that
 // makes the spoke reachable, probes it, and tears the registration down on delete.
 //
-// The Secret this package writes is deliberately bit-compatible with what
-// `vela cluster join` writes, so read-through, topology dispatch, and `vela cluster list`
-// cannot tell a declaratively registered spoke from a manually joined one.
+// For a kubeconfig spoke the Secret this package writes is deliberately bit-compatible
+// with what `vela cluster join` writes, so read-through, topology dispatch, and
+// `vela cluster list` cannot tell a declaratively registered spoke from a manually joined
+// one. For a provider spoke (type provider, or the typed aws arm) nothing is materialized
+// here: the Secret names a credential provider and carries its config, and cluster-gateway
+// resolves the credential when it proxies a request (see registerProvider).
 package spokecluster
 
 import (
@@ -209,9 +212,9 @@ type Reconciler struct {
 	concurrentReconciles int
 
 	// credentials holds the last materialized credential per spoke, so a pass whose
-	// credential is still well short of its refresh deadline can skip Materialize. For
-	// the aws arm that call is an sts:AssumeRole plus an eks:DescribeCluster every pass,
-	// re-deriving an endpoint and CA that are fixed for the cluster's lifetime.
+	// credential is still well short of its refresh deadline can skip Materialize. Only
+	// kubeconfig credentials are held; a provider spoke's credential is resolved by
+	// cluster-gateway and never reaches this process.
 	//
 	// A nil cache means caching is off and is fully supported: every method is nil-safe,
 	// so a Reconciler built directly behaves exactly as it did before this field existed.
@@ -282,6 +285,76 @@ func (r *Reconciler) secretReader() client.Reader {
 // it still does not inspect join-managed Secrets, so this adopt guard remains
 // the backstop against overwriting a manually joined cluster.
 func (r *Reconciler) register(ctx context.Context, sc *v1beta1.SpokeCluster, m *credential.Materialized) (registerOutcome, error) {
+	return r.upsertGatewaySecret(ctx, sc, func() (map[string][]byte, string, error) {
+		if err := verifyServerNameCompatible(m); err != nil {
+			return nil, "", err
+		}
+		// Defense in depth: every provider must pass endpoint policy, but register is the
+		// last gate before the gateway Secret is written (covers mocks and future providers).
+		if err := credential.ValidateSpokeEndpoint(m.Endpoint); err != nil {
+			return nil, "", err
+		}
+		if err := credential.ValidateSpokeProxyURL(m.ProxyURL); err != nil {
+			return nil, "", err
+		}
+		if len(m.CAData) == 0 {
+			return nil, "", fmt.Errorf("refusing to register spoke %q without a CA bundle; empty ca.crt would make cluster-gateway skip TLS verification", sc.Name)
+		}
+
+		data := map[string][]byte{
+			secretKeyEndpoint: []byte(m.Endpoint),
+			secretKeyCACert:   m.CAData,
+		}
+		var credType clusterv1alpha1.CredentialType
+		switch {
+		case m.HasClientCert():
+			credType = clusterv1alpha1.CredentialTypeX509Certificate
+			data[secretKeyTLSCert] = m.ClientCertData
+			data[secretKeyTLSKey] = m.ClientKeyData
+		default:
+			credType = clusterv1alpha1.CredentialTypeServiceAccountToken
+			data[secretKeyToken] = []byte(m.Token)
+		}
+		if m.ProxyURL != "" {
+			data[secretKeyProxyURL] = []byte(m.ProxyURL)
+		}
+		return data, string(credType), nil
+	})
+}
+
+// registerProvider upserts the gateway Secret of a provider spoke. It holds the provider
+// name and the provider config and nothing else: no endpoint, no CA, no token and no
+// client certificate. cluster-gateway asks the named provider for all of those when it
+// proxies a request, and keeps the answer in memory.
+//
+// The credential-type label is what tells cluster-gateway to do that. It is a value of its
+// own on purpose: under ServiceAccountToken or X509Certificate a Secret with no ca.crt
+// means "skip TLS verification", and a cluster-gateway that does not know the value
+// refuses the Secret rather than serving it.
+//
+// The Secret also carries cluster.core.oam.dev/cluster-endpoint-type: Const. It has no
+// endpoint key, and without that label the pinned cluster-gateway client library drops
+// it from every cluster listing.
+//
+// Name, namespace, the adopt guard, the owner annotations and the owner reference are the
+// ones register uses, because both go through upsertGatewaySecret. Data is replaced
+// wholesale there, so a spoke that moves from a kubeconfig to a provider loses its stored
+// endpoint, CA and token in the same write.
+func (r *Reconciler) registerProvider(ctx context.Context, sc *v1beta1.SpokeCluster, ref *credential.ProviderRef) (registerOutcome, error) {
+	return r.upsertGatewaySecret(ctx, sc, func() (map[string][]byte, string, error) {
+		return map[string][]byte{
+			credential.GatewaySecretKeyProvider:       []byte(ref.Name),
+			credential.GatewaySecretKeyProviderConfig: ref.Config,
+		}, credential.GatewayCredentialTypeProvider, nil
+	})
+}
+
+// upsertGatewaySecret is the write both register and registerProvider share: read, refuse
+// a Secret this SpokeCluster may not adopt, replace Data and the credential-type label,
+// stamp ownership, then create or update. content runs after the adopt guard, so a
+// foreign Secret is reported as that rather than as whatever is wrong with the credential.
+func (r *Reconciler) upsertGatewaySecret(ctx context.Context, sc *v1beta1.SpokeCluster,
+	content func() (data map[string][]byte, credType string, err error)) (registerOutcome, error) {
 	// Reserved name: admission and reconcile SpecInvalid already reject this, but
 	// register is the last write before a gateway Secret named "local" would
 	// collide with in-process hub routing.
@@ -300,19 +373,9 @@ func (r *Reconciler) register(ctx context.Context, sc *v1beta1.SpokeCluster, m *
 			return registerUnchanged, err
 		}
 	}
-	if err := verifyServerNameCompatible(m); err != nil {
+	data, credType, err := content()
+	if err != nil {
 		return registerUnchanged, err
-	}
-	// Defense in depth: every provider must pass endpoint policy, but register is the
-	// last gate before the gateway Secret is written (covers mocks and future providers).
-	if err := credential.ValidateSpokeEndpoint(m.Endpoint); err != nil {
-		return registerUnchanged, err
-	}
-	if err := credential.ValidateSpokeProxyURL(m.ProxyURL); err != nil {
-		return registerUnchanged, err
-	}
-	if len(m.CAData) == 0 {
-		return registerUnchanged, fmt.Errorf("refusing to register spoke %q without a CA bundle; empty ca.crt would make cluster-gateway skip TLS verification", sc.Name)
 	}
 
 	// Snapshot before mutation so the caller can tell a real rewrite from the identical
@@ -322,26 +385,20 @@ func (r *Reconciler) register(ctx context.Context, sc *v1beta1.SpokeCluster, m *
 	secret.Name = key.Name
 	secret.Namespace = key.Namespace
 	secret.Type = corev1.SecretTypeOpaque
-
-	data := map[string][]byte{
-		secretKeyEndpoint: []byte(m.Endpoint),
-		secretKeyCACert:   m.CAData,
-	}
-	var credType clusterv1alpha1.CredentialType
-	switch {
-	case m.HasClientCert():
-		credType = clusterv1alpha1.CredentialTypeX509Certificate
-		data[secretKeyTLSCert] = m.ClientCertData
-		data[secretKeyTLSKey] = m.ClientKeyData
-	default:
-		credType = clusterv1alpha1.CredentialTypeServiceAccountToken
-		data[secretKeyToken] = []byte(m.Token)
-	}
-	if m.ProxyURL != "" {
-		data[secretKeyProxyURL] = []byte(m.ProxyURL)
-	}
 	secret.Data = data
-	_ = k8s.AddLabel(secret, clustercommon.LabelKeyClusterCredentialType, string(credType))
+	// The endpoint-type label belongs to a provider Secret only (see
+	// credential.GatewayEndpointTypeConst). It is removed when a Secret this controller
+	// wrote as a provider Secret becomes a static one: next to a real endpoint key the
+	// readers would show the label value instead of the endpoint. A static Secret that
+	// was never a provider Secret is left as it is.
+	wasProvider := secret.Labels[clustercommon.LabelKeyClusterCredentialType] == credential.GatewayCredentialTypeProvider
+	switch {
+	case credType == credential.GatewayCredentialTypeProvider:
+		_ = k8s.AddLabel(secret, clustercommon.LabelKeyClusterEndpointType, credential.GatewayEndpointTypeConst)
+	case wasProvider:
+		delete(secret.Labels, clustercommon.LabelKeyClusterEndpointType)
+	}
+	_ = k8s.AddLabel(secret, clustercommon.LabelKeyClusterCredentialType, credType)
 	markOwner(sc, secret)
 
 	if err := r.reconcileOwnership(sc, secret); err != nil {

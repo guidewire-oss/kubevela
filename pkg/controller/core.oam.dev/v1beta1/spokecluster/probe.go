@@ -21,9 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/oam-dev/cluster-gateway/pkg/generated/clientset/versioned"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/rest"
 
@@ -56,12 +58,96 @@ func (r *Reconciler) probe(ctx context.Context, sc *v1beta1.SpokeCluster) (time.
 	cfg := rest.CopyConfig(r.Config)
 
 	start := time.Now()
-	if _, err := multicluster.RequestRawK8sAPIForCluster(probeCtx, "apis", sc.Name, cfg); err != nil {
+	if _, err := requestThroughGateway(probeCtx, "apis", sc.Name, cfg); err != nil {
 		// Returned unwrapped: describeProbeFailure names the spoke and endpoint when it
 		// renders this for status, and wrapping here only duplicated the cluster name.
 		return 0, err
 	}
 	return time.Since(start), nil
+}
+
+// requestThroughGateway is multicluster.RequestRawK8sAPIForCluster for a spoke, with two
+// differences that let the probe see why cluster-gateway refused: the client's own
+// retries are switched off, and the error is the decoded Status rather than a generic one.
+//
+// The retries first. When cluster-gateway cannot get a
+// credential from a provider it answers 503 with a Retry-After header and the cause in
+// the body. client-go retries a 5xx that carries Retry-After, sleeping as told, up to ten
+// times; the probe timeout then expires mid-sleep and the caller gets "context deadline
+// exceeded" with the cause thrown away. One attempt returns the cause, and the reconcile
+// loop is the retry.
+func requestThroughGateway(ctx context.Context, path, clusterName string, cfg *rest.Config) ([]byte, error) {
+	clientset, err := versioned.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	result := clientset.ClusterV1alpha1().ClusterGateways().RESTClient(clusterName).Get().AbsPath(path).MaxRetries(0).Do(ctx)
+	// Error, not Raw or DoRaw: only Error decodes a Status body back into an APIStatus
+	// error. The other two report a generic error built from the status code alone, which
+	// drops details.causes.
+	if err := result.Error(); err != nil {
+		return nil, err
+	}
+	return result.Raw()
+}
+
+// providerFailureReasons are the causes cluster-gateway names when it cannot get a
+// credential for a provider spoke.
+var providerFailureReasons = []string{
+	reasonFeatureDisabled,
+	reasonProviderNotRegistered,
+	reasonProviderIncompatible,
+	reasonProviderUnavailable,
+	reasonAccessDenied,
+	reasonConfigInvalid,
+}
+
+// providerFailureWord matches one of the reasons as a whole word in free text.
+var providerFailureWord = regexp.MustCompile(`\b(` + strings.Join(providerFailureReasons, "|") + `)\b`)
+
+func isProviderFailureReason(reason string) bool {
+	for _, known := range providerFailureReasons {
+		if reason == known {
+			return true
+		}
+	}
+	return false
+}
+
+// providerFailureCause reads why cluster-gateway could not get a credential out of a
+// probe error. ok is false when the error names no such cause, which is every failure
+// that is not about the provider: an unreachable spoke, a rejected token, a timeout.
+//
+// The cause is carried as details.causes on the Status that cluster-gateway returns, with
+// the reason in the cause's reason field and the provider's own words in its message.
+// client-go turns that body back into an APIStatus error, so the structured form is read
+// first. The text match after it is a fallback for a proxy hop that flattened the Status
+// into a string; it only ever picks out one of the six known words.
+func providerFailureCause(err error) (reason, message string, ok bool) {
+	if err == nil {
+		return "", "", false
+	}
+	var status apierrors.APIStatus
+	if errors.As(err, &status) {
+		st := status.Status()
+		if st.Details != nil {
+			for _, cause := range st.Details.Causes {
+				if !isProviderFailureReason(string(cause.Type)) {
+					continue
+				}
+				message = cause.Message
+				if message == "" {
+					message = st.Message
+				}
+				return string(cause.Type), message, true
+			}
+		}
+	}
+	text := err.Error()
+	if word := providerFailureWord.FindString(text); word != "" {
+		return word, text, true
+	}
+	return "", "", false
 }
 
 // describeProbeFailure renders a probe error for status.conditions.

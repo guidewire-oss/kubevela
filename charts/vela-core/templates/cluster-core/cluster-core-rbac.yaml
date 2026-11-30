@@ -7,14 +7,6 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "kubevela.labels" . | nindent 4 }}
-  {{- with .Values.clusterCore }}
-  {{- with .aws }}
-  {{- with .serviceAccountRoleArn }}
-  annotations:
-    eks.amazonaws.com/role-arn: {{ . | quote }}
-  {{- end }}
-  {{- end }}
-  {{- end }}
 {{- end }}
 {{- if .Values.rbac.create }}
 ---
@@ -62,6 +54,13 @@ rules:
   - apiGroups: ["cluster.core.oam.dev"]
     resources: ["clustergateways/proxy"]
     verbs: ["get"]
+  # A provider spoke's endpoint is not known to this controller: the provider resolves it
+  # for cluster-gateway. Discovery reads it back from the ClusterGateway object for
+  # status.clusterInfo.apiServerEndpoint. This account already reads the gateway Secrets
+  # themselves (Role below), so the get exposes nothing it could not already see.
+  - apiGroups: ["cluster.core.oam.dev"]
+    resources: ["clustergateways"]
+    verbs: ["get"]
   # DetachCluster lists all ResourceTrackers and updates those referencing the detached cluster.
   # get and watch are required because the manager's cached client starts an informer on the
   # first List; without them the reflector retries forever with Forbidden remapped to unknown.
@@ -104,6 +103,14 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Provider registrations: ConfigMaps labelled cluster.core.oam.dev/cluster-credential-plugin
+  # in the cluster-gateway Secret namespace. The SpokeCluster admission webhook reads the
+  # CUE schema from one to check a provider spoke's config. It lists them by label through
+  # the uncached API reader, so list is the only verb needed: no get, and no watch because
+  # there is no informer.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["list"]
   # Leader election: LeaderElectionID vela-cluster-core, default lease lock, pod namespace.
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]

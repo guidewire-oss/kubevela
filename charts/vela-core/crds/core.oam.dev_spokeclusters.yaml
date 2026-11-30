@@ -126,10 +126,9 @@ spec:
                     properties:
                       authMode:
                         description: |-
-                          AuthMode records how the hub pod's ambient AWS identity was
-                          wired (podIdentity or irsa). Both values use the same
-                          LoadDefaultConfig chain; Materialize refuses a clear ambient
-                          mismatch.
+                          AuthMode records how the AWS identity was wired (podIdentity or irsa).
+                          It is not passed to the aws provider: the identity bound to the
+                          provider's own ServiceAccount decides it.
                         enum:
                         - podIdentity
                         - irsa
@@ -139,16 +138,16 @@ spec:
                         type: string
                       externalId:
                         description: |-
-                          ExternalID is the STS external id for the role assumption.
-                          Required with roleArn so the trust policy can demand the same
-                          value (confused-deputy mitigation). Admission rejects AWS
-                          spokes that omit it.
+                          ExternalID is the STS external id for the role assumption. Required with
+                          roleArn so the trust policy can demand the same value (confused-deputy
+                          mitigation). Admission rejects AWS spokes that omit it.
                         type: string
                       region:
                         description: Region is the AWS region the cluster runs in.
                         type: string
                       roleArn:
-                        description: RoleARN is the per-cluster IAM role the hub assumes.
+                        description: RoleARN is the per-cluster IAM role the aws provider
+                          assumes.
                         type: string
                     required:
                     - authMode
@@ -245,6 +244,29 @@ spec:
                     required:
                     - secretRef
                     type: object
+                  provider:
+                    description: Provider names a credential provider and carries
+                      its free-form config.
+                    properties:
+                      config:
+                        description: |-
+                          Config is the provider's own configuration for this spoke. Its fields
+                          are defined by the provider, not by this API.
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                      name:
+                        description: |-
+                          Name is the provider to use, for example aws. It is free text in the
+                          form of a DNS label; it is valid when a provider with that name is
+                          registered with cluster-gateway.
+                        maxLength: 63
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                    required:
+                    - config
+                    - name
+                    type: object
                   type:
                     description: Type selects the credential arm.
                     enum:
@@ -252,6 +274,7 @@ spec:
                     - aws
                     - azure
                     - gcp
+                    - provider
                     type: string
                 required:
                 - type
@@ -260,11 +283,15 @@ spec:
                 - message: when type is 'kubeconfig', the kubeconfig arm is required
                     and no other arm may be set
                   rule: self.type != 'kubeconfig' || (has(self.kubeconfig) && !has(self.aws)
-                    && !has(self.azure) && !has(self.gcp))
+                    && !has(self.azure) && !has(self.gcp) && !has(self.provider))
                 - message: when type is 'aws', the aws arm is required and no other
                     arm may be set
                   rule: self.type != 'aws' || (has(self.aws) && !has(self.kubeconfig)
-                    && !has(self.azure) && !has(self.gcp))
+                    && !has(self.azure) && !has(self.gcp) && !has(self.provider))
+                - message: when type is 'provider', the provider arm is required and
+                    no other arm may be set
+                  rule: self.type != 'provider' || (has(self.provider) && !has(self.kubeconfig)
+                    && !has(self.aws) && !has(self.azure) && !has(self.gcp))
               deletionPolicy:
                 default: detach
                 description: DeletionPolicy controls the fate of the hub-side registration
@@ -366,7 +393,7 @@ spec:
                       unreachable (discovery is skipped) or while discovery is failing. That is what makes
                       it the field to read for staleness: the InfoSynced condition's lastTransitionTime
                       records when discovery first started succeeding, not when it last did.
-                      status.lastProbeTime is refreshed on a coarser cadence.
+                      status.lastProbeTime is refreshed on a coarser cadence (see probeHeartbeatInterval).
                     format: date-time
                     type: string
                   latencyMillis:
@@ -498,10 +525,9 @@ spec:
                   LastProbeTime is when the hub last wrote a probe observation into status.
                   Healthy passes refresh it at most every five minutes so the LAST PROBE
                   column stays recent without an etcd write on every probe interval.
-                  Probe failures (Connected=False, ProbeFailed) update it on every
-                  observed probe. Pre-probe failures (credential or register) flip
-                  connection via markConnectionUnobserved without advancing
-                  LastProbeTime.
+                  Probe failures (Connected=False, ProbeFailed) update it on every observed
+                  probe. Pre-probe failures (credential or register) flip connection via
+                  markConnectionUnobserved without advancing LastProbeTime.
                 format: date-time
                 type: string
               observedGeneration:
@@ -514,11 +540,11 @@ spec:
         x-kubernetes-validations:
         - message: name must not be the reserved local cluster name
           rule: self.metadata.name != 'local'
-        - message: mode must be 'connect' in Phase 1 (provision and adopt are not supported
-            yet)
+        - message: mode must be 'connect' in Phase 1 (provision and adopt are not
+            supported yet)
           rule: self.spec.mode == 'connect'
-        - message: credential.type must be kubeconfig or aws in Phase 1
-          rule: self.spec.credential.type in ['kubeconfig', 'aws']
+        - message: credential.type must be kubeconfig, aws or provider
+          rule: self.spec.credential.type in ['kubeconfig', 'aws', 'provider']
         - message: infraProvisioning is not supported in connect mode (Phase 2)
           rule: self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)
     served: true

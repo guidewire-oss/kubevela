@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
+	"github.com/oam-dev/kubevela/pkg/spokecluster/credential"
 	"github.com/oam-dev/kubevela/pkg/utils/common"
 )
 
@@ -184,7 +185,7 @@ func renderSpokeClusterTable(list *v1beta1.SpokeClusterList, out io.Writer, wide
 			sc.Name,
 			sc.Namespace,
 			string(sc.Spec.Mode),
-			string(sc.Spec.Credential.Type),
+			credential.EffectiveProviderName(sc.Spec.Credential),
 			clusterInfoField(sc, func(ci *v1beta1.SpokeClusterInfo) string { return ci.KubernetesVersion }),
 			nodesField(sc),
 			clusterInfoField(sc, func(ci *v1beta1.SpokeClusterInfo) string { return ci.Platform }),
@@ -399,7 +400,7 @@ func printSpokeCluster(sc *v1beta1.SpokeCluster, out io.Writer) {
 	fmt.Fprintf(out, "Name:       %s\n", sc.Name)
 	fmt.Fprintf(out, "Namespace:  %s\n", sc.Namespace)
 	fmt.Fprintf(out, "Mode:       %s\n", string(sc.Spec.Mode))
-	fmt.Fprintf(out, "Auth:       %s\n", string(sc.Spec.Credential.Type))
+	fmt.Fprintf(out, "Auth:       %s\n", credential.EffectiveProviderName(sc.Spec.Credential))
 	fmt.Fprintf(out, "Connection: %s\n", connectionString(sc))
 
 	if ci := sc.Status.ClusterInfo; ci != nil {
@@ -461,7 +462,7 @@ func newSpokeClusterCreateCommand(c *common.Args) *cobra.Command {
 		Short: "Create a SpokeCluster from a kubeconfig, an existing Secret, or AWS.",
 		Long: "Create a SpokeCluster in connect mode. With --kubeconfig, writes a Secret " +
 			"unless --secret names an existing one. With --aws, writes no Secret; the " +
-			"controller assumes --aws-role-arn and mints an EKS token.",
+			"aws credential provider assumes --aws-role-arn and mints an EKS token on request.",
 		Example: "# Create from a kubeconfig file (writes Secret <name>-kubeconfig)\n" +
 			"> vela cluster spokes create my-spoke --kubeconfig ./spoke.kubeconfig\n" +
 			"# Point at an existing Secret in the same namespace\n" +
@@ -507,7 +508,7 @@ func newSpokeClusterCreateCommand(c *common.Args) *cobra.Command {
 	cmd.Flags().StringVar(&awsRegion, "aws-region", "",
 		"EKS region. Required with --aws.")
 	cmd.Flags().StringVar(&awsRoleARN, "aws-role-arn", "",
-		"IAM role the hub assumes to reach the spoke. Required with --aws.")
+		"IAM role the aws credential provider assumes to reach the spoke. Required with --aws.")
 	cmd.Flags().StringVar(&awsClusterName, "aws-cluster-name", "",
 		"EKS cluster name. Defaults to the SpokeCluster name.")
 	cmd.Flags().StringVar(&awsAuthMode, "aws-auth-mode", string(v1beta1.AWSAuthModePodIdentity),
@@ -649,10 +650,15 @@ func buildCreateCredential(opts spokeClusterCreateOpts) (v1beta1.CredentialSpec,
 
 // spokeUsesKubeconfigSecret reports whether sc's kubeconfig credential names secretName.
 func spokeUsesKubeconfigSecret(sc *v1beta1.SpokeCluster, secretName string) bool {
-	if sc == nil || sc.Spec.Credential.Kubeconfig == nil {
+	if sc == nil {
 		return false
 	}
-	return sc.Spec.Credential.Kubeconfig.SecretRef.Name == secretName
+	// Either spelling: the typed kubeconfig arm or provider "kubeconfig".
+	effective, err := credential.EffectiveCredential(sc.Spec.Credential)
+	if err != nil || !effective.IsBuiltinKubeconfig() {
+		return false
+	}
+	return effective.Kubeconfig.SecretRef.Name == secretName
 }
 
 // ensureKubeconfigSecret creates a Secret from --kubeconfig, or checks --secret exists.
@@ -751,7 +757,7 @@ func runSpokeClusterDetach(ctx context.Context, k8sClient client.Client, namespa
 		policy = v1beta1.SpokeDeletionPolicyDetach
 	}
 	msg := fmt.Sprintf("Deleted SpokeCluster %s/%s (deletionPolicy=%s).", namespace, name, policy)
-	if sc.Spec.Credential.Type == v1beta1.CredentialTypeKubeconfig {
+	if credential.EffectiveProviderName(sc.Spec.Credential) == credential.ProviderNameKubeconfig {
 		msg += " Source Secret is left in place."
 	}
 	fmt.Fprintln(out, msg)

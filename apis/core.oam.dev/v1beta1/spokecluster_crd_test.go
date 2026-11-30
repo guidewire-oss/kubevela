@@ -122,7 +122,7 @@ var _ = It("SpokeClusterCRD Enums", func() {
 	r.ElementsMatch([]string{`"detach"`, `"orphan"`}, enumValues(spec.Properties["deletionPolicy"]))
 
 	credential := spec.Properties["credential"]
-	r.ElementsMatch([]string{`"kubeconfig"`, `"aws"`, `"azure"`, `"gcp"`}, enumValues(credential.Properties["type"]))
+	r.ElementsMatch([]string{`"kubeconfig"`, `"aws"`, `"azure"`, `"gcp"`, `"provider"`}, enumValues(credential.Properties["type"]))
 
 	aws := credential.Properties["aws"]
 	r.ElementsMatch([]string{`"podIdentity"`, `"irsa"`}, enumValues(aws.Properties["authMode"]))
@@ -246,7 +246,7 @@ var _ = It("SpokeClusterCRD Phase1CEL", func() {
 	}
 	r.Contains(rules, "self.metadata.name != 'local'")
 	r.Contains(rules, "self.spec.mode == 'connect'")
-	r.Contains(rules, "self.spec.credential.type in ['kubeconfig', 'aws']")
+	r.Contains(rules, "self.spec.credential.type in ['kubeconfig', 'aws', 'provider']")
 	r.Contains(rules, "self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)")
 })
 
@@ -264,10 +264,39 @@ var _ = It("SpokeClusterCRD CredentialUnionCEL", func() {
 	for _, v := range credential.XValidations {
 		rules[v.Rule] = v.Message
 	}
-	r.Len(rules, 2, "one rule per Phase 1 arm, so a mismatch is a single error")
-	r.Contains(rules, "self.type != 'kubeconfig' || (has(self.kubeconfig) && !has(self.aws) && !has(self.azure) && !has(self.gcp))")
-	r.Contains(rules, "self.type != 'aws' || (has(self.aws) && !has(self.kubeconfig) && !has(self.azure) && !has(self.gcp))")
+	r.Len(rules, 3, "one rule per admitted arm, so a mismatch is a single error")
+	r.Contains(rules, "self.type != 'kubeconfig' || (has(self.kubeconfig) && !has(self.aws) && !has(self.azure) && !has(self.gcp) && !has(self.provider))")
+	r.Contains(rules, "self.type != 'aws' || (has(self.aws) && !has(self.kubeconfig) && !has(self.azure) && !has(self.gcp) && !has(self.provider))")
+	r.Contains(rules, "self.type != 'provider' || (has(self.provider) && !has(self.kubeconfig) && !has(self.aws) && !has(self.azure) && !has(self.gcp))")
 	for rule, message := range rules {
 		r.NotEmpty(message, "rule %q must carry a message, it is what kubectl apply prints", rule)
 	}
+})
+
+// The provider arm is an envelope: a name in the form of a DNS label and a
+// free-form config. The config must keep unknown fields, or the API server
+// would prune every field a provider defines and a new cloud would need a CRD
+// change.
+var _ = It("SpokeClusterCRD ProviderArm", func() {
+	t := GinkgoT()
+	r := require.New(t)
+	schema := v1beta1Schema(t, loadSpokeClusterCRD(t))
+	provider, ok := schema.Properties["spec"].Properties["credential"].Properties["provider"]
+	r.True(ok, "spec.credential.provider must be in the schema")
+	r.ElementsMatch([]string{"name", "config"}, provider.Required)
+
+	name := provider.Properties["name"]
+	r.Equal("string", name.Type)
+	r.Equal(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, name.Pattern)
+	r.NotNil(name.MinLength)
+	r.EqualValues(1, *name.MinLength)
+	r.NotNil(name.MaxLength)
+	r.EqualValues(63, *name.MaxLength)
+	r.Empty(name.Enum, "the provider name is free text; there is no fixed list of providers")
+
+	config := provider.Properties["config"]
+	r.Equal("object", config.Type)
+	r.NotNil(config.XPreserveUnknownFields)
+	r.True(*config.XPreserveUnknownFields)
+	r.Empty(config.Properties, "the CRD must not name any provider's fields")
 })

@@ -190,7 +190,7 @@ clusterCore:
     minAvailable: 1
   ## @param clusterCore.concurrentReconciles Concurrent reconciles for cluster-infrastructure controllers
   concurrentReconciles: 5
-  ## @param clusterCore.credentialCacheTTLSeconds The longest a materialized spoke credential may be reused before vela-cluster-core re-derives it, in seconds. Capped at 900 (15 minutes), the EKS presigned-token window: a higher value fails the install rather than rendering, because no credential any provider issues today outlives it. A credential is reused only until its own refresh deadline in any case (the AWS arm reports 13 minutes against a 15 minute token), so this is a ceiling rather than the usual lifetime. Set to 0 to disable caching entirely and re-derive on every reconcile, which for AWS spokes costs an sts:AssumeRole and an eks:DescribeCluster per spoke per probe interval.
+  ## @param clusterCore.credentialCacheTTLSeconds The longest a materialized kubeconfig credential may be reused before vela-cluster-core re-reads its source Secret, in seconds. Only kubeconfig spokes are affected: a provider spoke's credential is resolved and cached by cluster-gateway. A credential is reused only until its own expiry in any case, and only when its source Secret is in the release namespace, where a change to it is watched; this value is a ceiling for a credential with a distant expiry, such as a long-lived client certificate. Set to 0 to disable caching and re-read the Secret on every reconcile.
   credentialCacheTTLSeconds: 900
   ## @param clusterCore.spokeEndpoint.denyPrivate When true, cluster-core refuses spoke API endpoints that resolve to RFC1918 or CGNAT. Off by default so k3d/kind and VPC-peered private APIs work; enable on hubs that should only dial public spoke endpoints.
   spokeEndpoint:
@@ -240,9 +240,40 @@ clusterCore:
     readOnlyRootFilesystem: true
     runAsNonRoot: true
     runAsUser: 65532
-  ## @param clusterCore.aws.serviceAccountRoleArn AWS role ARN for the vela-cluster-core pod's base IAM identity, applied as an eks.amazonaws.com/role-arn annotation on the vela-cluster-core service account. It only annotates that account; the pod runs as it either way. The pod holds this single base identity for its lifetime and calls sts:AssumeRole to mint short-lived credentials for each spoke's per-cluster role (one assume call per cluster, same pod, for both the podIdentity and irsa auth modes).
-  aws:
-    serviceAccountRoleArn: ""
+  ## Credential providers. A provider is a separate pod that cluster-gateway asks for a
+  ## short-lived spoke credential when it proxies a request. vela-cluster-core and
+  ## cluster-gateway hold no cloud identity; the provider's ServiceAccount does.
+  ## Enabling a provider requires featureGates.enableClusterInfrastructure and turns on
+  ## the ClusterCredentialPlugins feature gate of cluster-gateway.
+  providers:
+    ## @param clusterCore.providers.aws.enabled Install the aws credential provider: a Deployment, Service, ServiceAccount, a ClusterRole and binding for TokenReview, serving certificate, allowlist ConfigMap, registration ConfigMap, PodDisruptionBudget and (with clusterCore.networkPolicy.enabled) a NetworkPolicy. Requires featureGates.enableClusterInfrastructure.
+    ## @param clusterCore.providers.aws.image.repository Image repository of the aws credential provider (built from providers/aws in the cluster-gateway repository). Prefixed with imageRegistry.
+    ## @param clusterCore.providers.aws.image.tag Image tag of the aws credential provider.
+    ## @param clusterCore.providers.aws.image.pullPolicy Image pull policy of the aws credential provider.
+    ## @param clusterCore.providers.aws.replicas Replicas of the aws credential provider. It keeps no state and needs no leader election. A PodDisruptionBudget with minAvailable 1 is rendered when this is above 1.
+    ## @param clusterCore.providers.aws.allowedRoles IAM role ARNs the provider may assume. An entry is an exact ARN, or a template in which {cluster} stands for the requesting cluster's name, for example arn:aws:iam::222222222222:role/vela-{cluster}. Empty (the default) refuses every role.
+    ## @param clusterCore.providers.aws.serviceAccount.annotations Annotations for the provider's ServiceAccount. For IRSA set eks.amazonaws.com/role-arn to the hub role. For EKS Pod Identity leave empty and create the association for this ServiceAccount instead.
+    ## @param clusterCore.providers.aws.resources.limits.cpu CPU limit of the aws credential provider
+    ## @param clusterCore.providers.aws.resources.limits.memory Memory limit of the aws credential provider
+    ## @param clusterCore.providers.aws.resources.requests.cpu CPU request of the aws credential provider
+    ## @param clusterCore.providers.aws.resources.requests.memory Memory request of the aws credential provider
+    aws:
+      enabled: false
+      image:
+        repository: oamdev/cluster-gateway-provider-aws
+        tag: latest
+        pullPolicy: IfNotPresent
+      replicas: 2
+      allowedRoles: []
+      serviceAccount:
+        annotations: {}
+      resources:
+        limits:
+          cpu: 200m
+          memory: 128Mi
+        requests:
+          cpu: 20m
+          memory: 32Mi
 
 ## @section MultiCluster parameters
 
@@ -263,6 +294,7 @@ clusterCore:
 ## @param multicluster.clusterGateway.secureTLS.certManager.enabled Whether to enable cert-manager
 ## @param multicluster.clusterGateway.serviceMonitor.enabled Whether to enable service monitor
 ## @param multicluster.clusterGateway.serviceMonitor.additionalLabels Additional labels for service monitor
+## @param multicluster.clusterGateway.credentialPlugins.enabled Start cluster-gateway with the ClusterCredentialPlugins feature gate, which lets it serve gateway Secrets of type Provider by calling a registered credential provider. Forced on when any clusterCore.providers entry is enabled. Set it alone to install a provider by hand, for example the test provider on k3d. Needs a cluster-gateway image that knows the gate; an older image refuses to start on an unknown feature gate.
 multicluster:
   enabled: true
   metrics:
@@ -285,6 +317,8 @@ multicluster:
       limits:
         cpu: 500m
         memory: 200Mi
+    credentialPlugins:
+      enabled: false
     secureTLS:
       enabled: true
       certManager:

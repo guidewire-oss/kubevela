@@ -18,6 +18,7 @@ package v1beta1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 // SpokeClusterMode is the lifecycle mode of a SpokeCluster.
@@ -44,21 +45,23 @@ const (
 	CredentialTypeAzure CredentialType = "azure"
 	// CredentialTypeGCP connects via GCP cloud-native identity.
 	CredentialTypeGCP CredentialType = "gcp"
+	// CredentialTypeProvider connects through a credential provider that
+	// cluster-gateway calls on request. No credential is stored on the hub.
+	CredentialTypeProvider CredentialType = "provider"
 )
 
-// AWSAuthMode is how the hub pod's ambient AWS identity was wired.
-// Both podIdentity and irsa still resolve through the AWS default credential
-// chain (LoadDefaultConfig). The field documents the expected wiring and
-// Materialize fails closed when ambient env vars clearly indicate the other mode.
+// AWSAuthMode records how the AWS identity was wired, on the typed aws arm.
+// It is informational: the typed arm is handled as provider "aws", the value
+// is not passed to the provider, and the identity bound to the provider's own
+// ServiceAccount decides how it authenticates.
 type AWSAuthMode string
 
 const (
-	// AWSAuthModePodIdentity expects EKS Pod Identity on the hub controller pod
-	// (AWS_CONTAINER_CREDENTIALS_FULL_URI). The code path still uses LoadDefaultConfig.
+	// AWSAuthModePodIdentity records that the identity comes from an EKS Pod
+	// Identity association.
 	AWSAuthModePodIdentity AWSAuthMode = "podIdentity"
-	// AWSAuthModeIRSA expects IAM Roles for Service Accounts on the hub controller
-	// pod (AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN). The code path still uses
-	// LoadDefaultConfig.
+	// AWSAuthModeIRSA records that the identity comes from IAM Roles for
+	// Service Accounts.
 	AWSAuthModeIRSA AWSAuthMode = "irsa"
 )
 
@@ -219,13 +222,14 @@ type BlueprintReference struct {
 // requires and forbids the rest in one expression, so a mismatched or missing
 // arm is one error rather than several.
 //
-// Only the kubeconfig and aws arms are covered, because the root schema already
-// refuses any other type in Phase 1.
-// +kubebuilder:validation:XValidation:rule="self.type != 'kubeconfig' || (has(self.kubeconfig) && !has(self.aws) && !has(self.azure) && !has(self.gcp))",message="when type is 'kubeconfig', the kubeconfig arm is required and no other arm may be set"
-// +kubebuilder:validation:XValidation:rule="self.type != 'aws' || (has(self.aws) && !has(self.kubeconfig) && !has(self.azure) && !has(self.gcp))",message="when type is 'aws', the aws arm is required and no other arm may be set"
+// Only the kubeconfig, aws and provider arms are covered, because the root schema
+// already refuses any other type.
+// +kubebuilder:validation:XValidation:rule="self.type != 'kubeconfig' || (has(self.kubeconfig) && !has(self.aws) && !has(self.azure) && !has(self.gcp) && !has(self.provider))",message="when type is 'kubeconfig', the kubeconfig arm is required and no other arm may be set"
+// +kubebuilder:validation:XValidation:rule="self.type != 'aws' || (has(self.aws) && !has(self.kubeconfig) && !has(self.azure) && !has(self.gcp) && !has(self.provider))",message="when type is 'aws', the aws arm is required and no other arm may be set"
+// +kubebuilder:validation:XValidation:rule="self.type != 'provider' || (has(self.provider) && !has(self.kubeconfig) && !has(self.aws) && !has(self.azure) && !has(self.gcp))",message="when type is 'provider', the provider arm is required and no other arm may be set"
 type CredentialSpec struct {
 	// Type selects the credential arm.
-	// +kubebuilder:validation:Enum=kubeconfig;aws;azure;gcp
+	// +kubebuilder:validation:Enum=kubeconfig;aws;azure;gcp;provider
 	Type CredentialType `json:"type"`
 
 	// Kubeconfig holds a reference to a kubeconfig Secret.
@@ -243,6 +247,33 @@ type CredentialSpec struct {
 	// GCP holds GCP cloud-native identity configuration.
 	// +optional
 	GCP *GCPCredential `json:"gcp,omitempty"`
+
+	// Provider names a credential provider and carries its free-form config.
+	// +optional
+	Provider *ProviderCredential `json:"provider,omitempty"`
+}
+
+// ProviderCredential connects to a spoke through a credential provider: a pod
+// that cluster-gateway asks for a credential when it proxies a request. The hub
+// stores the provider name and the config, never a credential.
+//
+// The schema checks only the envelope. The config is checked against the CUE
+// schema in the provider's registration by the admission webhook, and again by
+// the provider itself on every request.
+type ProviderCredential struct {
+	// Name is the provider to use, for example aws. It is free text in the
+	// form of a DNS label; it is valid when a provider with that name is
+	// registered with cluster-gateway.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Config is the provider's own configuration for this spoke. Its fields
+	// are defined by the provider, not by this API.
+	// +kubebuilder:pruning:PreserveUnknownFields
+	// +kubebuilder:validation:Type=object
+	Config runtime.RawExtension `json:"config"`
 }
 
 // KubeconfigCredential connects to the spoke via a kubeconfig held in a Secret.
@@ -252,10 +283,14 @@ type KubeconfigCredential struct {
 }
 
 // AWSCredential connects to an EKS cluster via AWS cloud-native identity.
+//
+// The typed arm is kept for existing objects. It is handled as the generic
+// provider arm with provider "aws" and a config of clusterName, region, roleArn
+// and externalId; the stored object is not rewritten.
 type AWSCredential struct {
-	// AuthMode records how the hub pod's ambient AWS identity was wired
-	// (podIdentity or irsa). Both values use the same LoadDefaultConfig chain;
-	// Materialize refuses a clear ambient mismatch.
+	// AuthMode records how the AWS identity was wired (podIdentity or irsa).
+	// It is not passed to the aws provider: the identity bound to the
+	// provider's own ServiceAccount decides it.
 	// +kubebuilder:validation:Enum=podIdentity;irsa
 	AuthMode AWSAuthMode `json:"authMode"`
 
@@ -265,7 +300,7 @@ type AWSCredential struct {
 	// Region is the AWS region the cluster runs in.
 	Region string `json:"region"`
 
-	// RoleARN is the per-cluster IAM role the hub assumes.
+	// RoleARN is the per-cluster IAM role the aws provider assumes.
 	RoleARN string `json:"roleArn"`
 
 	// ExternalID is the STS external id for the role assumption. Required with
@@ -482,7 +517,7 @@ type SpokeClusterInfo struct {
 // +kubebuilder:printcolumn:name="LAST PROBE",type=date,JSONPath=`.status.lastProbeTime`,priority=1
 // +kubebuilder:validation:XValidation:rule="self.metadata.name != 'local'",message="name must not be the reserved local cluster name"
 // +kubebuilder:validation:XValidation:rule="self.spec.mode == 'connect'",message="mode must be 'connect' in Phase 1 (provision and adopt are not supported yet)"
-// +kubebuilder:validation:XValidation:rule="self.spec.credential.type in ['kubeconfig', 'aws']",message="credential.type must be kubeconfig or aws in Phase 1"
+// +kubebuilder:validation:XValidation:rule="self.spec.credential.type in ['kubeconfig', 'aws', 'provider']",message="credential.type must be kubeconfig, aws or provider"
 // +kubebuilder:validation:XValidation:rule="self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)",message="infraProvisioning is not supported in connect mode (Phase 2)"
 // +genclient
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
