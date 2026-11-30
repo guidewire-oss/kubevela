@@ -19,9 +19,10 @@
 #   Ingress  Prometheus -> :8080 /metrics
 #   Egress   kube-dns in kube-system
 #   Egress   TCP/443 and 6443 with no destination selector. That is the hub
-#            API server (in-cluster or managed control plane) and AWS
-#            STS/EKS. It also allows any other host on those ports. Tighten
-#            to known CIDRs if you do not need AWS or a public API server.
+#            API server (in-cluster or managed control plane). It also allows
+#            any other host on those ports; tighten to the API server CIDR if
+#            you know it. vela-cluster-core calls no cloud API: the aws
+#            credential provider does, and has a NetworkPolicy of its own.
 #   Egress   cluster-gateway pods on 9443 (probes go through the gateway)
 #
 # What it does not do:

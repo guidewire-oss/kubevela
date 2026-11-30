@@ -30,12 +30,13 @@ import (
 )
 
 // DefaultCredentialCacheTTL caps how long any entry may be served, whatever refresh
-// deadline a provider reports. NextRefresh already bounds every entry, so this only
-// guards against a provider returning an implausibly distant deadline and pinning a
-// credential in memory. It is the default for --credential-cache-ttl.
+// deadline the credential reports. NextRefresh already bounds every entry, so this only
+// matters for a credential with a distant expiry, such as a client certificate valid for
+// a year: it bounds how long a missed source-Secret event could leave a rotated kubeconfig
+// unread. It is the default for --credential-cache-ttl.
 //
-// 15 minutes matches the EKS presign window, the shortest credential lifetime any
-// provider produces today, so the clamp never shortens a real deadline in practice.
+// 15 minutes is a judgement, not a protocol limit: re-reading and parsing one Secret per
+// spoke that often costs next to nothing.
 const DefaultCredentialCacheTTL = 15 * time.Minute
 
 // credentialCacheEntry is one spoke's last materialized credential, plus everything
@@ -53,7 +54,8 @@ type credentialCacheEntry struct {
 
 // credentialCache holds materialized credentials between reconciles so a pass whose
 // credential is still well short of its refresh deadline can skip Materialize entirely.
-// For the aws arm that call is an sts:AssumeRole plus an eks:DescribeCluster every pass.
+// Only kubeconfig credentials are held here: a provider spoke's credential is resolved
+// and cached by cluster-gateway and never reaches this process.
 //
 // Storage is delegated to the shared in-memory store, which also sweeps expired entries.
 // The freshness decision is not delegated: the store evaluates expiry against its own
@@ -170,11 +172,11 @@ func (c *credentialCache) Put(sc *v1beta1.SpokeCluster, m *credential.Materializ
 // non-zero NextRefresh made those credentials cacheable, so rotating a tenant-namespace
 // Secret went unnoticed for up to the full TTL, with nothing in status or logs to say the
 // controller was still serving the pre-rotate material. Re-reading and parsing a hub
-// Secret is cheap next to the sts:AssumeRole and eks:DescribeCluster this cache exists to
-// avoid, so declining to cache it costs almost nothing and removes the stale window.
+// Secret is cheap, so declining to cache it costs almost nothing and removes the stale
+// window.
 //
-// Credentials with no source Secret, the aws arm today, are always cacheable: nothing
-// outside the controller can change them behind its back.
+// A spoke with no source Secret reports true. That is a provider spoke, which never puts
+// anything in this cache, so the answer is only ever acted on for kubeconfig spokes.
 func sourceSecretIsWatched(sc *v1beta1.SpokeCluster) bool {
 	namespace, _, ok := kubeconfigSecretRef(sc)
 	if !ok {

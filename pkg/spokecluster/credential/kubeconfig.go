@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 
@@ -56,10 +57,19 @@ func (p *KubeconfigProvider) Type() v1beta1.CredentialType { return v1beta1.Cred
 // Materialize reads the referenced Secret, parses the kubeconfig, and extracts the current
 // context's endpoint, CA, and auth (bearer token or client cert/key).
 func (p *KubeconfigProvider) Materialize(ctx context.Context, cli client.Reader, sc *v1beta1.SpokeCluster) (*Materialized, error) {
-	if sc.Spec.Credential.Kubeconfig == nil {
-		return nil, fmt.Errorf("credential.kubeconfig is required when type is kubeconfig")
+	// Either spelling: the typed kubeconfig arm, or provider "kubeconfig" with the
+	// same secretRef under provider.config.
+	effective, err := EffectiveCredential(sc.Spec.Credential)
+	if err != nil {
+		return nil, err
 	}
-	ref := sc.Spec.Credential.Kubeconfig.SecretRef
+	if !effective.IsBuiltinKubeconfig() {
+		return nil, fmt.Errorf("credential is not a kubeconfig credential (type %q)", sc.Spec.Credential.Type)
+	}
+	ref := effective.Kubeconfig.SecretRef
+	if ref.Name == "" {
+		return nil, fmt.Errorf("kubeconfig secretRef.name is required")
+	}
 	ns := ref.Namespace
 	if ns == "" {
 		ns = sc.Namespace
@@ -135,6 +145,21 @@ func materializeFromKubeconfig(raw []byte) (*Materialized, error) {
 		return nil, fmt.Errorf("kubeconfig cluster %q has no certificate-authority-data; connect requires an inline CA bundle so cluster-gateway can verify the spoke API server", kubeCtx.Cluster)
 	}
 
+	// The kubeconfig path takes only a credential that is inside the file. An
+	// exec block is refused even next to an embedded token or certificate:
+	// honoring the embedded one would silently ignore what the user asked for,
+	// and nothing on the hub runs exec plugins.
+	if authInfo.Exec != nil {
+		return nil, execCredentialError(kubeCtx.AuthInfo, authInfo.Exec.Command)
+	}
+	// A pasted EKS token is a presigned STS URL good for 15 minutes. Nothing
+	// here can renew it, so accepting it registers a spoke that stops working
+	// a quarter of an hour later.
+	if strings.HasPrefix(authInfo.Token, eksTokenPrefix) {
+		return nil, fmt.Errorf("kubeconfig user %q carries an EKS token (prefix %q), which expires in minutes and cannot be renewed from a kubeconfig; %s",
+			kubeCtx.AuthInfo, eksTokenPrefix, useProviderHint(ProviderNameAWS))
+	}
+
 	m := &Materialized{
 		Endpoint:   cluster.Server,
 		CAData:     cluster.CertificateAuthorityData,
@@ -169,6 +194,38 @@ func materializeFromKubeconfig(raw []byte) (*Materialized, error) {
 		// uncacheable and the next pass follows the probe interval.
 	}
 	return m, nil
+}
+
+// eksTokenPrefix marks a token minted by `aws eks get-token`.
+const eksTokenPrefix = "k8s-aws-v1."
+
+// cloudExecHelpers maps the exec commands of the well-known cloud credential
+// helpers to the credential provider that replaces them.
+var cloudExecHelpers = map[string]string{
+	"aws":                    ProviderNameAWS,
+	"aws-iam-authenticator":  ProviderNameAWS,
+	"gke-gcloud-auth-plugin": "gcp",
+	"kubelogin":              "azure",
+}
+
+// execCredentialError builds the rejection for a kubeconfig user with an exec
+// block. When the command is a known cloud helper it names the provider to use.
+func execCredentialError(user, command string) error {
+	// A kubeconfig written on Windows may carry a backslash path and an .exe
+	// suffix; neither changes which helper it is.
+	base := path.Base(strings.ReplaceAll(command, `\`, "/"))
+	base = strings.TrimSuffix(base, ".exe")
+	if provider, ok := cloudExecHelpers[base]; ok {
+		return fmt.Errorf("kubeconfig user %q uses the exec credential helper %q; exec credentials are not supported for connect; %s",
+			user, base, useProviderHint(provider))
+	}
+	return fmt.Errorf("kubeconfig user %q uses an exec credential plugin; exec credentials are not supported for connect; "+
+		"embed a ServiceAccount token or a client certificate and key, or use credential type \"provider\"", user)
+}
+
+// useProviderHint is the pointer every cloud-credential rejection ends with.
+func useProviderHint(provider string) string {
+	return fmt.Sprintf("use credential type \"provider\" with provider %q instead", provider)
 }
 
 // kubeconfigCredentialExpiry returns the soonest hard expiry encoded in the

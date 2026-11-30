@@ -18,6 +18,7 @@ package app
 
 import (
 	"flag"
+	"fmt"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -113,8 +114,9 @@ func addFlags(fs *pflag.FlagSet, o *options) {
 	fs.DurationVar(&o.credentialCacheTTL, "credential-cache-ttl", o.credentialCacheTTL,
 		"The longest a materialized spoke credential may be reused before it is re-derived. "+
 			"A credential is reused only until its own refresh deadline anyway, so this is an upper "+
-			"bound rather than the usual lifetime. Set to 0 to disable caching and re-derive on every "+
-			"reconcile, which for AWS spokes means an sts:AssumeRole and an eks:DescribeCluster per pass.")
+			"bound rather than the usual lifetime. Only kubeconfig credentials are cached; a provider "+
+			"spoke's credential is resolved by cluster-gateway. Set to 0 to disable caching and re-read "+
+			"the source kubeconfig Secret on every reconcile.")
 	fs.StringVar(&o.gatewaySecretNS, "cluster-gateway-secret-namespace", o.gatewaySecretNS,
 		"Namespace of cluster-gateway Secrets. Must match the Role that grants secrets list/watch. "+
 			"The chart sets this to the release namespace. When set, it wins over both the package "+
@@ -167,9 +169,33 @@ func configureSpokeClusterWebhooks(o *options, waitForCert func() error, registe
 	return nil
 }
 
+// detectClusterGateway runs the cluster-gateway detection and decides what a failure
+// means. initialize is multicluster.Initialize, which waits for the cluster-gateway
+// APIService to become Available (60 tries, 5 seconds apart).
+//
+// With the SpokeCluster feature on, a failure is fatal. Every SpokeCluster is reached
+// through cluster-gateway, so a manager that starts without it reports every spoke as
+// unreachable and looks healthy while doing so. Exiting makes the pod restart and wait
+// again, which is what vela-core does when multicluster is enabled.
+//
+// With the feature off this binary reconciles nothing, so a missing cluster-gateway is
+// only worth a log line.
+func detectClusterGateway(initialize func() error, clusterInfrastructureEnabled bool) error {
+	err := initialize()
+	if err == nil {
+		return nil
+	}
+	if !clusterInfrastructureEnabled {
+		klog.ErrorS(err, "Failed to detect cluster-gateway; ignored because EnableClusterInfrastructure is off")
+		return nil
+	}
+	klog.ErrorS(err, "cluster-gateway is not available; exiting so the pod restarts and waits for it again")
+	return fmt.Errorf("cluster-gateway is not available: %w", err)
+}
+
 // run is the whole vela-cluster-core lifecycle: build the manager, detect cluster-gateway
-// (non-fatal), register the SpokeCluster controller and admission webhooks, register health
-// checks, and block on Start.
+// (fatal when the SpokeCluster feature is on), register the SpokeCluster controller and
+// admission webhooks, register health checks, and block on Start.
 //
 // Both the controller and the webhooks are gated on the SpokeCluster feature: with the gate
 // off this binary starts, serves its health endpoints, and reconciles nothing, which is what
@@ -182,8 +208,11 @@ func run(o *options) error {
 	// Resolve the gateway Secret namespace before building the manager cache. Without a
 	// namespace-scoped Secret informer, controller-runtime tries to watch Secrets
 	// cluster-wide and needs secrets list/watch ClusterRole verbs that RBAC-01 removes.
-	if _, err := multicluster.Initialize(restConfig, o.autoUpgradeSecret); err != nil {
-		klog.ErrorS(err, "Failed to detect cluster-gateway; spoke probes and discovery will fail until it is ready")
+	if err := detectClusterGateway(func() error {
+		_, err := multicluster.Initialize(restConfig, o.autoUpgradeSecret)
+		return err
+	}, utilfeature.DefaultMutableFeatureGate.Enabled(features.EnableClusterInfrastructure)); err != nil {
+		return err
 	}
 	gatewayNS := resolveGatewaySecretNamespace(multicluster.ClusterGatewaySecretNamespace, o.gatewaySecretNS)
 	if gatewayNS != multicluster.ClusterGatewaySecretNamespace {

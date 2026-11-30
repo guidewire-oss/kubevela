@@ -22,8 +22,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/oam-dev/cluster-gateway/pkg/generated/clientset/versioned"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
+	"k8s.io/klog/v2"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/pkg/multicluster"
@@ -31,8 +34,7 @@ import (
 	"github.com/oam-dev/kubevela/pkg/utils"
 )
 
-// regionUnknown is what status.clusterInfo.region carries when neither the credential nor
-// any node names a region. Local distributions such as k3d and kind have no region at all,
+// regionUnknown is what status.clusterInfo.region carries when no node names a region. Local distributions such as k3d and kind have no region at all,
 // and an explicit N/A distinguishes "asked, there is none" from a field nobody populated.
 const regionUnknown = "N/A"
 
@@ -41,7 +43,41 @@ const regionUnknown = "N/A"
 var (
 	getVersionInfoFromCluster = multicluster.GetVersionInfoFromCluster
 	getClusterInfo            = multicluster.GetClusterInfo
+	getGatewayEndpoint        = gatewayEndpoint
 )
+
+// gatewayEndpoint reads the endpoint cluster-gateway holds for a spoke from its
+// ClusterGateway object. It returns an empty string, not an error, when the object carries
+// no constant endpoint.
+func gatewayEndpoint(ctx context.Context, clusterName string, cfg *rest.Config) (string, error) {
+	clientset, err := versioned.NewForConfig(cfg)
+	if err != nil {
+		return "", err
+	}
+	gateway, err := clientset.ClusterV1alpha1().ClusterGateways().Get(ctx, clusterName, metav1.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	if gateway.Spec.Access.Endpoint == nil || gateway.Spec.Access.Endpoint.Const == nil {
+		return "", nil
+	}
+	return gateway.Spec.Access.Endpoint.Const.Address, nil
+}
+
+// lastKnownEndpoint is the endpoint already in status, but only when status was written
+// for the spec the object has now. A SpokeCluster whose credential was just changed, from
+// a kubeconfig to a provider or from one provider config to another, may now point at a
+// different cluster, and the endpoint in status belongs to the old one. Reporting nothing
+// is right until the new one is known.
+//
+// Any spec change moves metadata.generation, so comparing it with observedGeneration
+// covers every such change without having to say which fields matter.
+func lastKnownEndpoint(sc *v1beta1.SpokeCluster) string {
+	if sc.Status.ClusterInfo == nil || sc.Status.ObservedGeneration != sc.Generation {
+		return ""
+	}
+	return sc.Status.ClusterInfo.APIServerEndpoint
+}
 
 // discover collects the spoke's inventory for status.clusterInfo. It runs only after a
 // successful probe, so both reads use the cluster-gateway path that was just verified.
@@ -51,14 +87,31 @@ var (
 // it.
 func (r *Reconciler) discover(ctx context.Context, sc *v1beta1.SpokeCluster, m *credential.Materialized, latency time.Duration) (*v1beta1.SpokeClusterInfo, error) {
 	info := &v1beta1.SpokeClusterInfo{
-		APIServerEndpoint: m.Endpoint,
-		Region:            m.Region,
-		LatencyMillis:     latency.Milliseconds(),
+		LatencyMillis: latency.Milliseconds(),
 	}
 
 	// Own copy of the hub config, for the same reason the probe takes one: the raw-API
 	// helper mutates what it is given and nils the fields afterwards.
 	cfg := rest.CopyConfig(r.Config)
+
+	if m != nil {
+		info.APIServerEndpoint = m.Endpoint
+	} else {
+		// A provider spoke: nothing was materialized here, so the endpoint is not known
+		// locally. cluster-gateway shows the endpoint it holds on the ClusterGateway
+		// object once a request has gone through, which the probe just made happen.
+		// Best effort: a gateway that does not show it, or a missing get permission,
+		// does not fail discovery over a display field.
+		endpoint, err := getGatewayEndpoint(ctx, sc.Name, rest.CopyConfig(r.Config))
+		if err != nil {
+			klog.V(4).InfoS("Could not read the spoke endpoint from the ClusterGateway object",
+				"spokecluster", klog.KObj(sc), "err", err)
+		}
+		if endpoint == "" {
+			endpoint = lastKnownEndpoint(sc)
+		}
+		info.APIServerEndpoint = endpoint
+	}
 
 	version, err := getVersionInfoFromCluster(ctx, sc.Name, cfg)
 	if err != nil {

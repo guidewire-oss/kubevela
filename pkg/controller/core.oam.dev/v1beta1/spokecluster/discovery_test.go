@@ -166,7 +166,6 @@ var _ = It("DiscoverBuildsClusterInfo", func() {
 	sc := spoke("spoke-inventory", v1beta1.SpokeDeletionPolicyDetach)
 	m := &credential.Materialized{
 		Endpoint: "https://spoke.example.com:6443",
-		Region:   "credential-region",
 	}
 
 	originalVersionFn := getVersionInfoFromCluster
@@ -218,7 +217,7 @@ var _ = It("DiscoverBuildsClusterInfo", func() {
 	want := &v1beta1.SpokeClusterInfo{
 		KubernetesVersion: "v1.31.5+k3s1",
 		Platform:          "eks",
-		Region:            "credential-region",
+		Region:            "node-region",
 		NodeCount:         3,
 		TotalCPU:          "7500m",
 		TotalMemory:       "24Gi",
@@ -233,7 +232,7 @@ var _ = It("DiscoverBuildsClusterInfo", func() {
 	}
 })
 
-var _ = It("DiscoverFallsBackToNodeRegion", func() {
+var _ = It("DiscoverTakesRegionFromNodes", func() {
 	t := GinkgoT()
 	r := newTestReconciler(t)
 	r.Config = &rest.Config{}
@@ -260,7 +259,7 @@ var _ = It("DiscoverFallsBackToNodeRegion", func() {
 		t.Fatalf("discover returned an unexpected error: %v", err)
 	}
 	if got.Region != "ap-southeast-2" {
-		t.Errorf("discover region = %q, want node-label fallback %q", got.Region, "ap-southeast-2")
+		t.Errorf("discover region = %q, want the node label %q", got.Region, "ap-southeast-2")
 	}
 })
 
@@ -333,7 +332,7 @@ var _ = It("DiscoverPropagatesHelperErrorsWithoutPartialInfo", func() {
 })
 
 // TestDiscoverReportsUnknownRegion covers the local-cluster case: k3d and kind nodes carry
-// no topology label and their credentials name no region, so the field reports N/A rather
+// no topology label, so the field reports N/A rather
 // than staying empty.
 var _ = It("DiscoverReportsUnknownRegion", func() {
 	t := GinkgoT()

@@ -399,7 +399,7 @@ var _ = It("CredentialCacheSkipsUnwatchedSourceSecrets", func() {
 				}
 			},
 			wantCache: true,
-			reason:    "the credential is minted from AWS, so nothing can change it behind the controller",
+			reason:    "it has no source Secret, so there is nothing that can change without an event",
 		},
 	} {
 		testCase := tc

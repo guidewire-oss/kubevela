@@ -20,6 +20,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/pkg/multicluster"
@@ -44,6 +45,47 @@ func validKubeconfigSpoke() *v1beta1.SpokeCluster {
 
 // validAWSSpoke returns a minimal, fully valid SpokeCluster using the AWS
 // credential arm.
+func validProviderSpoke() *v1beta1.SpokeCluster {
+	return &v1beta1.SpokeCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "spoke-b", Namespace: "vela-system"},
+		Spec: v1beta1.SpokeClusterSpec{
+			Mode: v1beta1.SpokeClusterModeConnect,
+			Credential: v1beta1.CredentialSpec{
+				Type: v1beta1.CredentialTypeProvider,
+				Provider: &v1beta1.ProviderCredential{
+					Name: "aws",
+					Config: runtime.RawExtension{Raw: []byte(
+						`{"clusterName":"atmos-spoke-b","region":"us-west-2","roleArn":"arn:aws:iam::222222222222:role/vela-spoke-b","externalId":"ext"}`)},
+				},
+			},
+		},
+	}
+}
+
+// validGenericKubeconfigSpoke is validKubeconfigSpoke in the generic spelling: provider
+// "kubeconfig", which is built in, with the secretRef under provider.config.
+func validGenericKubeconfigSpoke() *v1beta1.SpokeCluster {
+	return &v1beta1.SpokeCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "spoke-a", Namespace: "vela-system"},
+		Spec: v1beta1.SpokeClusterSpec{
+			Mode: v1beta1.SpokeClusterModeConnect,
+			Credential: v1beta1.CredentialSpec{
+				Type: v1beta1.CredentialTypeProvider,
+				Provider: &v1beta1.ProviderCredential{
+					Name:   "kubeconfig",
+					Config: runtime.RawExtension{Raw: []byte(`{"secretRef":{"name":"spoke-a-kubeconfig"}}`)},
+				},
+			},
+		},
+	}
+}
+
+func setProviderConfig(config string) func(*v1beta1.SpokeCluster) {
+	return func(sc *v1beta1.SpokeCluster) {
+		sc.Spec.Credential.Provider.Config = runtime.RawExtension{Raw: []byte(config)}
+	}
+}
+
 func validAWSSpoke() *v1beta1.SpokeCluster {
 	return &v1beta1.SpokeCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "prod-us-east-1", Namespace: "vela-system"},
@@ -71,6 +113,19 @@ var _ = Describe("Validate", func() {
 		},
 		Entry("valid kubeconfig spoke", validKubeconfigSpoke),
 		Entry("valid aws spoke", validAWSSpoke),
+		Entry("valid provider spoke", validProviderSpoke),
+		Entry("valid generic kubeconfig spoke", validGenericKubeconfigSpoke),
+		Entry("generic kubeconfig with explicit same-namespace secretRef and key", func() *v1beta1.SpokeCluster {
+			sc := validGenericKubeconfigSpoke()
+			setProviderConfig(`{"secretRef":{"name":"spoke-a-kubeconfig","namespace":"vela-system","key":"config"}}`)(sc)
+			return sc
+		}),
+		Entry("provider with a custom name and an empty config object", func() *v1beta1.SpokeCluster {
+			sc := validProviderSpoke()
+			sc.Spec.Credential.Provider.Name = "my-cloud-2"
+			sc.Spec.Credential.Provider.Config = runtime.RawExtension{Raw: []byte(`{}`)}
+			return sc
+		}),
 		Entry("kubeconfig with explicit same-namespace secretRef", func() *v1beta1.SpokeCluster {
 			sc := validKubeconfigSpoke()
 			sc.Spec.Credential.Kubeconfig.SecretRef.Namespace = sc.Namespace
@@ -162,6 +217,43 @@ var _ = Describe("Validate", func() {
 		Entry("gcp arm set alongside type aws", validAWSSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Spec.Credential.GCP = &v1beta1.GCPCredential{}
 		}, "spec.credential.gcp"),
+		Entry("provider arm missing", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.Provider = nil
+		}, "spec.credential.provider"),
+		Entry("provider without a name", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.Provider.Name = ""
+		}, "spec.credential.provider.name"),
+		Entry("provider name that is not a DNS label", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.Provider.Name = "AWS_East"
+		}, "spec.credential.provider.name"),
+		Entry("provider without a config", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.Provider.Config = runtime.RawExtension{}
+		}, "spec.credential.provider.config"),
+		Entry("provider config that is not an object", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.Provider.Config = runtime.RawExtension{Raw: []byte(`["a"]`)}
+		}, "spec.credential.provider.config"),
+		Entry("aws arm set alongside type provider", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.AWS = &v1beta1.AWSCredential{}
+		}, "spec.credential.aws"),
+		Entry("provider arm set alongside type kubeconfig", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.Provider = &v1beta1.ProviderCredential{Name: "aws"}
+		}, "spec.credential.provider"),
+		Entry("provider arm set alongside type aws", validAWSSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.Provider = &v1beta1.ProviderCredential{Name: "aws"}
+		}, "spec.credential.provider"),
+		Entry("generic kubeconfig without secretRef", validGenericKubeconfigSpoke,
+			setProviderConfig(`{}`), "spec.credential.provider.config"),
+		Entry("generic kubeconfig without secretRef.name", validGenericKubeconfigSpoke,
+			setProviderConfig(`{"secretRef":{"key":"kubeconfig"}}`), "spec.credential.provider.config.secretRef.name"),
+		Entry("generic kubeconfig with a cross-namespace secretRef", validGenericKubeconfigSpoke,
+			setProviderConfig(`{"secretRef":{"name":"spoke-a-kubeconfig","namespace":"other-ns"}}`), "spec.credential.provider.config.secretRef.namespace"),
+		Entry("generic kubeconfig with an unknown config key", validGenericKubeconfigSpoke,
+			setProviderConfig(`{"secretRef":{"name":"spoke-a-kubeconfig"},"context":"prod"}`), "spec.credential.provider.config"),
+		Entry("generic kubeconfig with an unknown secretRef key", validGenericKubeconfigSpoke,
+			setProviderConfig(`{"secretRef":{"name":"spoke-a-kubeconfig","optional":true}}`), "spec.credential.provider.config"),
+		Entry("generic kubeconfig with a typed kubeconfig arm next to it", validGenericKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.Kubeconfig = &v1beta1.KubeconfigCredential{SecretRef: v1beta1.SecretKeyRef{Name: "spoke-a-kubeconfig"}}
+		}, "spec.credential.kubeconfig"),
 		Entry("infraProvisioning set", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Spec.InfraProvisioning = &v1beta1.InfraProvisioning{
 				BlueprintRef: &v1beta1.BlueprintReference{Name: "infra-a"},
@@ -195,6 +287,15 @@ var _ = Describe("Default", func() {
 		gomega.Expect(sc.Spec.ProbeIntervalSeconds).To(gomega.BeZero())
 		gomega.Expect(sc.Spec.ProbeTimeoutSeconds).To(gomega.BeZero())
 		gomega.Expect(sc.Spec.DeletionPolicy).To(gomega.BeEmpty())
+	})
+
+	It("leaves the generic kubeconfig form as written", func() {
+		// The secretRef sits in a free-form config, which admission does not rewrite. A
+		// missing key is read as "kubeconfig" when the Secret is read.
+		sc := validGenericKubeconfigSpoke()
+		before := sc.DeepCopy()
+		Default(sc)
+		gomega.Expect(sc).To(gomega.Equal(before))
 	})
 
 	It("does not touch secretRef.namespace", func() {

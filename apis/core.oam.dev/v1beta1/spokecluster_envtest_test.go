@@ -18,6 +18,7 @@ package v1beta1
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"strings"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
@@ -148,11 +150,37 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 		r.Equal(CredentialTypeKubeconfig, gotKubeconfig.Spec.Credential.Type)
 		r.Equal("dev-spoke-kubeconfig", gotKubeconfig.Spec.Credential.Kubeconfig.SecretRef.Name)
 
-		// kubectl get spokeclusters must list both, cluster-wide retrieval within
-		// the namespace (Requirement 1, criterion 1).
+		// Provider examples: the generic form for AWS, and the test provider used on
+		// k3d. Their configs have different fields, and both must come back as written:
+		// the schema keeps unknown fields under provider.config.
+		for file, want := range map[string]struct {
+			name, provider, field string
+		}{
+			"spokecluster-provider-aws.yaml":      {"spoke-b", "aws", "roleArn"},
+			"spokecluster-provider-test-k3d.yaml": {"k3d-spoke", "test", "caData"},
+			// The built-in provider name passes the envelope rules like any other.
+			"spokecluster-provider-kubeconfig.yaml": {"dev-spoke-generic", "kubeconfig", "secretRef"},
+		} {
+			docs := splitYAMLDocuments(t, "../../../docs/examples/spokecluster-connect/"+file)
+			r.Len(docs, 1, file)
+			providerCluster := &SpokeCluster{}
+			r.NoError(yaml.Unmarshal([]byte(docs[0]), providerCluster), file)
+			r.NoError(k8sClient.Create(ctx, providerCluster), file)
+
+			got := &SpokeCluster{}
+			r.NoError(k8sClient.Get(ctx, types.NamespacedName{Name: want.name, Namespace: "vela-system"}, got))
+			r.Equal(CredentialTypeProvider, got.Spec.Credential.Type)
+			r.Equal(want.provider, got.Spec.Credential.Provider.Name)
+			config := map[string]interface{}{}
+			r.NoError(json.Unmarshal(got.Spec.Credential.Provider.Config.Raw, &config))
+			r.Contains(config, want.field, "%s: provider.config must not be pruned", file)
+		}
+
+		// kubectl get spokeclusters must list all of them, cluster-wide retrieval
+		// within the namespace (Requirement 1, criterion 1).
 		list := &SpokeClusterList{}
 		r.NoError(k8sClient.List(ctx, list, client.InNamespace("vela-system")))
-		r.Len(list.Items, 2)
+		r.Len(list.Items, 5)
 	})
 
 	// The CEL rules have to be exercised against a real API server, because that is
@@ -175,6 +203,10 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 				RoleARN:     "arn:aws:iam::111122223333:role/spoke",
 				ExternalID:  "external",
 			}
+		}
+
+		providerArm := func(name string) *ProviderCredential {
+			return &ProviderCredential{Name: name, Config: runtime.RawExtension{Raw: []byte(`{"anything":"goes"}`)}}
 		}
 
 		cases := []struct {
@@ -209,6 +241,68 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 				},
 			},
 			{
+				name: "provider-type-without-the-provider-arm",
+				want: "when type is 'provider'",
+				spec: SpokeClusterSpec{
+					Mode:       SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialTypeProvider},
+				},
+			},
+			{
+				name: "provider-type-with-another-arm",
+				want: "when type is 'provider'",
+				spec: SpokeClusterSpec{
+					Mode: SpokeClusterModeConnect,
+					Credential: CredentialSpec{
+						Type: CredentialTypeProvider, Provider: providerArm("aws"), AWS: awsArm(),
+					},
+				},
+			},
+			{
+				name: "provider-arm-under-another-type",
+				want: "when type is 'kubeconfig'",
+				spec: SpokeClusterSpec{
+					Mode: SpokeClusterModeConnect,
+					Credential: CredentialSpec{
+						Type: CredentialTypeKubeconfig, Kubeconfig: kubeconfigArm(), Provider: providerArm("aws"),
+					},
+				},
+			},
+			{
+				name: "provider-name-not-a-dns-label",
+				want: "spec.credential.provider.name",
+				spec: SpokeClusterSpec{
+					Mode:       SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialTypeProvider, Provider: providerArm("AWS_East")},
+				},
+			},
+			{
+				name: "provider-name-empty",
+				want: "spec.credential.provider.name",
+				spec: SpokeClusterSpec{
+					Mode:       SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialTypeProvider, Provider: providerArm("")},
+				},
+			},
+			{
+				name: "provider-config-not-an-object",
+				want: "spec.credential.provider.config",
+				spec: SpokeClusterSpec{
+					Mode: SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialTypeProvider, Provider: &ProviderCredential{
+						Name: "aws", Config: runtime.RawExtension{Raw: []byte(`"a string"`)},
+					}},
+				},
+			},
+			{
+				name: "azure-type-stays-rejected",
+				want: "credential.type must be kubeconfig, aws or provider",
+				spec: SpokeClusterSpec{
+					Mode:       SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialTypeAzure, Azure: &AzureCredential{AuthMode: AzureAuthModeWorkloadIdentity, SubscriptionID: "s", ResourceGroup: "g", ClusterName: "c"}},
+				},
+			},
+			{
 				name: "phase-2-provisioning-in-connect-mode",
 				want: "infraProvisioning is not supported in connect mode",
 				spec: SpokeClusterSpec{
@@ -229,6 +323,16 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 				r.Contains(err.Error(), tc.want, "the rejection has to name what is wrong")
 			})
 		}
+
+		By("admitting a provider spoke with a custom name and a config the CRD knows nothing about", func() {
+			r.NoError(k8sClient.Create(ctx, &SpokeCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "custom-provider", Namespace: "vela-system"},
+				Spec: SpokeClusterSpec{
+					Mode:       SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialTypeProvider, Provider: providerArm("my-cloud-2")},
+				},
+			}))
+		})
 
 		By("still admitting the Phase 2 stubs that are deliberately accepted", func() {
 			// blueprintRef and rolloutStrategyRef are inert in Phase 1 but accepted, so

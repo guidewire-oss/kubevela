@@ -80,7 +80,7 @@ func kubeconfigRegistryWithProvider(m *credential.Materialized, err error) (cred
 	return credential.Registry{v1beta1.CredentialTypeKubeconfig: p}, p
 }
 
-// refreshingCredential stands in for the aws arm: a bearer token carrying a refresh
+// refreshingCredential stands in for a kubeconfig whose token is a JWT with exp: a bearer token carrying a refresh
 // deadline, which is the only kind the credential cache will hold. tokenCredential has a
 // zero NextRefresh and is therefore uncacheable by design.
 func refreshingCredential(in time.Duration) *credential.Materialized {
@@ -541,8 +541,8 @@ var _ = It("ReconcileDeletionRunsNoConnectWork", func() {
 	}
 })
 
-// TestNextRequeue is the only coverage of the refresh cap, which is what keeps an AWS spoke
-// reconciling before its minted token expires instead of on the plain probe cadence.
+// TestNextRequeue is the only coverage of the refresh cap, which is what gets a kubeconfig
+// credential with a known expiry re-read before it expires instead of on the plain probe cadence.
 var _ = It("NextRequeue", func() {
 	t := GinkgoT()
 	cases := map[string]struct {

@@ -1,11 +1,10 @@
 # Same as the Pod Identity example, IRSA variant.
 #
-# The two authMode values differ only in how the ambient base identity reaches the
-# hub pod. Provider logic is identical: the default AWS credential chain resolves
-# either one. Choose based on what the hub cluster has wired.
+# authMode is recorded on the object but not passed to the aws credential provider: the
+# identity bound to the provider's own ServiceAccount decides how it authenticates.
 #
-# For IRSA the hub service account carries an eks.amazonaws.com/role-arn annotation,
-# set via clusterCore.aws.serviceAccountRoleArn in the chart.
+# For IRSA that ServiceAccount carries an eks.amazonaws.com/role-arn annotation, set via
+# clusterCore.providers.aws.serviceAccount.annotations in the chart.
 apiVersion: core.oam.dev/v1beta1
 kind: SpokeCluster
 metadata:
@@ -24,10 +23,9 @@ spec:
       region: us-east-1
       roleArn: arn:aws:iam::111122223333:role/oam-sc-prod-west-scoped
       # Required: must match the Condition sts:ExternalId on the role trust policy.
-      externalId: us-east-1/111122223333/hub-cluster/vela-system/vela-core-cluster-core
-  # Any probeIntervalSeconds is fine for token freshness: nextRequeue is
-  # min(probeInterval, time until the +13m NextRefresh). Prefer <= 13m so
-  # Connected probes keep running between remints; values above 13m still remint
-  # on time, they just probe less often.
+      externalId: us-east-1/111122223333/hub-cluster/vela-system/kubevela-vela-core-provider-aws
+  # The probe interval has nothing to do with token freshness: cluster-gateway
+  # asks the provider for a new token before the old one expires, whether or not
+  # anything probes the spoke.
   probeIntervalSeconds: 60
   deletionPolicy: detach

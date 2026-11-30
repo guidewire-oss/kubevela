@@ -60,9 +60,10 @@ limitations under the License.
 // required on the source Secret: the credential type is chosen by
 // spec.credential.type, not by a Secret label.
 // Structural validation of the union is the webhook's job; providers
-// validate the resolved credential material at materialize time. The aws arm has
-// no source Secret at all; its provider mints an EKS token from workload identity
-// and ignores cli.
+// validate the resolved credential material at materialize time. The aws arm and
+// the provider arm have no source Secret and are never materialized here: the
+// gateway Secret names a credential provider and cluster-gateway asks it for a
+// credential on request (see providerref.go).
 //
 // # Refresh semantics contract
 //
@@ -86,14 +87,10 @@ limitations under the License.
 //
 // A non-zero NextRefresh requires the controller to re-materialize and rewrite the
 // gateway Secret no later than that time. Between then and the previous remint the
-// controller may reuse the result rather than re-deriving it, which is what keeps an
-// aws spoke from spending an sts:AssumeRole and an eks:DescribeCluster on every probe.
+// controller may reuse the result rather than re-deriving it.
 //
 // Providers set NextRefresh with a renew-before-expiry lead, so a credential is
-// reminted while it still works rather than as it stops. The aws provider takes its
-// 15 minute presign window and subtracts a 2 minute lead, leaving room for clock skew
-// between the hub and AWS and for the gap between minting a token and cluster-gateway
-// presenting it.
+// reminted while it still works rather than as it stops.
 package credential
 
 import (
@@ -123,15 +120,12 @@ type Materialized struct {
 	// against (kubeconfig tls-server-name). Empty means verify against the
 	// endpoint host.
 	ServerName string
-	// Token is a bearer token (aws arm, token-based kubeconfigs).
+	// Token is a bearer token (token-based kubeconfigs).
 	Token string
 	// ClientCertData is the mTLS client certificate (x509 kubeconfigs).
 	ClientCertData []byte
 	// ClientKeyData is the mTLS client key paired with ClientCertData.
 	ClientKeyData []byte
-	// Region is the cloud region, surfaced into status.clusterInfo for the aws
-	// arm and empty otherwise.
-	Region string
 	// NextRefresh is when the credential must be reminted; zero means never. See
 	// the refresh semantics contract in the package doc.
 	NextRefresh time.Time
@@ -197,17 +191,13 @@ func (r Registry) For(t v1beta1.CredentialType) (Provider, error) {
 }
 
 // DefaultRegistry returns the built-in provider set and is the single
-// registration point for built-in providers. All four credential arms are
-// registered: kubeconfig and AWS EKS have a working Materialize, while azure and
-// gcp are registered stubs whose Materialize returns a not-implemented error.
-// Registering the stubs means a misconfigured azure/gcp SpokeCluster fails with
-// an arm-specific "not implemented yet" message instead of a generic "no
-// provider registered", and finishing them is a single-file change.
+// registration point for built-in providers. Only the kubeconfig arm is
+// materialized in this process. A cloud identity (the typed aws arm, or any
+// type: provider spoke) is resolved by a credential provider that
+// cluster-gateway calls on request; see ProviderRefFor. The typed azure and gcp
+// arms stay rejected by admission.
 func DefaultRegistry() Registry {
 	return Registry{
 		v1beta1.CredentialTypeKubeconfig: NewKubeconfigProvider(),
-		v1beta1.CredentialTypeAWS:        NewAWSProvider(),
-		v1beta1.CredentialTypeAzure:      NewAzureProvider(),
-		v1beta1.CredentialTypeGCP:        NewGCPProvider(),
 	}
 }

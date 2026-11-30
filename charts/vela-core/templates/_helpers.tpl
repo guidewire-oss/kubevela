@@ -72,9 +72,9 @@ Name of the service account vela-cluster-core runs as.
 
 This is the dedicated account the cluster-core ClusterRole and Role are bound to, so the pod
 always runs with those least-privilege rules rather than inheriting the main controller's
-account (which is bound to cluster-admin unless authentication.enabled is set). It is not
-conditional on any cloud setting: clusterCore.aws.serviceAccountRoleArn only annotates this
-account for IRSA, it does not select which account is used.
+account (which is bound to cluster-admin unless authentication.enabled is set). It holds no
+cloud identity: a cloud identity belongs to a credential provider's own ServiceAccount (see
+clusterCore.providers).
 
 When serviceAccount.create is false the chart creates no accounts at all, so there is nothing
 dedicated to run as and the configured account is used instead.
@@ -98,21 +98,57 @@ systemDefinitionNamespace value defaulter
 {{- end -}}
 {{- end -}}
 {{/*
-Credential cache TTL for vela-cluster-core, in seconds, validated on the way out.
+Credential cache TTL for vela-cluster-core, in seconds, as an integer.
 
-Emits the value so callers get validation for free by using it: there is no way to render
-the flag without passing the check. 900 seconds is the EKS presigned-token window, and a
-spoke credential is served until the earlier of this ceiling and its own refresh deadline
-(the AWS arm reports that deadline 13 minutes out), so anything above 900 can never take
-effect. Failing the install beats rendering a value the controller will silently ignore.
+There is no upper limit. The cache only holds kubeconfig credentials, and one is reused
+until the earlier of this value and its own expiry, so a larger value takes effect for a
+credential with a distant expiry, such as a long-lived client certificate. The earlier
+limit of 900 came from the EKS token lifetime, which no longer passes through
+vela-cluster-core.
 
-Zero and below are allowed and disable caching, which restores per-reconcile
-materialization.
+Zero and below disable caching, which restores per-reconcile materialization.
 */}}
 {{- define "kubevela.clusterCore.credentialCacheTTLSeconds" -}}
-{{- $ttl := int .Values.clusterCore.credentialCacheTTLSeconds -}}
-{{- if gt $ttl 900 -}}
-{{- fail (printf "clusterCore.credentialCacheTTLSeconds is %d, which exceeds the maximum of 900 (15 minutes). AWS spoke credentials expire after 900 seconds, so a longer TTL can never take effect. Use 900 or less, or 0 to disable credential caching." $ttl) -}}
+{{- int .Values.clusterCore.credentialCacheTTLSeconds -}}
 {{- end -}}
-{{- $ttl -}}
+
+{{/*
+Selector labels of the aws credential provider pods. Deliberately not built on
+kubevela.selectorLabels: those select the vela-core pods, and a Service or NetworkPolicy
+that matched both would send controller traffic to a provider.
+*/}}
+{{- define "kubevela-provider-aws.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "kubevela.name" . }}-provider-aws
+app.kubernetes.io/instance: {{ .Release.Name }}-provider-aws
+{{- end -}}
+
+{{/*
+Name shared by the aws credential provider's ServiceAccount, Deployment and Service.
+*/}}
+{{- define "kubevela.providerAWS.fullname" -}}
+{{- printf "%s-provider-aws" (include "kubevela.fullname" . | trunc 50 | trimSuffix "-") -}}
+{{- end -}}
+
+{{/*
+"true" when any credential provider is enabled in this chart. Add each new provider here.
+*/}}
+{{- define "kubevela.clusterCore.anyProviderEnabled" -}}
+{{- if .Values.clusterCore.providers.aws.enabled -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+"true" when cluster-gateway must run with the ClusterCredentialPlugins feature gate: asked
+for explicitly, or forced on because a provider is enabled. A provider behind a gateway
+with the gate off would be installed and never called.
+*/}}
+{{- define "kubevela.clusterGateway.credentialPluginsEnabled" -}}
+{{- if or .Values.multicluster.clusterGateway.credentialPlugins.enabled (include "kubevela.clusterCore.anyProviderEnabled" .) -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+The ServiceAccount username cluster-gateway calls a credential provider as. In this chart
+cluster-gateway runs under the vela-core ServiceAccount.
+*/}}
+{{- define "kubevela.clusterGateway.callerUsername" -}}
+{{- printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kubevela.serviceAccountName" . | trim) -}}
 {{- end -}}

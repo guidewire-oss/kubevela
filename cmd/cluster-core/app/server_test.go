@@ -189,6 +189,28 @@ var _ = It("ConfigureSpokeClusterWebhooksStopsWhenCertWaitFails", func() {
 	assert.Equal(t, []string{"wait"}, calls)
 })
 
+var _ = It("DetectClusterGatewayIsFatalOnlyWithClusterInfrastructure", func() {
+	t := GinkgoT()
+	initErr := errors.New("cluster-gateway APIService is not available")
+	failing := func() error { return initErr }
+
+	// Feature on: the failure is returned, so run exits and the pod restarts.
+	err := detectClusterGateway(failing, true)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, initErr)
+	assert.Contains(t, err.Error(), "cluster-gateway is not available")
+
+	// Feature off: this binary reconciles nothing, so it carries on.
+	assert.NoError(t, detectClusterGateway(failing, false))
+
+	// A successful detection is never an error.
+	calls := 0
+	ok := func() error { calls++; return nil }
+	assert.NoError(t, detectClusterGateway(ok, true))
+	assert.NoError(t, detectClusterGateway(ok, false))
+	assert.Equal(t, 2, calls, "detection must run in both cases: it also resolves the gateway Secret namespace")
+})
+
 var _ = It("ResolveGatewaySecretNamespacePrefersConfigured", func() {
 	t := GinkgoT()
 	assert.Equal(t, "kubevela", resolveGatewaySecretNamespace("vela-system", "kubevela"))

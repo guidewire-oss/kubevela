@@ -97,6 +97,32 @@ contexts:
     user: spoke
 `
 
+// execUserKubeconfig builds a kubeconfig whose user carries the given extra
+// fields (already indented) and, when command is non-empty, an exec block.
+func execUserKubeconfig(userFields, command string) string {
+	exec := ""
+	if command != "" {
+		exec = "    exec:\n      apiVersion: client.authentication.k8s.io/v1beta1\n      command: " + command + "\n"
+	}
+	return `apiVersion: v1
+kind: Config
+current-context: spoke
+clusters:
+- name: spoke
+  cluster:
+    server: https://spoke.example.com:6443
+    certificate-authority-data: Y2FkYXRh
+users:
+- name: spoke
+  user:
+` + userFields + exec + `contexts:
+- name: spoke
+  context:
+    cluster: spoke
+    user: spoke
+`
+}
+
 const filePathCAKubeconfig = `apiVersion: v1
 kind: Config
 current-context: spoke
@@ -359,7 +385,27 @@ var _ = It("MaterializeFromKubeconfigParseErrors", func() {
 		},
 		"exec credentials unsupported": {
 			kubeconfig:  execKubeconfig,
-			wantErrText: "exec and file-path credentials are not supported",
+			wantErrText: `exec credential helper "aws"; exec credentials are not supported for connect; use credential type "provider" with provider "aws" instead`,
+		},
+		"exec next to an embedded token rejected": {
+			kubeconfig:  execUserKubeconfig("    token: static-token\n", "/usr/local/bin/aws-iam-authenticator"),
+			wantErrText: `use credential type "provider" with provider "aws" instead`,
+		},
+		"exec next to an embedded cert rejected": {
+			kubeconfig:  execUserKubeconfig("    client-certificate-data: Y2VydA==\n    client-key-data: a2V5\n", "kubelogin"),
+			wantErrText: `use credential type "provider" with provider "azure" instead`,
+		},
+		"gke exec helper names the gcp provider": {
+			kubeconfig:  execUserKubeconfig("", "gke-gcloud-auth-plugin"),
+			wantErrText: `use credential type "provider" with provider "gcp" instead`,
+		},
+		"unknown exec plugin rejected without a provider name": {
+			kubeconfig:  execUserKubeconfig("    token: static-token\n", "my-plugin"),
+			wantErrText: `uses an exec credential plugin; exec credentials are not supported for connect`,
+		},
+		"pasted EKS token rejected": {
+			kubeconfig:  execUserKubeconfig("    token: k8s-aws-v1.aHR0cHM6Ly9zdHM\n", ""),
+			wantErrText: `carries an EKS token (prefix "k8s-aws-v1."), which expires in minutes and cannot be renewed from a kubeconfig; use credential type "provider" with provider "aws" instead`,
 		},
 		"file-path certificate-authority rejected": {
 			kubeconfig:  filePathCAKubeconfig,
