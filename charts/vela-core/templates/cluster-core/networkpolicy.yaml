@@ -61,15 +61,16 @@ spec:
         - protocol: TCP
           port: 6443
     # No cloud identity endpoint is opened here. vela-cluster-core holds no cloud identity:
-    # the Pod Identity agent rule (169.254.170.23:80) moved to the aws credential provider's
-    # NetworkPolicy, with the identity itself.
+    # the Pod Identity agent rule (169.254.170.23:80) belongs to the aws credential
+    # provider's NetworkPolicy (cluster-gateway.providers.networkPolicy.enabled), with the
+    # identity itself.
     - to:
         - podSelector:
             matchLabels:
               {{- include "kubevela-cluster-gateway.selectorLabels" . | nindent 14 }}
       ports:
         - protocol: TCP
-          port: {{ .Values.multicluster.clusterGateway.port }}
+          port: {{ include "kubevela.clusterGateway.port" . }}
     {{- with .Values.clusterCore.networkPolicy.extraEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

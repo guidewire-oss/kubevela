@@ -1,0 +1,29 @@
+{{- if .Values.providers.aws.enabled }}
+{{- /* EKS Pod Identity hands the pod its AWS identity over plain HTTP on a
+       link-local address. IRSA needs nothing extra: it uses STS over 443. */}}
+{{- $egress := `- to:
+    - ipBlock:
+        cidr: 169.254.170.23/32
+  ports:
+    - protocol: TCP
+      port: 80` }}
+{{ include "cluster-gateway.provider" (dict "root" . "name" "aws" "values" .Values.providers.aws "allowlist" (list "allowedRoles") "egress" $egress) }}
+{{- end }}
+{{- if .Values.providers.azure.enabled }}
+---
+{{ include "cluster-gateway.provider" (dict "root" . "name" "azure" "values" .Values.providers.azure "allowlist" (list "allowedClusters" "allowedClientIds" "allowedTenantIds") "egress" "") }}
+{{- end }}
+{{- if .Values.providers.gcp.enabled }}
+---
+{{- /* GKE Workload Identity serves the pod's Google identity from the
+       metadata server, over plain HTTP on a link-local address. */}}
+{{- $egress := `- to:
+    - ipBlock:
+        cidr: 169.254.169.254/32
+  ports:
+    - protocol: TCP
+      port: 80
+    - protocol: TCP
+      port: 988` }}
+{{ include "cluster-gateway.provider" (dict "root" . "name" "gcp" "values" .Values.providers.gcp "allowlist" (list "allowedClusters" "allowedServiceAccounts") "egress" $egress) }}
+{{- end }}

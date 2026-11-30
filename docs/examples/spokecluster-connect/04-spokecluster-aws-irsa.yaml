@@ -4,7 +4,7 @@
 # identity bound to the provider's own ServiceAccount decides how it authenticates.
 #
 # For IRSA that ServiceAccount carries an eks.amazonaws.com/role-arn annotation, set via
-# clusterCore.providers.aws.serviceAccount.annotations in the chart.
+# cluster-gateway.providers.aws.serviceAccount.annotations in the chart.
 apiVersion: core.oam.dev/v1beta1
 kind: SpokeCluster
 metadata:
@@ -23,7 +23,7 @@ spec:
       region: us-east-1
       roleArn: arn:aws:iam::111122223333:role/oam-sc-prod-west-scoped
       # Required: must match the Condition sts:ExternalId on the role trust policy.
-      externalId: us-east-1/111122223333/hub-cluster/vela-system/kubevela-vela-core-provider-aws
+      externalId: us-east-1/111122223333/hub-cluster/vela-system/kubevela-cluster-gateway-provider-aws
   # The probe interval has nothing to do with token freshness: cluster-gateway
   # asks the provider for a new token before the old one expires, whether or not
   # anything probes the spoke.

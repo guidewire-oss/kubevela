@@ -30,7 +30,7 @@ e2e-setup-core-wo-auth:
 		--set controllerArgs.reSyncPeriod=1m		\
 	    --set optimize.disableComponentRevision=false        \
 	    --set image.tag=$(GIT_COMMIT)               \
-		--set multicluster.clusterGateway.image.repository=ghcr.io/oam-dev/cluster-gateway \
+		--set cluster-gateway.image=ghcr.io/oam-dev/cluster-gateway \
 		--set admissionWebhooks.patch.image.repository=ghcr.io/oam-dev/kube-webhook-certgen/kube-webhook-certgen \
 		--set featureGates.enableCueValidation=true \
 		--set featureGates.validateResourcesExist=true \
@@ -59,7 +59,7 @@ e2e-setup-core-w-auth:
 	    --set featureGates.validateComponentWhenSharding=true \
 	    --set featureGates.validateResourcesExist=true \
 	    --set multicluster.clusterGateway.enabled=true  \
-			--set multicluster.clusterGateway.image.repository=ghcr.io/oam-dev/cluster-gateway \
+			--set cluster-gateway.image=ghcr.io/oam-dev/cluster-gateway \
 			--set admissionWebhooks.patch.image.repository=ghcr.io/oam-dev/kube-webhook-certgen/kube-webhook-certgen \
 	    --set sharding.enabled=true                     \
 			--debug

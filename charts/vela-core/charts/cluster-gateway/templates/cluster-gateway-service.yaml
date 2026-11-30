@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "cluster-gateway.serviceName" . }}
+  namespace: {{ .Release.Namespace }}
+  {{- if or .Values.commonLabels .Values.serviceMonitor.enabled }}
+  labels:
+    {{- include "cluster-gateway.commonLabels" . | nindent 4 }}
+    {{- if .Values.serviceMonitor.enabled }}
+    {{- /* A ServiceMonitor selects the Service by label. */}}
+    {{- include "cluster-gateway.selectorLabels" . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  selector:
+    {{- include "cluster-gateway.selectorLabels" . | nindent 4 }}
+  ports:
+    - protocol: TCP
+      port: {{ .Values.port }}
+      targetPort: {{ .Values.port }}
+      {{- with .Values.service.portName }}
+      name: {{ . }}
+      {{- end }}

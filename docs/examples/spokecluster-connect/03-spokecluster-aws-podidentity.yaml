@@ -17,7 +17,7 @@
 #   <region>/<hubAccount>/<hubCluster>/<namespace>/<serviceAccount>
 #
 # The service-account segment MUST be the provider's ServiceAccount,
-# "<release>-vela-core-provider-aws" (for example "kubevela-vela-core-provider-aws"), not
+# "<release>-cluster-gateway-provider-aws" (for example "kubevela-cluster-gateway-provider-aws"), not
 # vela-cluster-core's. Getting this segment wrong is the most common cause of AssumeRole
 # being denied.
 apiVersion: core.oam.dev/v1beta1
@@ -38,9 +38,9 @@ spec:
       region: us-west-2
       # Per-cluster scoped role in the SPOKE's account, trusted by the hub base role.
       # Cross-account works through this same assume. The role must be on the aws
-      # provider's allowlist (clusterCore.providers.aws.allowedRoles).
+      # provider's allowlist (cluster-gateway.providers.aws.allowedRoles).
       roleArn: arn:aws:iam::111122223333:role/spokecluster-prod-east
-      externalId: us-west-2/111122223333/hub-cluster/vela-system/kubevela-vela-core-provider-aws
+      externalId: us-west-2/111122223333/hub-cluster/vela-system/kubevela-cluster-gateway-provider-aws
   probeIntervalSeconds: 30
   deletionPolicy: detach
 ---

@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -41,29 +40,16 @@ import (
 // awsProviderTemplate is the schema of the aws provider registration.
 var awsProviderTemplate = chartAWSProviderTemplate()
 
-// chartAWSProviderTemplate returns the template.cue the vela-core chart renders into the
-// aws provider registration, read from the chart itself so the tests judge the schema
-// that ships rather than a copy of it.
+// chartAWSProviderTemplate returns the schema the aws provider registration carries. It
+// is read from the cluster-gateway chart that the vela-core chart installs as a subchart,
+// so the tests judge the schema that ships rather than a copy of it.
 func chartAWSProviderTemplate() string {
-	const path = "../../../../../charts/vela-core/templates/cluster-core/providers/aws.yaml"
+	const path = "../../../../../charts/vela-core/charts/cluster-gateway/files/aws.cue"
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		panic(err)
 	}
-	const start, indent = "  template.cue: |\n", "    "
-	text := string(raw)
-	i := strings.Index(text, start)
-	if i < 0 {
-		panic("no template.cue in " + path)
-	}
-	var out []string
-	for _, line := range strings.Split(text[i+len(start):], "\n") {
-		if !strings.HasPrefix(line, indent) {
-			break
-		}
-		out = append(out, strings.TrimPrefix(line, indent))
-	}
-	return strings.Join(out, "\n") + "\n"
+	return string(raw)
 }
 
 // spokeClusterGVR mirrors v1beta1.SpokeClusterGVR as the metav1 type used on

@@ -1,0 +1,223 @@
+{{- if .Values.rbac.create }}
+{{- $legacy := include "cluster-gateway.legacyNames" . }}
+{{- $prefix := include "cluster-gateway.prefix" . }}
+{{- $sa := include "cluster-gateway.serviceAccountName" . }}
+{{- $clusterRole := ternary "open-cluster-management:cluster-gateway:managedcluster-reader" (printf "%s:apiserver" $prefix) (not (empty $legacy)) }}
+{{- $authReader := ternary "system:extension-apiserver-authentication-reader:cluster-gateway" (printf "system:extension-apiserver-authentication-reader:%s" $prefix) (not (empty $legacy)) }}
+{{- $secretNamespace := include "cluster-gateway.secretNamespace" . }}
+# What the gateway does against the hub API server as its own ServiceAccount.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $clusterRole }}
+  {{- with (include "cluster-gateway.commonLabels" .) }}
+  labels:
+    {{- . | nindent 4 }}
+  {{- end }}
+rules:
+  - apiGroups:
+      - cluster.open-cluster-management.io
+    resources:
+      - managedclusters
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - ""
+    resources:
+      - namespaces
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - mutatingwebhookconfigurations
+      - validatingwebhookconfigurations
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+      - mutatingadmissionpolicies
+      - mutatingadmissionpolicybindings
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - flowcontrol.apiserver.k8s.io
+    resources:
+      - prioritylevelconfigurations
+      - flowschemas
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - authorization.k8s.io
+    resources:
+      - subjectaccessreviews
+    verbs:
+      - "*"
+  # Delegated authentication: a client that reaches the gateway directly,
+  # not through the aggregator, presents a bearer token that the gateway
+  # checks with a TokenReview.
+  - apiGroups:
+      - authentication.k8s.io
+    resources:
+      - tokenreviews
+    verbs:
+      - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name:  {{ $clusterRole }}
+  {{- with (include "cluster-gateway.commonLabels" .) }}
+  labels:
+    {{- . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name:  {{ $clusterRole }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $authReader }}
+  namespace: kube-system
+  {{- with (include "cluster-gateway.commonLabels" .) }}
+  labels:
+    {{- . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: extension-apiserver-authentication-reader
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $prefix }}-secret-reader
+  namespace: {{ $secretNamespace }}
+  {{- with (include "cluster-gateway.commonLabels" .) }}
+  labels:
+    {{- . | nindent 4 }}
+  {{- end }}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - "secrets"
+    verbs:
+      - "*"
+  {{- if include "cluster-gateway.credentialPluginsEnabled" . }}
+  # Provider registrations are ConfigMaps in the secret namespace.
+  # cluster-gateway lists them by label. It does not get or watch them.
+  - apiGroups:
+      - ""
+    resources:
+      - "configmaps"
+    verbs:
+      - "list"
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $prefix }}-secret-reader
+  namespace: {{ $secretNamespace }}
+  {{- with (include "cluster-gateway.commonLabels" .) }}
+  labels:
+    {{- . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $prefix }}-secret-reader
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ .Release.Namespace }}
+{{- if include "cluster-gateway.credentialPluginsEnabled" . }}
+---
+# cluster-gateway asks for a token of its own ServiceAccount, with an audience
+# that names the provider it calls.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $prefix }}-credential-plugin-token
+  namespace: {{ .Release.Namespace }}
+  {{- with (include "cluster-gateway.commonLabels" .) }}
+  labels:
+    {{- . | nindent 4 }}
+  {{- end }}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - "serviceaccounts/token"
+    resourceNames:
+      - {{ $sa | quote }}
+    verbs:
+      - "create"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $prefix }}-credential-plugin-token
+  namespace: {{ .Release.Namespace }}
+  {{- with (include "cluster-gateway.commonLabels" .) }}
+  labels:
+    {{- . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $prefix }}-credential-plugin-token
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}
+{{- if .Values.proxyAccess.subjects }}
+---
+# Who may use the proxy subresource, which is how a client reaches a cluster.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "cluster-gateway.prefix" . }}:proxy
+  {{- with (include "cluster-gateway.commonLabels" .) }}
+  labels:
+    {{- . | nindent 4 }}
+  {{- end }}
+rules:
+  - apiGroups: [ "cluster.core.oam.dev" ]
+    resources: [ "clustergateways/proxy" ]
+    verbs: [ "get", "list", "watch", "create", "update", "patch", "delete" ]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "cluster-gateway.prefix" . }}:proxy
+  {{- with (include "cluster-gateway.commonLabels" .) }}
+  labels:
+    {{- . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "cluster-gateway.prefix" . }}:proxy
+subjects:
+  {{- tpl (toYaml .Values.proxyAccess.subjects) . | nindent 2 }}
+{{- end }}

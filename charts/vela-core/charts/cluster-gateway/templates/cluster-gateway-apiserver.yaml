@@ -1,0 +1,229 @@
+{{- if and .Values.serviceMonitor.enabled (not .Values.service.portName) }}
+{{- fail "serviceMonitor.enabled needs service.portName: a ServiceMonitor selects a Service port by name." }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "cluster-gateway.deploymentName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- if include "cluster-gateway.legacyNames" . }}
+    app: gateway
+    {{- else }}
+    {{- include "cluster-gateway.selectorLabels" . | nindent 4 }}
+    {{- end }}
+    {{- include "cluster-gateway.commonLabels" . | nindent 4 }}
+    {{- with .Values.deployment.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.deployment.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "cluster-gateway.selectorLabels" . | nindent 6 }}
+  {{- with .Values.deployment.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  template:
+    metadata:
+      labels:
+        {{- include "cluster-gateway.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if or .Values.podAnnotations .Values.proxyConfig.enabled }}
+      annotations:
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.proxyConfig.enabled }}
+        # The proxy config is read once at start: roll the pods when it changes.
+        checksum/proxy-config: {{ .Values.proxyConfig.clientIdentityExchanger | toJson | sha256sum }}
+        {{- end }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- /* The fixed-name install has always used the old spelling of this field. */}}
+      {{ ternary "serviceAccount" "serviceAccountName" (not (empty (include "cluster-gateway.legacyNames" .))) }}: {{ include "cluster-gateway.serviceAccountName" . }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or .Values.ocmIntegration.clusterProxy.enabled .Values.proxyConfig.enabled .Values.secureTLS.enabled .Values.extraVolumes }}
+      volumes:
+        {{- if .Values.ocmIntegration.clusterProxy.enabled }}
+        - name: proxy-client
+          secret:
+            secretName: proxy-client
+        - name: proxy-server-ca
+          secret:
+            secretName: proxy-server-ca
+        {{- end }}
+        {{- if .Values.proxyConfig.enabled }}
+        - name: proxy-config
+          configMap:
+            name: {{ include "cluster-gateway.proxyConfigName" . }}
+            defaultMode: 420
+        {{- end }}
+        {{- if .Values.secureTLS.enabled }}
+        - name: tls-cert-vol
+          secret:
+            secretName: {{ include "cluster-gateway.tlsSecretName" . }}
+            defaultMode: 420
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: {{ tpl .Values.deployment.containerName . }}
+          image: {{ include "cluster-gateway.image" . }}
+          imagePullPolicy: {{ include "cluster-gateway.imagePullPolicy" . }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args:
+            - --secure-port={{ .Values.port }}
+            - --secret-namespace={{ include "cluster-gateway.secretNamespace" . }}
+            {{- if .Values.ocmIntegration.enabled }}
+            - --ocm-integration=true
+            {{- if .Values.ocmIntegration.clusterProxy.enabled }}
+            - --proxy-host={{ .Values.ocmIntegration.clusterProxy.endpoint.host }}
+            - --proxy-port={{ .Values.ocmIntegration.clusterProxy.endpoint.port }}
+            - --proxy-ca-cert=/etc/ca/ca.crt
+            - --proxy-cert=/etc/tls/tls.crt
+            - --proxy-key=/etc/tls/tls.key
+            {{- end }}
+            {{- end }}
+            - --feature-gates={{ include "cluster-gateway.featureGates" . }}
+            {{- if .Values.proxyConfig.enabled }}
+            - --cluster-gateway-proxy-config=/etc/proxy-config/config.yaml
+            {{- end }}
+            {{- if .Values.secureTLS.enabled }}
+            - --tls-cert-file={{ .Values.secureTLS.certPath }}/tls.crt
+            - --tls-private-key-file={{ .Values.secureTLS.certPath }}/tls.key
+            {{- end }}
+            {{- with .Values.authorizationAlwaysAllowPaths }}
+            - --authorization-always-allow-paths={{ join "," . }}
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- if or .Values.ocmIntegration.clusterProxy.enabled .Values.proxyConfig.enabled .Values.secureTLS.enabled .Values.extraVolumeMounts }}
+          volumeMounts:
+            {{- if .Values.ocmIntegration.clusterProxy.enabled }}
+            - name: proxy-client
+              mountPath: "/etc/tls/"
+              readOnly: true
+            - name: proxy-server-ca
+              mountPath: "/etc/ca/"
+              readOnly: true
+            {{- end }}
+            {{- if .Values.proxyConfig.enabled }}
+            - name: proxy-config
+              mountPath: /etc/proxy-config
+              readOnly: true
+            {{- end }}
+            {{- if .Values.secureTLS.enabled }}
+            - name: tls-cert-vol
+              mountPath: {{ .Values.secureTLS.certPath }}
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - containerPort: {{ .Values.port }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.affinity }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if .Values.podAntiAffinity.enabled }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "cluster-gateway.selectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+              weight: 100
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if .Values.proxyConfig.enabled }}
+---
+# The global ClusterGatewayProxyConfiguration, read with
+# --cluster-gateway-proxy-config. It only has an effect with the
+# ClientIdentityPenetration feature gate.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cluster-gateway.proxyConfigName" . }}
+  namespace: {{ .Release.Namespace }}
+  {{- with (include "cluster-gateway.commonLabels" .) }}
+  labels:
+    {{- . | nindent 4 }}
+  {{- end }}
+data:
+  config.yaml: |
+    apiVersion: cluster.core.oam.dev/v1alpha1
+    kind: ClusterGatewayProxyConfiguration
+    spec:
+      clientIdentityExchanger:
+        {{- toYaml .Values.proxyConfig.clientIdentityExchanger | nindent 8 }}
+{{- end }}
+{{- if and .Values.serviceMonitor.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1") }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "cluster-gateway.prefix" . }}-metrics
+  namespace: {{ .Release.Namespace }}
+  {{- if or .Values.serviceMonitor.additionalLabels .Values.commonLabels }}
+  labels:
+    {{- include "cluster-gateway.commonLabels" . | nindent 4 }}
+    {{- with .Values.serviceMonitor.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  endpoints:
+    - honorLabels: true
+      interval: {{ .Values.serviceMonitor.interval }}
+      path: /metrics
+      port: {{ .Values.service.portName }}
+      scheme: {{ .Values.serviceMonitor.scheme }}
+      {{- with .Values.serviceMonitor.tlsConfig }}
+      tlsConfig:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.serviceMonitor.bearerTokenFile }}
+      bearerTokenFile: {{ . }}
+      {{- end }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      {{- include "cluster-gateway.selectorLabels" . | nindent 6 }}
+{{- end }}

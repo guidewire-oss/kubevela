@@ -1,0 +1,34 @@
+{{- if .Values.multicluster.enabled }}
+# Who, on the vela-core side, may reach a managed cluster through the proxy subresource
+# of cluster-gateway: the vela-core ServiceAccount and the kubevela:client group.
+#
+# cluster-gateway itself is installed by the cluster-gateway subchart and runs under its
+# own ServiceAccount. This grant stays here, and not in the subchart's
+# proxyAccess.subjects, because the name of the vela-core ServiceAccount depends on this
+# chart's serviceAccount.* and fullnameOverride values, which a subchart cannot read.
+# vela-cluster-core has the same right in its own ClusterRole.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "kubevela.fullname" . }}:cluster-gateway:proxy
+rules:
+  - apiGroups: [ "cluster.core.oam.dev" ]
+    resources: [ "clustergateways/proxy" ]
+    verbs: [ "get", "list", "watch", "create", "update", "patch", "delete" ]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "kubevela.fullname" . }}:cluster-gateway:proxy
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "kubevela.fullname" . }}:cluster-gateway:proxy
+subjects:
+  - kind: Group
+    name: kubevela:client
+    apiGroup: rbac.authorization.k8s.io
+  - kind: ServiceAccount
+    name: {{ include "kubevela.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

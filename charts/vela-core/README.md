@@ -121,20 +121,32 @@ helm install --create-namespace -n vela-system kubevela kubevela/vela-core --wai
 | `multicluster.enabled`                                        | Whether to enable multi-cluster                                                             | `true`                           |
 | `multicluster.metrics.enabled`                                | Whether to enable multi-cluster metrics collect                                             | `false`                          |
 | `multicluster.clusterGateway.direct`                          | controller will connect to ClusterGateway directly instead of going to Kubernetes APIServer | `true`                           |
-| `multicluster.clusterGateway.replicaCount`                    | ClusterGateway replica count                                                                | `1`                              |
-| `multicluster.clusterGateway.port`                            | ClusterGateway port                                                                         | `9443`                           |
-| `multicluster.clusterGateway.image.repository`                | ClusterGateway image repository                                                             | `oamdev/cluster-gateway`         |
-| `multicluster.clusterGateway.image.tag`                       | ClusterGateway image tag                                                                    | `v1.9.0-alpha.2`                 |
-| `multicluster.clusterGateway.image.pullPolicy`                | ClusterGateway image pull policy                                                            | `IfNotPresent`                   |
-| `multicluster.clusterGateway.resources.requests.cpu`          | ClusterGateway cpu request                                                                  | `50m`                            |
-| `multicluster.clusterGateway.resources.requests.memory`       | ClusterGateway memory request                                                               | `20Mi`                           |
-| `multicluster.clusterGateway.resources.limits.cpu`            | ClusterGateway cpu limit                                                                    | `500m`                           |
-| `multicluster.clusterGateway.resources.limits.memory`         | ClusterGateway memory limit                                                                 | `200Mi`                          |
-| `multicluster.clusterGateway.secureTLS.enabled`               | Whether to enable secure TLS                                                                | `true`                           |
-| `multicluster.clusterGateway.secureTLS.certPath`              | Path to the certificate file                                                                | `/etc/k8s-cluster-gateway-certs` |
-| `multicluster.clusterGateway.secureTLS.certManager.enabled`   | Whether to enable cert-manager                                                              | `false`                          |
-| `multicluster.clusterGateway.serviceMonitor.enabled`          | Whether to enable service monitor                                                           | `false`                          |
-| `multicluster.clusterGateway.serviceMonitor.additionalLabels` | Additional labels for service monitor                                                       | `{}`                             |
+
+### cluster-gateway parameters
+
+cluster-gateway is installed by the `cluster-gateway` subchart when `multicluster.enabled` is true. Everything under `cluster-gateway` is passed to that chart; `charts/cluster-gateway/README.md` lists every value, including the credential providers (`cluster-gateway.providers.aws`, `.azure`, `.gcp`). The old `multicluster.clusterGateway.*` keys (other than `direct`) and `clusterCore.providers.*` have moved here, and the install fails with a pointer when one of them is set.
+
+| Name | Description | Value |
+| ---- | ----------- | ----- |
+| `cluster-gateway.image` | ClusterGateway image repository | `oamdev/cluster-gateway` |
+| `cluster-gateway.tag` | ClusterGateway image tag | `v1.9.0-alpha.2` |
+| `cluster-gateway.imagePullPolicy` | ClusterGateway image pull policy | `IfNotPresent` |
+| `cluster-gateway.imageRegistry` | Image registry prefix of the gateway and provider images. Must equal `imageRegistry`. | `""` |
+| `cluster-gateway.replicas` | ClusterGateway replica count | `1` |
+| `cluster-gateway.port` | ClusterGateway port | `9443` |
+| `cluster-gateway.resources.requests.cpu` | ClusterGateway cpu request | `50m` |
+| `cluster-gateway.resources.requests.memory` | ClusterGateway memory request | `20Mi` |
+| `cluster-gateway.resources.limits.cpu` | ClusterGateway cpu limit | `500m` |
+| `cluster-gateway.resources.limits.memory` | ClusterGateway memory limit | `200Mi` |
+| `cluster-gateway.secureTLS.enabled` | Whether to enable secure TLS | `true` |
+| `cluster-gateway.secureTLS.certPath` | Path to the certificate file | `/etc/k8s-cluster-gateway-certs` |
+| `cluster-gateway.secureTLS.secretName` | Secret that holds the serving certificate. vela-core mounts its CA from the same Secret. | `<fullname>-cluster-gateway-tls-v2` |
+| `cluster-gateway.secureTLS.certManager.enabled` | Whether to enable cert-manager | `false` |
+| `cluster-gateway.serviceMonitor.enabled` | Whether to create a ServiceMonitor for the gateway | `false` |
+| `cluster-gateway.serviceMonitor.additionalLabels` | Additional labels for the ServiceMonitor | `{}` |
+| `cluster-gateway.featureGates.ClientIdentityPenetration` | Pass the client identity on to the managed cluster. Must equal `authentication.enabled`. | `false` |
+| `cluster-gateway.featureGate.clusterCredentialPlugins` | Start the gateway with the ClusterCredentialPlugins feature gate with no provider enabled | `false` |
+| `cluster-gateway.providers.aws.enabled` | Install the aws credential provider | `false` |
 
 ### Test parameters
 

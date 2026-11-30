@@ -1,0 +1,56 @@
+{{- if .Values.apiService.enabled }}
+{{- /*
+1.  Look for the APIService in the cluster.
+2.a It does not exist: create it.
+2.b It exists without Helm annotations: leave it alone, another controller owns it.
+2.c It exists with Helm annotations: it is ours, keep it up to date.
+lookup returns nothing under `helm template`, so the object is always rendered there.
+*/ -}}
+{{- $name := include "cluster-gateway.apiServiceName" . }}
+{{- $apiSvc := (lookup "apiregistration.k8s.io/v1" "APIService" "" $name) }}
+{{- $shouldAdopt := (not $apiSvc) }}
+{{- if not $shouldAdopt }}
+  {{- if $apiSvc.metadata.annotations }}
+    {{- $shouldAdopt = (index ($apiSvc).metadata.annotations "meta.helm.sh/release-name") }}
+  {{- end }}
+{{- end }}
+{{- if $shouldAdopt }}
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  name: {{ $name }}
+  {{- if and .Values.secureTLS.enabled .Values.secureTLS.certManager.enabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: "{{ .Release.Namespace }}/{{ include "cluster-gateway.prefix" . }}-tls"
+  {{- end }}
+  labels:
+    api: cluster-extension-apiserver
+    apiserver: "true"
+    {{- include "cluster-gateway.commonLabels" . | nindent 4 }}
+spec:
+  version: v1alpha1
+  group: cluster.core.oam.dev
+  groupPriorityMinimum: 2000
+  service:
+    name: {{ include "cluster-gateway.serviceName" . }}
+    namespace:  {{ .Release.Namespace }}
+    port: {{ .Values.port }}
+  versionPriority: 10
+  insecureSkipTLSVerify: {{ not .Values.secureTLS.enabled }}
+  {{- if .Values.secureTLS.enabled }}
+  {{- /* Keep a caBundle that is already valid, so that an upgrade does not
+         reset it to the placeholder before the patch Job runs again. */}}
+  {{- $caBundle := "Cg==" }}
+  {{- if $apiSvc }}
+    {{- if $apiSvc.spec }}
+      {{- if hasKey $apiSvc.spec "caBundle" }}
+        {{- if ne $apiSvc.spec.caBundle "Cg==" }}
+          {{- $caBundle = $apiSvc.spec.caBundle }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+  caBundle: {{ $caBundle }}
+  {{- end }}
+{{- end }}
+{{- end }}

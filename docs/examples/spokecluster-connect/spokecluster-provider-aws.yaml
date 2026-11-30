@@ -6,10 +6,10 @@
 # proxies a request, and keeps the answer in memory.
 #
 # Before this works:
-#   - the provider is installed: clusterCore.providers.aws.enabled=true in the
-#     vela-core chart, with this role on clusterCore.providers.aws.allowedRoles
+#   - the provider is installed: cluster-gateway.providers.aws.enabled=true in the
+#     vela-core chart, with this role on cluster-gateway.providers.aws.allowedRoles
 #   - an AWS identity (Pod Identity association or IRSA) is bound to the
-#     provider's ServiceAccount, <release>-vela-core-provider-aws, not to
+#     provider's ServiceAccount, <release>-cluster-gateway-provider-aws, not to
 #     vela-cluster-core's
 #   - the role trusts that identity with the external ID below
 #
@@ -31,4 +31,4 @@ spec:
         region: us-west-2
         roleArn: arn:aws:iam::222222222222:role/vela-spoke-b
         # Must match the Condition sts:ExternalId on the role trust policy.
-        externalId: us-west-2/111111111111/hub1/vela-system/kubevela-vela-core-provider-aws
+        externalId: us-west-2/111111111111/hub1/vela-system/kubevela-cluster-gateway-provider-aws

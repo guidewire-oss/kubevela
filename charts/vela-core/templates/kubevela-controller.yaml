@@ -281,8 +281,8 @@ spec:
             {{ if .Values.multicluster.enabled }}
             - "--enable-cluster-gateway"
             {{ if .Values.multicluster.clusterGateway.direct }}
-            - "--cluster-gateway-url={{ .Release.Name }}-cluster-gateway-service:9443"
-            {{ if .Values.multicluster.clusterGateway.secureTLS.enabled }}
+            - "--cluster-gateway-url={{ .Release.Name }}-cluster-gateway-service:{{ include "kubevela.clusterGateway.port" . }}"
+            {{ if include "kubevela.clusterGateway.secureTLS" . }}
             - "--cluster-gateway-ca-file=/cluster-gateway-tls-cert/ca"
             {{ end }}
             {{ end }}
@@ -381,20 +381,20 @@ spec:
             timeoutSeconds: {{ .Values.livenessProbe.timeoutSeconds }}
             failureThreshold: {{ .Values.livenessProbe.failureThreshold }}
             successThreshold: {{ .Values.livenessProbe.successThreshold }}
-          {{ if or .Values.admissionWebhooks.enabled (and .Values.multicluster.enabled .Values.multicluster.clusterGateway.secureTLS.enabled .Values.multicluster.clusterGateway.direct) }}
+          {{ if or .Values.admissionWebhooks.enabled (and .Values.multicluster.enabled (include "kubevela.clusterGateway.secureTLS" .) .Values.multicluster.clusterGateway.direct) }}
           volumeMounts:
           {{ if .Values.admissionWebhooks.enabled }}
             - mountPath: {{ .Values.admissionWebhooks.certificate.mountPath }}
               name: tls-cert-vol
               readOnly: true
           {{ end }}
-          {{ if and .Values.multicluster.enabled .Values.multicluster.clusterGateway.secureTLS.enabled .Values.multicluster.clusterGateway.direct }}
+          {{ if and .Values.multicluster.enabled (include "kubevela.clusterGateway.secureTLS" .) .Values.multicluster.clusterGateway.direct }}
             - mountPath: /cluster-gateway-tls-cert
               name: tls-cert-vol-cg
               readOnly: true
           {{ end }}
           {{ end }}
-      {{ if or .Values.admissionWebhooks.enabled (and .Values.multicluster.enabled .Values.multicluster.clusterGateway.secureTLS.enabled .Values.multicluster.clusterGateway.direct) }}
+      {{ if or .Values.admissionWebhooks.enabled (and .Values.multicluster.enabled (include "kubevela.clusterGateway.secureTLS" .) .Values.multicluster.clusterGateway.direct) }}
       volumes:
       {{ if .Values.admissionWebhooks.enabled }}
         - name: tls-cert-vol
@@ -402,11 +402,11 @@ spec:
             defaultMode: 420
             secretName: {{ template "kubevela.fullname" . }}-admission
       {{ end }}
-      {{ if and .Values.multicluster.enabled .Values.multicluster.clusterGateway.secureTLS.enabled .Values.multicluster.clusterGateway.direct }}
+      {{ if and .Values.multicluster.enabled (include "kubevela.clusterGateway.secureTLS" .) .Values.multicluster.clusterGateway.direct }}
         - name: tls-cert-vol-cg
           secret:
             defaultMode: 420
-            secretName: {{ template "kubevela.fullname" . }}-cluster-gateway-tls-v2
+            secretName: {{ include "kubevela.clusterGateway.tlsSecretName" . }}
       {{ end }}
       {{ end }}
       {{- with .Values.nodeSelector }}
@@ -482,30 +482,4 @@ spec:
   selector:
     matchLabels:
       component: vela-core-controller
-{{- end -}}
-
-{{- if and (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1") .Values.multicluster.metrics.enabled .Values.multicluster.clusterGateway.serviceMonitor.enabled }}
----
-apiVersion: monitoring.coreos.com/v1
-kind: ServiceMonitor
-metadata:
-  name: {{ include "kubevela.fullname" . }}-cluster-gateway-metrics
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- with .Values.multicluster.clusterGateway.serviceMonitor.additionalLabels }}
-      {{- toYaml . | nindent 4 }}
-    {{- end }}
-spec:
-  endpoints:
-    - honorLabels: true
-      interval: 10s
-      path: /metrics
-      port: default
-      scheme: http
-  namespaceSelector:
-    matchNames:
-      - {{ .Release.Namespace }}
-  selector:
-    matchLabels:
-      {{- include "kubevela-cluster-gateway.selectorLabels" . | nindent 4 }}
 {{- end -}}

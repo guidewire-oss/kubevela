@@ -22,3 +22,17 @@ appVersion: 0.1.0
 
 home: https://kubevela.io
 icon: https://kubevela.io/img/logo.svg
+
+# cluster-gateway is an installation of its own: this chart does not template it, it
+# installs the cluster-gateway chart as a subchart when multicluster.enabled is true.
+#
+# POC: charts/cluster-gateway is a vendored, unpacked copy of charts/cluster-gateway from
+# the cluster-gateway repository, so that helm template and helm install work with no
+# network and no `helm dependency update`. Do not edit it here. Refresh it with
+#   hack/charts/sync-cluster-gateway-chart.sh <path to a cluster-gateway checkout>
+# A release must not ship the copy: it must name a published chart version and its
+# repository here, and drop charts/cluster-gateway from the source tree.
+dependencies:
+  - name: cluster-gateway
+    version: 0.2.0
+    condition: multicluster.enabled

@@ -240,90 +240,143 @@ clusterCore:
     readOnlyRootFilesystem: true
     runAsNonRoot: true
     runAsUser: 65532
-  ## Credential providers. A provider is a separate pod that cluster-gateway asks for a
-  ## short-lived spoke credential when it proxies a request. vela-cluster-core and
-  ## cluster-gateway hold no cloud identity; the provider's ServiceAccount does.
-  ## Enabling a provider requires featureGates.enableClusterInfrastructure and turns on
-  ## the ClusterCredentialPlugins feature gate of cluster-gateway.
-  providers:
-    ## @param clusterCore.providers.aws.enabled Install the aws credential provider: a Deployment, Service, ServiceAccount, a ClusterRole and binding for TokenReview, serving certificate, allowlist ConfigMap, registration ConfigMap, PodDisruptionBudget and (with clusterCore.networkPolicy.enabled) a NetworkPolicy. Requires featureGates.enableClusterInfrastructure.
-    ## @param clusterCore.providers.aws.image.repository Image repository of the aws credential provider (built from providers/aws in the cluster-gateway repository). Prefixed with imageRegistry.
-    ## @param clusterCore.providers.aws.image.tag Image tag of the aws credential provider.
-    ## @param clusterCore.providers.aws.image.pullPolicy Image pull policy of the aws credential provider.
-    ## @param clusterCore.providers.aws.replicas Replicas of the aws credential provider. It keeps no state and needs no leader election. A PodDisruptionBudget with minAvailable 1 is rendered when this is above 1.
-    ## @param clusterCore.providers.aws.allowedRoles IAM role ARNs the provider may assume. An entry is an exact ARN, or a template in which {cluster} stands for the requesting cluster's name, for example arn:aws:iam::222222222222:role/vela-{cluster}. Empty (the default) refuses every role.
-    ## @param clusterCore.providers.aws.serviceAccount.annotations Annotations for the provider's ServiceAccount. For IRSA set eks.amazonaws.com/role-arn to the hub role. For EKS Pod Identity leave empty and create the association for this ServiceAccount instead.
-    ## @param clusterCore.providers.aws.resources.limits.cpu CPU limit of the aws credential provider
-    ## @param clusterCore.providers.aws.resources.limits.memory Memory limit of the aws credential provider
-    ## @param clusterCore.providers.aws.resources.requests.cpu CPU request of the aws credential provider
-    ## @param clusterCore.providers.aws.resources.requests.memory Memory request of the aws credential provider
-    aws:
-      enabled: false
-      image:
-        repository: oamdev/cluster-gateway-provider-aws
-        tag: latest
-        pullPolicy: IfNotPresent
-      replicas: 2
-      allowedRoles: []
-      serviceAccount:
-        annotations: {}
-      resources:
-        limits:
-          cpu: 200m
-          memory: 128Mi
-        requests:
-          cpu: 20m
-          memory: 32Mi
 
 ## @section MultiCluster parameters
 
 ## @param multicluster.enabled Whether to enable multi-cluster
 ## @param multicluster.metrics.enabled Whether to enable multi-cluster metrics collect
 ## @param multicluster.clusterGateway.direct controller will connect to ClusterGateway directly instead of going to Kubernetes APIServer
-## @param multicluster.clusterGateway.replicaCount ClusterGateway replica count
-## @param multicluster.clusterGateway.port ClusterGateway port
-## @param multicluster.clusterGateway.image.repository ClusterGateway image repository
-## @param multicluster.clusterGateway.image.tag ClusterGateway image tag
-## @param multicluster.clusterGateway.image.pullPolicy ClusterGateway image pull policy
-## @param multicluster.clusterGateway.resources.requests.cpu ClusterGateway cpu request
-## @param multicluster.clusterGateway.resources.requests.memory ClusterGateway memory request
-## @param multicluster.clusterGateway.resources.limits.cpu ClusterGateway cpu limit
-## @param multicluster.clusterGateway.resources.limits.memory ClusterGateway memory limit
-## @param multicluster.clusterGateway.secureTLS.enabled Whether to enable secure TLS
-## @param multicluster.clusterGateway.secureTLS.certPath Path to the certificate file
-## @param multicluster.clusterGateway.secureTLS.certManager.enabled Whether to enable cert-manager
-## @param multicluster.clusterGateway.serviceMonitor.enabled Whether to enable service monitor
-## @param multicluster.clusterGateway.serviceMonitor.additionalLabels Additional labels for service monitor
-## @param multicluster.clusterGateway.credentialPlugins.enabled Start cluster-gateway with the ClusterCredentialPlugins feature gate, which lets it serve gateway Secrets of type Provider by calling a registered credential provider. Forced on when any clusterCore.providers entry is enabled. Set it alone to install a provider by hand, for example the test provider on k3d. Needs a cluster-gateway image that knows the gate; an older image refuses to start on an unknown feature gate.
 multicluster:
   enabled: true
   metrics:
     enabled: false
   clusterGateway:
     direct: true
-    serviceMonitor:
+
+## @section cluster-gateway parameters
+## cluster-gateway is installed by the cluster-gateway subchart when multicluster.enabled
+## is true. Everything under this key is passed to that chart; its README lists every
+## value (charts/cluster-gateway/README.md). The defaults below make the subchart render
+## the gateway under the names, labels, port and TLS Secret this chart has always used,
+## so an existing install upgrades in place.
+##
+## Names are template strings: the subchart renders them with tpl. They may refer to
+## .Release only.
+##
+## Two values repeat a setting of this chart, because a subchart cannot read its parent's
+## values, and the install fails when they disagree:
+##   cluster-gateway.featureGates.ClientIdentityPenetration   must equal authentication.enabled
+##   cluster-gateway.imageRegistry                            must equal imageRegistry
+## imagePullSecrets, nodeSelector, tolerations, affinity, podSecurityContext and
+## securityContext of this chart no longer reach the gateway pods either: set them under
+## cluster-gateway as well when you set them here.
+## @param cluster-gateway.legacyNames Keep the fixed names of the standalone cluster-gateway chart. Must stay false here.
+## @param cluster-gateway.secretNamespace Namespace of the cluster Secrets and provider registrations. Empty means the release namespace, which is what vela-core and vela-cluster-core expect.
+## @param cluster-gateway.image ClusterGateway image repository
+## @param cluster-gateway.tag ClusterGateway image tag
+## @param cluster-gateway.imagePullPolicy ClusterGateway image pull policy
+## @param cluster-gateway.imageRegistry Image registry prefix of the gateway and provider images. Must equal imageRegistry.
+## @param cluster-gateway.replicas ClusterGateway replica count
+## @param cluster-gateway.port ClusterGateway port
+## @param cluster-gateway.resources.requests.cpu ClusterGateway cpu request
+## @param cluster-gateway.resources.requests.memory ClusterGateway memory request
+## @param cluster-gateway.resources.limits.cpu ClusterGateway cpu limit
+## @param cluster-gateway.resources.limits.memory ClusterGateway memory limit
+## @param cluster-gateway.secureTLS.enabled Whether to enable secure TLS
+## @param cluster-gateway.secureTLS.certPath Path to the certificate file
+## @param cluster-gateway.secureTLS.secretName Secret that holds the serving certificate. vela-core mounts its CA from the same Secret.
+## @param cluster-gateway.secureTLS.certManager.enabled Whether to enable cert-manager
+## @param cluster-gateway.serviceMonitor.enabled Whether to create a ServiceMonitor for the gateway
+## @param cluster-gateway.serviceMonitor.additionalLabels Additional labels for the ServiceMonitor
+## @param cluster-gateway.featureGates.APIPriorityAndFairness Feature gate of the gateway
+## @param cluster-gateway.featureGates.ClientIdentityPenetration Pass the client identity on to the managed cluster. Must equal authentication.enabled.
+## @param cluster-gateway.featureGate.clusterCredentialPlugins Start the gateway with the ClusterCredentialPlugins feature gate with no provider enabled, to install a provider by hand (for example the test provider on k3d). Enabling a provider below turns it on by itself.
+## @param cluster-gateway.providers.aws.enabled Install the aws credential provider. See the cluster-gateway chart README for its values (allowedRoles, serviceAccount.annotations, image, replicas) and for providers.azure and providers.gcp.
+## @skip cluster-gateway.selectorLabels
+## @skip cluster-gateway.deployment
+## @skip cluster-gateway.service
+## @skip cluster-gateway.podAnnotations
+## @skip cluster-gateway.podAntiAffinity
+## @skip cluster-gateway.authorizationAlwaysAllowPaths
+## @skip cluster-gateway.proxyConfig
+## @skip cluster-gateway.serviceAccount
+## @skip cluster-gateway.rbac
+cluster-gateway:
+  legacyNames: false
+  secretNamespace: ""
+  image: oamdev/cluster-gateway
+  tag: v1.9.0-alpha.2
+  imagePullPolicy: IfNotPresent
+  imageRegistry: ""
+  replicas: 1
+  port: 9443
+  resources:
+    requests:
+      cpu: 50m
+      memory: 20Mi
+    limits:
+      cpu: 500m
+      memory: 200Mi
+  # The labels the gateway Deployment has always selected its pods with. A Deployment's
+  # selector cannot change, so these must not either.
+  selectorLabels:
+    app.kubernetes.io/name: vela-core-cluster-gateway
+    app.kubernetes.io/instance: "{{ .Release.Name }}-cluster-gateway"
+  deployment:
+    containerName: '{{ if contains "vela-core" .Release.Name }}{{ .Release.Name }}{{ else }}{{ .Release.Name }}-vela-core{{ end }}-cluster-gateway'
+    strategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxSurge: 1
+        maxUnavailable: 1
+  service:
+    portName: default
+  podAnnotations:
+    prometheus.io/path: /metrics
+    prometheus.io/port: "9443"
+    prometheus.io/scrape: "true"
+    prometheus.io/scheme: "https"
+  podAntiAffinity:
+    enabled: true
+  # The gateway runs under a ServiceAccount of its own, with the permissions the subchart
+  # binds to it. It no longer shares the vela-core ServiceAccount.
+  serviceAccount:
+    create: true
+  rbac:
+    create: true
+  authorizationAlwaysAllowPaths:
+    - /healthz
+    - /readyz
+    - /livez
+    - /metrics
+  featureGates:
+    APIPriorityAndFairness: false
+    ClientIdentityPenetration: false
+  featureGate:
+    clusterCredentialPlugins: false
+  # Identity pass-through for the kubevela:ux group. It takes effect with the
+  # ClientIdentityPenetration feature gate.
+  proxyConfig:
+    enabled: true
+    clientIdentityExchanger:
+      rules:
+        - name: super-user
+          source:
+            group: kubevela:ux
+          type: PrivilegedIdentityExchanger
+  secureTLS:
+    enabled: true
+    certPath: /etc/k8s-cluster-gateway-certs
+    # <vela-core fullname>-cluster-gateway-tls-v2, the Secret this chart has always used.
+    secretName: '{{ if contains "vela-core" .Release.Name }}{{ .Release.Name }}{{ else }}{{ .Release.Name }}-vela-core{{ end }}-cluster-gateway-tls-v2'
+    certManager:
       enabled: false
-      additionalLabels: { }
-    replicaCount: 1
-    port: 9443
-    image:
-      repository: oamdev/cluster-gateway
-      tag: v1.9.0-alpha.2
-      pullPolicy: IfNotPresent
-    resources:
-      requests:
-        cpu: 50m
-        memory: 20Mi
-      limits:
-        cpu: 500m
-        memory: 200Mi
-    credentialPlugins:
+  serviceMonitor:
+    enabled: false
+    additionalLabels: {}
+  providers:
+    aws:
       enabled: false
-    secureTLS:
-      enabled: true
-      certManager:
-        enabled: false
-      certPath: /etc/k8s-cluster-gateway-certs
 
 
 ## @section Test parameters

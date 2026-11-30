@@ -1,0 +1,258 @@
+# Image of the cluster-gateway instances. Either the repository as a string,
+# with `tag` beside it, or a map:
+#   image:
+#     repository: oamdev/cluster-gateway
+#     tag: v1.2.3
+#     pullPolicy: IfNotPresent
+image: oamdev/cluster-gateway
+
+# Image tag when `image` is a string, and the fallback when image.tag is
+# empty. Default: "v" + the chart version.
+tag:
+
+# Pull policy when `image` is a string, and the fallback for image.pullPolicy.
+imagePullPolicy: IfNotPresent
+
+# Prefix of every image of this chart, for example "registry.example.com/".
+imageRegistry: ""
+
+imagePullSecrets: []
+
+# Number of replicas
+replicas: 1
+
+# The namespace the gateway reads cluster Secrets, and provider registrations,
+# from. Empty means the release namespace.
+secretNamespace: open-cluster-management-credentials
+
+# Create that namespace. It is never created when it is the release namespace.
+createSecretNamespace: true
+
+# Keep the fixed object names of the standalone chart: gateway-deployment,
+# gateway-service, ServiceAccount cluster-gateway. Set to false, or set
+# nameOverride or fullnameOverride, to derive names from the release instead:
+# <release>-<chart name>.
+legacyNames: true
+nameOverride: ""
+# Goes through tpl: "{{ .Release.Name }}-cluster-gateway" works.
+fullnameOverride: ""
+
+# Labels added to every object of the gateway.
+commonLabels: {}
+
+# The labels that select the gateway pods. Empty: `app: gateway` with the
+# fixed names, the app.kubernetes.io name and instance otherwise. A
+# Deployment's selector cannot change, so a chart that takes over an existing
+# Deployment sets the labels that Deployment has. Values go through tpl.
+selectorLabels: {}
+
+deployment:
+  # Name of the Deployment. Goes through tpl.
+  name: ""
+  # Name of the container. Goes through tpl.
+  containerName: gateway
+  labels: {}
+  annotations: {}
+  # The update strategy, as in the Deployment spec.
+  strategy: {}
+
+service:
+  # Name of the Service. Goes through tpl.
+  name: ""
+  # Name of the Service port. A ServiceMonitor needs one.
+  portName: ""
+
+serviceAccount:
+  # Create the ServiceAccount the gateway runs as.
+  create: true
+  # Its name. Goes through tpl. With create=false, an existing account.
+  name: ""
+  annotations: {}
+
+rbac:
+  # Bind the permissions the gateway needs to its ServiceAccount. Turn it off
+  # only when that account already has them.
+  create: true
+
+# Subjects that may use the proxy subresource of every cluster, as RBAC
+# subjects. Empty renders nothing. Goes through tpl. Example:
+#   - kind: Group
+#     name: kubevela:client
+#     apiGroup: rbac.authorization.k8s.io
+proxyAccess:
+  subjects: []
+
+# The port the gateway serves on, and the Service port.
+port: 9443
+
+resources: {}
+podLabels: {}
+podAnnotations: {}
+podSecurityContext: {}
+securityContext: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+# Prefer to spread the gateway pods over nodes. Used when affinity is empty.
+podAntiAffinity:
+  enabled: false
+
+# Paths that skip authorization, for --authorization-always-allow-paths.
+# Example: ["/healthz", "/readyz", "/livez", "/metrics"]
+authorizationAlwaysAllowPaths: []
+
+# More arguments, volumes and mounts for the gateway container.
+extraArgs: []
+extraVolumes: []
+extraVolumeMounts: []
+
+# TLS of the aggregated API. Off: the gateway serves a self-signed certificate
+# and the APIService skips verification.
+secureTLS:
+  enabled: false
+  # Where the certificate is mounted.
+  certPath: /etc/k8s-cluster-gateway-certs
+  # The Secret that holds it. Default: <prefix>-tls. Goes through tpl.
+  secretName: ""
+  # Without cert-manager, two hook Jobs create the certificate and write its
+  # CA into the APIService.
+  jobPatch:
+    image:
+      repository: oamdev/kube-webhook-certgen
+      tag: v2.4.1
+      pullPolicy: IfNotPresent
+  certManager:
+    enabled: false
+    duration: 8760h
+
+apiService:
+  # Register the aggregated API. An APIService that exists in the cluster and
+  # was not made by Helm is left alone.
+  enabled: true
+
+# The global ClusterGatewayProxyConfiguration, passed with
+# --cluster-gateway-proxy-config. It takes effect with the feature gate
+# ClientIdentityPenetration.
+proxyConfig:
+  enabled: false
+  # Name of its ConfigMap. Default: <prefix>-proxy-config. Goes through tpl.
+  name: ""
+  # spec.clientIdentityExchanger of the configuration. Example:
+  #   rules:
+  #     - name: super-user
+  #       source:
+  #         group: kubevela:ux
+  #       type: PrivilegedIdentityExchanger
+  clientIdentityExchanger:
+    rules: []
+
+serviceMonitor:
+  # Needs the Prometheus operator CRDs and service.portName.
+  enabled: false
+  additionalLabels: {}
+  interval: 10s
+  scheme: https
+  tlsConfig:
+    insecureSkipVerify: true
+  bearerTokenFile: ""
+
+ocmIntegration:
+  enabled: false
+  clusterProxy:
+    enabled: false
+    endpoint:
+      host: proxy-entrypoint.open-cluster-management-cluster-proxy
+      port: 8090
+
+featureGate:
+  healthiness: false
+  secretCache: false
+  # Enables the "Provider" credential type: a cluster Secret names a cluster
+  # credential plugin and holds no credential. Off by default. Turned on
+  # automatically when a provider below is enabled. Set it alone for a
+  # provider that is installed by hand, such as the test provider.
+  clusterCredentialPlugins: false
+
+# Feature gates by name, merged over the switches above. Example:
+#   APIPriorityAndFairness: false
+#   ClientIdentityPenetration: true
+featureGates: {}
+
+# Cluster credential providers. A provider is a separate Deployment that holds
+# a cloud identity and gives cluster-gateway short-lived credentials for the
+# clusters of that cloud. Enabling one renders its ServiceAccount, TokenReview
+# RBAC, serving certificate, allowlist, registration, Deployment, Service and
+# PodDisruptionBudget, and turns on the ClusterCredentialPlugins feature gate.
+#
+# Every allowlist is empty by default, which refuses everything. In an entry
+# {cluster} stands for the name of the requesting cluster.
+providers:
+  # Sign the serving certificates with cert-manager, from a CA that Helm
+  # makes and keeps. Off: Helm makes the certificate too, valid 10 years.
+  certManager:
+    enabled: false
+    duration: 2160h
+  # Admit only the gateway pods to a provider, and limit what it may reach.
+  networkPolicy:
+    enabled: false
+    # More egress rules for every provider.
+    extraEgress: []
+
+  aws:
+    enabled: false
+    image:
+      repository: oamdev/cluster-gateway-provider-aws
+      # Default: "v" + the chart version.
+      tag: ""
+      pullPolicy: IfNotPresent
+    replicas: 2
+    resources: {}
+    serviceAccount:
+      # IRSA: eks.amazonaws.com/role-arn. For EKS Pod Identity leave empty
+      # and create the association for this ServiceAccount.
+      annotations: {}
+    podLabels: {}
+    podAnnotations: {}
+    # IAM role ARNs the provider may assume, for example
+    # arn:aws:iam::222222222222:role/vela-{cluster}
+    allowedRoles: []
+
+  azure:
+    enabled: false
+    image:
+      repository: oamdev/cluster-gateway-provider-azure
+      tag: ""
+      pullPolicy: IfNotPresent
+    replicas: 2
+    resources: {}
+    serviceAccount:
+      # Azure Workload Identity: azure.workload.identity/client-id
+      annotations: {}
+    # Azure Workload Identity: azure.workload.identity/use: "true"
+    podLabels: {}
+    podAnnotations: {}
+    # AKS clusters, as <subscriptionId>/<resourceGroup>/<clusterName>.
+    allowedClusters: []
+    # Client IDs a cluster Secret may choose with clientId.
+    allowedClientIds: []
+    # Tenants a cluster Secret may choose with tenantId.
+    allowedTenantIds: []
+
+  gcp:
+    enabled: false
+    image:
+      repository: oamdev/cluster-gateway-provider-gcp
+      tag: ""
+      pullPolicy: IfNotPresent
+    replicas: 2
+    resources: {}
+    serviceAccount:
+      # GKE Workload Identity: iam.gke.io/gcp-service-account
+      annotations: {}
+    podLabels: {}
+    podAnnotations: {}
+    # GKE clusters, as <projectId>/<location>/<clusterName>.
+    allowedClusters: []
+    # Service accounts a cluster Secret may impersonate with
+    # serviceAccountEmail.
+    allowedServiceAccounts: []

@@ -51,6 +51,7 @@ SECURITY RECOMMENDATION: Both authentication and definition validation are disab
    1. Authentication with impersonation (recommended for multi-tenant environments):
       --set authentication.enabled=true 
       --set authentication.withUser=true
+      --set cluster-gateway.featureGates.ClientIdentityPenetration=true   (with multicluster.enabled)
       This makes KubeVela impersonate the requesting user, applying their RBAC permissions.
       Note: Both flags must be enabled for user impersonation to work.
 

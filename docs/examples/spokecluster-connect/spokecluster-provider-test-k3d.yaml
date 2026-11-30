@@ -10,11 +10,13 @@
 #
 # Before this works:
 #   - cluster-gateway runs with the ClusterCredentialPlugins gate:
-#     multicluster.clusterGateway.credentialPlugins.enabled=true
+#     cluster-gateway.featureGate.clusterCredentialPlugins=true
 #   - the test provider is installed by hand in the cluster-gateway Secret
 #     namespace (its manifests live next to the cluster-gateway e2e tests; it is
 #     never in a release chart), started with --allowed-clusters=k3d-spoke and
-#     registered by a ConfigMap labelled
+#     --allowed-caller=system:serviceaccount:<namespace>:<release>-cluster-gateway
+#     (the ServiceAccount cluster-gateway runs as), and registered by a ConfigMap
+#     labelled
 #     cluster.core.oam.dev/cluster-credential-plugin: test
 #
 # Fill in the three values from the spoke:
