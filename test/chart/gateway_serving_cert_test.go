@@ -133,4 +133,20 @@ var _ = Describe("cluster-gateway serving cert", func() {
 			Expect(probe.Port).To(BeNumerically("==", 9443), "%v", sets)
 		}
 	})
+
+	It("rolls out without a gap: a new pod is Ready before the old one goes", func() {
+		var d struct {
+			Spec struct {
+				Strategy struct {
+					RollingUpdate struct {
+						MaxSurge       int `json:"maxSurge"`
+						MaxUnavailable int `json:"maxUnavailable"`
+					} `json:"rollingUpdate"`
+				} `json:"strategy"`
+			} `json:"spec"`
+		}
+		convert(get(objects("kubevela"), "Deployment", ns, gatewayDeploy), &d)
+		Expect(d.Spec.Strategy.RollingUpdate.MaxSurge).To(Equal(1))
+		Expect(d.Spec.Strategy.RollingUpdate.MaxUnavailable).To(BeZero())
+	})
 })
