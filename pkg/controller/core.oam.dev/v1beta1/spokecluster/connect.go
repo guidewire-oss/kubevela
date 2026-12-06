@@ -91,7 +91,14 @@ const secretDeletionPolicyAnnotation = "spokecluster.core.oam.dev/deletion-polic
 // by a different namespace/name is a genuine collision: two SpokeClusters can share a
 // name across namespaces, since the Secret's identity does not include the SpokeCluster's
 // own namespace, and only one of them may hold it.
+//
+// A credential provider's registration Secret lives in the same namespace and is never
+// adoptable, whatever its annotations say: a SpokeCluster named after it must not
+// rewrite or delete it and so break that provider for every spoke on the hub.
 func verifyAdoptable(sc *v1beta1.SpokeCluster, secret *corev1.Secret) error {
+	if provider, ok := secret.Labels[credential.LabelKeyProviderRegistration]; ok {
+		return fmt.Errorf("gateway secret %s/%s is the registration of credential provider %q; refusing to write or delete it", secret.Namespace, secret.Name, provider)
+	}
 	mine := sc.Namespace + "/" + sc.Name
 	owner, ok := secret.Annotations[secretOwnerAnnotation]
 	switch {

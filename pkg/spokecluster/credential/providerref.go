@@ -54,6 +54,10 @@ const (
 	// LabelKeyProviderRegistration labels the Secret that registers a
 	// credential provider with cluster-gateway. Its value is the provider name.
 	LabelKeyProviderRegistration = "cluster.core.oam.dev/cluster-credential-provider"
+	// ProviderRegistrationNamePrefix starts the name of every registration
+	// Secret. A SpokeCluster may not take such a name: its gateway Secret would
+	// collide with a registration.
+	ProviderRegistrationNamePrefix = "cluster-credential-provider-"
 	// RegistrationKeySchema is the registration Secret data key holding the
 	// provider's config schema (see CheckProviderConfig).
 	RegistrationKeySchema = "schema.json"

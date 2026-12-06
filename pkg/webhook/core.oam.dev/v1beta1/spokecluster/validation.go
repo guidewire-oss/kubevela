@@ -34,8 +34,8 @@ const defaultSecretKey = "kubeconfig"
 
 // Validate checks a SpokeCluster against the Phase 1 policy rules that the
 // structural schema cannot express: connect-only mode, the reserved cluster
-// name, the credential union's exactly-one-arm and per-provider required
-// fields, same-namespace kubeconfig secretRef, and rejection of
+// names (local, and the provider registration prefix), the credential union's
+// exactly-one-arm and per-provider required fields, same-namespace kubeconfig secretRef, and rejection of
 // infraProvisioning in connect mode. blueprintRef and rolloutStrategyRef are
 // accepted and ignored. It has no client or context dependency so it can run
 // identically in the webhook and in tests.
@@ -56,6 +56,10 @@ func Validate(sc *v1beta1.SpokeCluster) field.ErrorList {
 	if sc.Name == multicluster.ClusterLocalName {
 		errs = append(errs, field.Invalid(field.NewPath("metadata", "name"), sc.Name,
 			"name must not be the reserved local cluster name"))
+	}
+	if strings.HasPrefix(sc.Name, credential.ProviderRegistrationNamePrefix) {
+		errs = append(errs, field.Invalid(field.NewPath("metadata", "name"), sc.Name,
+			"name must not start with "+credential.ProviderRegistrationNamePrefix+", which is reserved for credential provider registrations"))
 	}
 
 	errs = append(errs, validateCredential(sc.Namespace, sc.Spec.Credential)...)

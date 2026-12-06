@@ -593,3 +593,46 @@ var _ = It("ReconcileProviderSpokeReportsCAMismatchOnConnected", func() {
 	wantCondition(t, latest, v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonCAMismatch)
 	wantCondition(t, latest, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionUnknown, reasonProviderPending)
 })
+
+var _ = It("ProviderRegistrationSecretIsNeverTouched", func() {
+	t := GinkgoT()
+	sc := providerSpoke("cluster-credential-provider-aws")
+	// A provider registration that a SpokeCluster of the same name once wrote over: it
+	// carries this SpokeCluster's owner annotation and a credential-type label.
+	registration := gatewaySecretOwnedBy(sc.Name, sc.Namespace)
+	registration.Labels[credential.LabelKeyProviderRegistration] = "aws"
+	registration.Data = map[string][]byte{"endpoint": []byte("https://provider-aws:8443"), "schema.json": []byte(`{}`)}
+	r := providerReconciler(t, sc, nil, registration)
+
+	latest := func() *corev1.Secret { return readGatewaySecret(t, r.Client, sc.Name) }
+
+	ref, err := credential.ProviderRefFor(sc.Spec.Credential)
+	if err != nil {
+		t.Fatalf("ProviderRefFor: %v", err)
+	}
+	if _, err := r.registerProvider(context.Background(), sc, ref); err == nil ||
+		!strings.Contains(err.Error(), "registration of credential provider") {
+		t.Errorf("registerProvider error = %v, want a refusal naming the provider registration", err)
+	}
+	if err := r.deleteGatewaySecret(context.Background(), sc); err != nil {
+		t.Errorf("deleteGatewaySecret: %v", err)
+	}
+	if err := r.reapGatewaySecretIfOwnerGone(context.Background(), latest()); err != nil {
+		t.Errorf("janitor: %v", err)
+	}
+	if !secretExists(t, r.Client, sc.Name) {
+		t.Fatalf("a provider registration was deleted")
+	}
+	if _, ok := latest().Data["schema.json"]; !ok {
+		t.Fatalf("a provider registration was rewritten")
+	}
+
+	// A full pass refuses the name before it reaches the Secret.
+	if _, err := reconcileOnce(t, r, sc); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	wantCondition(t, readSpoke(t, r, sc), v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonSpecInvalid)
+	if _, ok := latest().Data["schema.json"]; !ok {
+		t.Fatalf("a provider registration was rewritten by reconcile")
+	}
+})

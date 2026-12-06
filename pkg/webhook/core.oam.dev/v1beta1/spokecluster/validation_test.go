@@ -120,6 +120,9 @@ var _ = Describe("Validate", func() {
 		Entry("reserved name local", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Name = multicluster.ClusterLocalName
 		}, "metadata.name"),
+		Entry("name reserved for a provider registration", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Name = "cluster-credential-provider-aws"
+		}, "metadata.name"),
 		Entry("both credential arms set (kubeconfig type, provider arm also set)", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Spec.Credential.CredentialProvider = &v1beta1.CredentialProviderCredential{Name: "aws"}
 		}, "spec.credential.credentialProvider"),

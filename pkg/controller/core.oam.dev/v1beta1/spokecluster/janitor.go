@@ -31,6 +31,7 @@ import (
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/pkg/multicluster"
+	"github.com/oam-dev/kubevela/pkg/spokecluster/credential"
 )
 
 // gatewaySecretJanitorInterval is how often the controller sweeps gateway Secrets whose
@@ -89,6 +90,9 @@ func (r *Reconciler) reapGatewaySecretIfOwnerGone(ctx context.Context, secret *c
 		return nil
 	}
 	if _, ok := secret.Labels[clustercommon.LabelKeyClusterCredentialType]; !ok {
+		return nil
+	}
+	if _, ok := secret.Labels[credential.LabelKeyProviderRegistration]; ok {
 		return nil
 	}
 	policy := secret.Annotations[secretDeletionPolicyAnnotation]
