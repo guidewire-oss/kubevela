@@ -192,6 +192,8 @@ clusterCore:
   concurrentReconciles: 5
   ## @param clusterCore.credentialCacheTTLSeconds The longest a materialized kubeconfig credential may be reused before vela-cluster-core re-reads its source Secret, in seconds. Only kubeconfig spokes are affected: a provider spoke's credential is resolved and cached by cluster-gateway. A credential is reused only until its own expiry in any case, and only when its source Secret is in the release namespace, where a change to it is watched; this value is a ceiling for a credential with a distant expiry, such as a long-lived client certificate. Set to 0 to disable caching and re-read the Secret on every reconcile.
   credentialCacheTTLSeconds: 900
+  ## @param clusterCore.inventoryInterval How often vela-cluster-core reads the inventory of a connected spoke (status.clusterInfo: nodes, CPU, memory, pods) from the spoke, as a Go duration. Usage comes from metrics.k8s.io, so metrics-server is required on every spoke. "0s" reads it on every probe.
+  inventoryInterval: 5m
   ## @param clusterCore.spokeEndpoint.denyPrivate When true, cluster-core refuses spoke API endpoints that resolve to RFC1918 or CGNAT. Off by default so k3d/kind and VPC-peered private APIs work; enable on hubs that should only dial public spoke endpoints.
   spokeEndpoint:
     denyPrivate: false

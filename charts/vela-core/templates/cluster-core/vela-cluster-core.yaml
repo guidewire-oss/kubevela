@@ -56,6 +56,7 @@ spec:
             - "--enable-leader-election"
             - "--concurrent-reconciles={{ .Values.clusterCore.concurrentReconciles }}"
             - "--credential-cache-ttl={{ include "kubevela.clusterCore.credentialCacheTTLSeconds" . }}s"
+            - "--inventory-interval={{ .Values.clusterCore.inventoryInterval }}"
             - "--cluster-gateway-secret-namespace={{ .Release.Namespace }}"
             {{- if .Values.clusterCore.spokeEndpoint.denyPrivate }}
             - "--spoke-endpoint-deny-private=true"
