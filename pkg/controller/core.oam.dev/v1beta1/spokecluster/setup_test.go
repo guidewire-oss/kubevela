@@ -17,14 +17,19 @@ limitations under the License.
 package spokecluster
 
 import (
+	"net/http"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/rest"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	oamctrl "github.com/oam-dev/kubevela/pkg/controller/core.oam.dev"
 	"github.com/oam-dev/kubevela/pkg/features"
 	"github.com/oam-dev/kubevela/pkg/utils/common"
@@ -41,16 +46,24 @@ var _ = Describe("Setup", func() {
 	It("registers the controller when EnableClusterInfrastructure is on", func() {
 		featuregatetesting.SetFeatureGateDuringTest(GinkgoT(), utilfeature.DefaultFeatureGate,
 			features.EnableClusterInfrastructure, true)
-		// Nothing dials the API server until the manager starts, so no server is needed.
+		// With a static REST mapper nothing dials the API server until the manager
+		// starts, so no server is needed.
 		mgr, err := ctrl.NewManager(&rest.Config{Host: "https://127.0.0.1:1"}, ctrl.Options{
 			Scheme:  common.Scheme,
 			Metrics: metricsserver.Options{BindAddress: "0"},
+			MapperProvider: func(*rest.Config, *http.Client) (meta.RESTMapper, error) {
+				mapper := meta.NewDefaultRESTMapper(nil)
+				mapper.Add(v1beta1.SpokeClusterGroupVersionKind, meta.RESTScopeNamespace)
+				mapper.Add(corev1.SchemeGroupVersion.WithKind("ConfigMap"), meta.RESTScopeNamespace)
+				mapper.Add(corev1.SchemeGroupVersion.WithKind("Secret"), meta.RESTScopeNamespace)
+				return mapper, nil
+			},
 		})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(Setup(mgr, oamctrl.Args{ConcurrentReconciles: 1}, DefaultCredentialCacheTTL)).To(Succeed())
-		// The manager refuses a second controller with the same name, which shows the
-		// first call registered one.
+		// The manager refuses to register the same field index twice, which shows
+		// the first call registered with it.
 		Expect(Setup(mgr, oamctrl.Args{ConcurrentReconciles: 1}, DefaultCredentialCacheTTL)).
-			To(MatchError(ContainSubstring("already exists")))
+			To(MatchError(ContainSubstring("indexer conflict")))
 	})
 })
