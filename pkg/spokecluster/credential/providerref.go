@@ -51,15 +51,12 @@ const (
 	// provider config as compact JSON.
 	GatewaySecretKeyProviderConfig = "provider-config"
 
-	// LabelKeyProviderRegistration labels the object that registers a
+	// LabelKeyProviderRegistration labels the Secret that registers a
 	// credential provider with cluster-gateway. Its value is the provider name.
 	LabelKeyProviderRegistration = "cluster.core.oam.dev/cluster-credential-provider"
-	// RegistrationKeyTemplate is the registration ConfigMap data key holding
-	// the provider's CUE schema.
-	RegistrationKeyTemplate = "template.cue"
-	// RegistrationSchemaPath is the CUE definition in the template that a
-	// provider config must unify with.
-	RegistrationSchemaPath = "#ProviderConfig"
+	// RegistrationKeySchema is the registration Secret data key holding the
+	// provider's config schema (see CheckProviderConfig).
+	RegistrationKeySchema = "schema.json"
 
 	// ProviderNameKubeconfig is reserved: a kubeconfig spoke uses type
 	// kubeconfig, never a credential provider of this name.

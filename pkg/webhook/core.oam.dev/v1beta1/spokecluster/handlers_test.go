@@ -36,14 +36,14 @@ import (
 	"github.com/oam-dev/kubevela/pkg/spokecluster/credential"
 )
 
-// awsProviderTemplate is the schema of the aws provider registration.
-const awsProviderTemplate = `#ProviderConfig: {
-	clusterName: !="" & =~"^[0-9A-Za-z][0-9A-Za-z_-]{0,99}$"
-	region:      !="" & =~"^[a-z]{2}(-[a-z]+)+-[0-9]+$"
-	roleArn:     !="" & =~"^arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]+$"
-	externalId:  string & !=""
-}
-`
+// awsProviderSchema is the schema.json of the aws provider registration.
+const awsProviderSchema = `{"type":"object","additionalProperties":false,
+ "required":["clusterName","region","roleArn","externalId"],
+ "properties":{
+   "clusterName":{"type":"string","minLength":1},
+   "region":{"type":"string","minLength":1},
+   "roleArn":{"type":"string","pattern":"^arn:aws[a-z-]*:iam::[0-9]{12}:role/.+$"},
+   "externalId":{"type":"string","minLength":1}}}`
 
 // spokeClusterGVR mirrors v1beta1.SpokeClusterGVR as the metav1 type used on
 // admission.Request.Resource.
@@ -141,23 +141,23 @@ var _ = Describe("ValidatingHandler", func() {
 	Context("provider config", func() {
 		const gatewayNS = "vela-system"
 
-		registration := func(name, provider, template string) *corev1.ConfigMap {
-			cm := &corev1.ConfigMap{
+		registration := func(name, provider, schema string) *corev1.Secret {
+			secret := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      name,
 					Namespace: gatewayNS,
 					Labels:    map[string]string{credential.LabelKeyProviderRegistration: provider},
 				},
-				Data: map[string]string{
-					"endpoint":         "https://provider-" + provider + "." + gatewayNS + ".svc:8443",
-					"protocolVersions": "v1alpha1",
-					"capabilities":     "credential,clusterInfo",
+				Data: map[string][]byte{
+					"endpoint":         []byte("credential-provider-" + provider + "." + gatewayNS + ".svc:8443"),
+					"protocolVersions": []byte("v1alpha1"),
+					"capabilities":     []byte("credential,describe"),
 				},
 			}
-			if template != "" {
-				cm.Data[credential.RegistrationKeyTemplate] = template
+			if schema != "" {
+				secret.Data[credential.RegistrationKeySchema] = []byte(schema)
 			}
-			return cm
+			return secret
 		}
 		handlerWith := func(objs ...client.Object) *ValidatingHandler {
 			return &ValidatingHandler{
@@ -179,15 +179,38 @@ var _ = Describe("ValidatingHandler", func() {
 		})
 
 		It("ignores a registration outside the gateway namespace", func() {
-			elsewhere := registration("cluster-credential-provider-aws", "aws", awsProviderTemplate)
+			elsewhere := registration("cluster-credential-provider-aws", "aws", awsProviderSchema)
 			elsewhere.Namespace = "default"
 			resp := handle(handlerWith(elsewhere), validProviderSpoke())
 			gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
 			gomega.Expect(resp.Warnings).To(gomega.HaveLen(1))
 		})
 
+		It("ignores a registration ConfigMap", func() {
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Name:      "cluster-credential-provider-aws",
+				Namespace: gatewayNS,
+				Labels:    map[string]string{credential.LabelKeyProviderRegistration: "aws"},
+			}}
+			resp := handle(handlerWith(cm), validProviderSpoke())
+			gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
+			gomega.Expect(resp.Warnings).To(gomega.HaveLen(1))
+			gomega.Expect(resp.Warnings[0]).To(gomega.ContainSubstring(`provider "aws" is not registered`))
+		})
+
+		It("denies a provider spoke that breaks a CEL rule of the registered schema", func() {
+			schema := `{"type":"object","properties":{"region":{"type":"string"}},
+			 "x-kubernetes-validations":[{"rule":"self.region != 'us-gov-west-1'","message":"region not allowed"}]}`
+			sc := validProviderSpoke()
+			sc.Spec.Credential.CredentialProvider.Config = &runtime.RawExtension{Raw: []byte(`{"region":"us-gov-west-1"}`)}
+			resp := handle(handlerWith(registration("cluster-credential-provider-aws", "aws", schema)), sc)
+			gomega.Expect(resp.Allowed).To(gomega.BeFalse())
+			gomega.Expect(resp.Result.Message).To(gomega.ContainSubstring("spec.credential.credentialProvider.config"))
+			gomega.Expect(resp.Result.Message).To(gomega.ContainSubstring("region not allowed"))
+		})
+
 		It("admits a provider spoke whose config fits the registered schema, with no warning", func() {
-			resp := handle(handlerWith(registration("cluster-credential-provider-aws", "aws", awsProviderTemplate)), validProviderSpoke())
+			resp := handle(handlerWith(registration("cluster-credential-provider-aws", "aws", awsProviderSchema)), validProviderSpoke())
 			gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
 			gomega.Expect(resp.Warnings).To(gomega.BeEmpty())
 		})
@@ -196,7 +219,7 @@ var _ = Describe("ValidatingHandler", func() {
 			sc := validProviderSpoke()
 			sc.Spec.Credential.CredentialProvider.Config = &runtime.RawExtension{Raw: []byte(
 				`{"clusterName":"spoke-b","region":"us-west-2","roleArn":"not-an-arn","externalId":"ext"}`)}
-			resp := handle(handlerWith(registration("cluster-credential-provider-aws", "aws", awsProviderTemplate)), sc)
+			resp := handle(handlerWith(registration("cluster-credential-provider-aws", "aws", awsProviderSchema)), sc)
 			gomega.Expect(resp.Allowed).To(gomega.BeFalse())
 			gomega.Expect(resp.Result.Message).To(gomega.ContainSubstring("spec.credential.credentialProvider.config"))
 			gomega.Expect(resp.Result.Message).To(gomega.ContainSubstring(`does not match the schema of provider "aws"`))
@@ -207,7 +230,7 @@ var _ = Describe("ValidatingHandler", func() {
 			sc := validProviderSpoke()
 			sc.Spec.Credential.CredentialProvider.Config = &runtime.RawExtension{Raw: []byte(
 				`{"clusterName":"spoke-b","region":"us-west-2","roleArn":"arn:aws:iam::222222222222:role/vela-spoke-b","externalId":"ext","extra":true}`)}
-			resp := handle(handlerWith(registration("cluster-credential-provider-aws", "aws", awsProviderTemplate)), sc)
+			resp := handle(handlerWith(registration("cluster-credential-provider-aws", "aws", awsProviderSchema)), sc)
 			gomega.Expect(resp.Allowed).To(gomega.BeFalse())
 			gomega.Expect(resp.Result.Message).To(gomega.ContainSubstring("extra"))
 		})
@@ -217,8 +240,8 @@ var _ = Describe("ValidatingHandler", func() {
 			sc.Spec.Credential.CredentialProvider.Name = "test"
 			sc.Spec.Credential.CredentialProvider.Config = &runtime.RawExtension{Raw: []byte(`{"endpoint":"https://10.0.0.5:6443"}`)}
 			resp := handle(handlerWith(
-				registration("cluster-credential-provider-aws", "aws", awsProviderTemplate),
-				registration("cluster-credential-provider-test", "test", "#ProviderConfig: {endpoint: string}\n"),
+				registration("cluster-credential-provider-aws", "aws", awsProviderSchema),
+				registration("cluster-credential-provider-test", "test", `{"type":"object","required":["endpoint"],"properties":{"endpoint":{"type":"string"}}}`),
 			), sc)
 			gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
 			gomega.Expect(resp.Warnings).To(gomega.BeEmpty())
@@ -227,7 +250,7 @@ var _ = Describe("ValidatingHandler", func() {
 		It("refuses an empty required field", func() {
 			// The schema is all there is to go by: an empty external ID would assume
 			// the role without the confused-deputy guard.
-			h := handlerWith(registration("cluster-credential-provider-aws", "aws", awsProviderTemplate))
+			h := handlerWith(registration("cluster-credential-provider-aws", "aws", awsProviderSchema))
 
 			for _, field := range []string{"externalId", "clusterName", "region"} {
 				config := map[string]string{
@@ -248,19 +271,21 @@ var _ = Describe("ValidatingHandler", func() {
 
 		It("admits with a warning when two registrations claim the provider", func() {
 			resp := handle(handlerWith(
-				registration("cluster-credential-provider-aws", "aws", awsProviderTemplate),
-				registration("another-aws", "aws", awsProviderTemplate),
+				registration("cluster-credential-provider-aws", "aws", awsProviderSchema),
+				registration("another-aws", "aws", awsProviderSchema),
 			), validProviderSpoke())
 			gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
 			gomega.Expect(resp.Warnings).To(gomega.HaveLen(1))
 			gomega.Expect(resp.Warnings[0]).To(gomega.ContainSubstring("has 2 registrations"))
+			gomega.Expect(resp.Warnings[0]).To(gomega.ContainSubstring("another-aws"))
+			gomega.Expect(resp.Warnings[0]).To(gomega.ContainSubstring("cluster-credential-provider-aws"))
 		})
 
 		It("admits with a warning when the registration has no usable schema", func() {
-			for _, template := range []string{"", "#ProviderConfig: {", "parameter: {}\n"} {
-				resp := handle(handlerWith(registration("cluster-credential-provider-aws", "aws", template)), validProviderSpoke())
-				gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "template %q: %+v", template, resp.Result)
-				gomega.Expect(resp.Warnings).To(gomega.HaveLen(1), "template %q", template)
+			for _, schema := range []string{"", "{", `{"type":"string"}`, `{"type":"object","x-kubernetes-validation":[{"rule":"false"}]}`} {
+				resp := handle(handlerWith(registration("cluster-credential-provider-aws", "aws", schema)), validProviderSpoke())
+				gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "schema %q: %+v", schema, resp.Result)
+				gomega.Expect(resp.Warnings).To(gomega.HaveLen(1), "schema %q", schema)
 				gomega.Expect(resp.Warnings[0]).To(gomega.ContainSubstring("was not checked at admission"))
 			}
 		})
@@ -271,7 +296,7 @@ var _ = Describe("ValidatingHandler", func() {
 			sc.Spec.Credential.CredentialProvider.ConfigFrom = []v1beta1.ConfigSource{
 				{ConfigMapRef: &v1beta1.ConfigKeyRef{Name: "shared", Key: "config"}},
 			}
-			resp := handle(handlerWith(registration("cluster-credential-provider-aws", "aws", awsProviderTemplate)), sc)
+			resp := handle(handlerWith(registration("cluster-credential-provider-aws", "aws", awsProviderSchema)), sc)
 			gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
 			gomega.Expect(resp.Warnings).To(gomega.HaveLen(1))
 			gomega.Expect(resp.Warnings[0]).To(gomega.ContainSubstring("checked at reconcile"))

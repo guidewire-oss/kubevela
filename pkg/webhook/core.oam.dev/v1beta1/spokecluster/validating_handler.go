@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sort"
+	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -77,14 +79,13 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 	return admission.ValidationResponse(true, "")
 }
 
-// validateProviderConfig checks a provider spoke's config against the CUE
-// schema in the provider's registration.
+// validateProviderConfig checks a provider spoke's config against the schema
+// in the provider's registration.
 //
 // An error refuses the SpokeCluster. A warning admits it: that is the outcome
-// whenever there is no usable schema to check against (the provider is not
-// registered, is registered twice, or its registration carries no schema). The
-// provider checks the config again on every request with the schema built into
-// it, so admitting here never lets a bad config reach a cloud.
+// whenever there is no config or no usable schema to check (see
+// checkProviderConfig). The provider checks the config again on every request,
+// so admitting here never lets a bad config reach a cloud.
 func (h *ValidatingHandler) validateProviderConfig(ctx context.Context, sc *v1beta1.SpokeCluster) ([]string, error) {
 	ref, err := credential.ProviderRefFor(sc.Spec.Credential)
 	if err != nil {
@@ -96,37 +97,52 @@ func (h *ValidatingHandler) validateProviderConfig(ctx context.Context, sc *v1be
 	if len(sc.Spec.Credential.CredentialProvider.ConfigFrom) > 0 {
 		return []string{fmt.Sprintf("provider %q takes config from configFrom; the provider config is checked at reconcile, not at admission", ref.Name)}, nil
 	}
-	list := &corev1.ConfigMapList{}
+	return h.checkProviderConfig(ctx, ref.Name, ref.Config)
+}
+
+// checkProviderConfig checks an already merged provider config against the
+// schema.json of the provider's registration Secret, found by label in the
+// gateway namespace as cluster-gateway finds it. No registration, two
+// registrations, or a registration with no usable schema admits with a
+// warning: cluster-gateway refuses all three with ProviderNotRegistered, and
+// the SpokeCluster reports that once it reconciles.
+func (h *ValidatingHandler) checkProviderConfig(ctx context.Context, provider string, config []byte) ([]string, error) {
+	list := &corev1.SecretList{}
 	if err := h.Client.List(ctx, list, client.InNamespace(h.GatewayNamespace),
-		client.MatchingLabels{credential.LabelKeyProviderRegistration: ref.Name}); err != nil {
-		return nil, fmt.Errorf("failed to look up the registration of provider %q in namespace %q: %w", ref.Name, h.GatewayNamespace, err)
+		client.MatchingLabels{credential.LabelKeyProviderRegistration: provider}); err != nil {
+		return nil, fmt.Errorf("failed to look up the registration of provider %q in namespace %q: %w", provider, h.GatewayNamespace, err)
 	}
 	notChecked := func(why string) []string {
-		return []string{fmt.Sprintf("provider %q %s; the provider config was not checked at admission", ref.Name, why)}
+		return []string{fmt.Sprintf("provider %q %s; the provider config was not checked at admission", provider, why)}
 	}
 	switch len(list.Items) {
 	case 0:
-		return notChecked(fmt.Sprintf("is not registered (no ConfigMap labelled %s=%s in namespace %q); the SpokeCluster will report ProviderNotRegistered until the provider is installed",
-			credential.LabelKeyProviderRegistration, ref.Name, h.GatewayNamespace)), nil
+		return notChecked(fmt.Sprintf("is not registered (no Secret labelled %s=%s in namespace %q); the SpokeCluster will report ProviderNotRegistered until the provider is installed",
+			credential.LabelKeyProviderRegistration, provider, h.GatewayNamespace)), nil
 	case 1:
 	default:
-		return notChecked(fmt.Sprintf("has %d registrations in namespace %q; cluster-gateway uses none of them until one is left",
-			len(list.Items), h.GatewayNamespace)), nil
+		names := make([]string, 0, len(list.Items))
+		for i := range list.Items {
+			names = append(names, list.Items[i].Name)
+		}
+		sort.Strings(names)
+		return notChecked(fmt.Sprintf("has %d registrations in namespace %q (%s); cluster-gateway uses none of them until one is left",
+			len(list.Items), h.GatewayNamespace, strings.Join(names, ", "))), nil
 	}
 	registration := &list.Items[0]
-	template := registration.Data[credential.RegistrationKeyTemplate]
-	if template == "" {
+	schema := registration.Data[credential.RegistrationKeySchema]
+	if len(schema) == 0 {
 		return notChecked(fmt.Sprintf("registration %s/%s has no %s",
-			registration.Namespace, registration.Name, credential.RegistrationKeyTemplate)), nil
+			registration.Namespace, registration.Name, credential.RegistrationKeySchema)), nil
 	}
-	schemaErr, configErr := credential.CheckProviderConfig(template, ref.Config)
+	schemaErr, configErr := credential.CheckProviderConfig(schema, config)
 	if schemaErr != nil {
-		return notChecked(fmt.Sprintf("registration %s/%s has an unusable schema (%v)",
-			registration.Namespace, registration.Name, schemaErr)), nil
+		return notChecked(fmt.Sprintf("registration %s/%s has an unusable %s (%v)",
+			registration.Namespace, registration.Name, credential.RegistrationKeySchema, schemaErr)), nil
 	}
 	if configErr != nil {
 		path := field.NewPath("spec", "credential", "credentialProvider", "config")
-		return nil, fmt.Errorf("%s: does not match the schema of provider %q: %w", path, ref.Name, configErr)
+		return nil, fmt.Errorf("%s: does not match the schema of provider %q: %w", path, provider, configErr)
 	}
 	return nil, nil
 }
