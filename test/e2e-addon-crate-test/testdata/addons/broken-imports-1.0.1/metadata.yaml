@@ -1,0 +1,11 @@
+name: broken-imports
+version: 1.0.1
+description: "Deliberately broken _imports.cue: crate registry name that does not exist."
+tags:
+  - test
+  - crate-import
+dependencies: []
+# Imported crates install as type: crate components, which need this gate.
+system:
+  featureGates:
+    - EnableCrateComponent

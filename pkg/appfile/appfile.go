@@ -22,13 +22,19 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
+
+	pkgmulticluster "github.com/kubevela/pkg/multicluster"
+
 	"github.com/oam-dev/kubevela/pkg/cue/definition/health"
+	"github.com/oam-dev/kubevela/pkg/features"
 
 	"cuelang.org/go/cue"
-	"github.com/crossplane/crossplane-runtime/pkg/fieldpath"
+	"github.com/crossplane/crossplane-runtime/v2/pkg/fieldpath"
 	"github.com/kubevela/pkg/util/slices"
 	terraformapi "github.com/oam-dev/terraform-controller/api/v1beta2"
 	"github.com/pkg/errors"
@@ -37,6 +43,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	wfTypesv1alpha1 "github.com/kubevela/pkg/apis/oam/v1alpha1"
@@ -54,6 +61,8 @@ import (
 	velaprocess "github.com/oam-dev/kubevela/pkg/cue/process"
 	"github.com/oam-dev/kubevela/pkg/oam"
 	"github.com/oam-dev/kubevela/pkg/oam/util"
+	"github.com/oam-dev/kubevela/pkg/policy/ctxschema"
+	"github.com/oam-dev/kubevela/pkg/sources"
 )
 
 // constant error information
@@ -83,8 +92,10 @@ const (
 // User-defined policies are parsed as a Component without any Traits because their purpose is dispatching some resources
 // Internal policies are NOT parsed as a Component
 type Component struct {
-	Name               string
-	Type               string
+	Name string
+	Type string
+	// Reference is the type as the Application wrote it, such as `webservice@v2`.
+	Reference          string
 	CapabilityCategory types.CapabilityCategory
 	Params             map[string]interface{}
 	Traits             []*Trait
@@ -97,7 +108,18 @@ type Component struct {
 
 // EvalContext eval workload template and set the result to context
 func (comp *Component) EvalContext(ctx process.Context) error {
-	return comp.engine.Complete(ctx, comp.FullTemplate.TemplateStr, comp.Params)
+	return replacedTypeError(comp.Reference, comp.FullTemplate, comp.engine.Complete(ctx, comp.FullTemplate.TemplateStr, comp.Params))
+}
+
+// traitOfType is the component's trait whose objects carry this trait type,
+// nil when none does.
+func (comp *Component) traitOfType(traitType string) *Trait {
+	for _, tr := range comp.Traits {
+		if tr.Name == traitType || (tr.TypeLabel != "" && tr.TypeLabel == traitType) {
+			return tr
+		}
+	}
+	return nil
 }
 
 // GetTemplateContext get workload template context, it will be used to eval status and health
@@ -125,7 +147,12 @@ func (comp *Component) EvalStatus(templateContext map[string]interface{}) (*heal
 // Trait is ComponentTrait
 type Trait struct {
 	// The Name is name of TraitDefinition, actually it's a type of the trait instance
-	Name               string
+	Name string
+	// TypeLabel is the trait.oam.dev/type value on the objects the trait emits.
+	// It equals Name except for a crate trait, where it is the installed name.
+	TypeLabel string
+	// Reference is the type as the Application wrote it, such as `scaler@v2`.
+	Reference          string
 	CapabilityCategory types.CapabilityCategory
 	Params             map[string]interface{}
 
@@ -139,9 +166,18 @@ type Trait struct {
 	engine       definition.AbstractEngine
 }
 
+// GetTypeLabel returns TypeLabel, falling back to Name for a Trait built
+// without one.
+func (trait *Trait) GetTypeLabel() string {
+	if trait.TypeLabel != "" {
+		return trait.TypeLabel
+	}
+	return trait.Name
+}
+
 // EvalContext eval trait template and set result to context
 func (trait *Trait) EvalContext(ctx process.Context) error {
-	return trait.engine.Complete(ctx, trait.Template, trait.Params)
+	return replacedTypeError(trait.Reference, trait.FullTemplate, trait.engine.Complete(ctx, trait.Template, trait.Params))
 }
 
 // GetTemplateContext get trait template context, it will be used to eval status and health
@@ -175,9 +211,15 @@ type Appfile struct {
 	RelatedTraitDefinitions        map[string]*v1beta1.TraitDefinition
 	RelatedComponentDefinitions    map[string]*v1beta1.ComponentDefinition
 	RelatedWorkflowStepDefinitions map[string]*v1beta1.WorkflowStepDefinition
+	RelatedSourceDefinitions       map[string]*v1beta1.SourceDefinition
 
-	Policies      []v1beta1.AppPolicy
-	Components    []common.ApplicationComponent
+	Policies   []v1beta1.AppPolicy
+	Sources    []v1beta1.ApplicationSource
+	Components []common.ApplicationComponent
+	// Dependencies is what each component depends on, taken once from the
+	// components as parsed: status reports it, and the workflow orders by the
+	// entries of it that order (sources.Orders).
+	Dependencies  []common.ComponentDependency
 	Artifacts     []*types.ComponentManifest
 	WorkflowSteps []wfTypesv1alpha1.WorkflowStep
 	WorkflowMode  *wfTypesv1alpha1.WorkflowExecuteMode
@@ -191,6 +233,15 @@ type Appfile struct {
 	// Context is the reconciliation context for the current Application, populated during
 	// controller reconcile and carried into rendering
 	Context context.Context
+	// KubeClient is used by runtime resolvers that need API access during rendering.
+	KubeClient client.Client
+	// SourceCacheStore provides source cache persistence backing for rendering.
+	SourceCacheStore velaprocess.SourceCacheStore
+
+	// PolicyContext is context.custom as the policies that apply will supply
+	// it, set by admission to validate components against. Nil validates as
+	// though nothing were known of it.
+	PolicyContext *ctxschema.View
 
 	Debug bool
 }
@@ -215,12 +266,52 @@ func (af *Appfile) GeneratePolicyManifests(ctx context.Context, cli client.Clien
 }
 
 func (af *Appfile) generatePolicyUnstructured(workload *Component) ([]*unstructured.Unstructured, error) {
-	ctxData := GenerateContextDataFromAppFile(af, workload.Name)
-	uns, err := generatePolicyUnstructuredFromCUEModule(workload, af.Artifacts, ctxData)
+	r, err := af.RenderPolicy(workload)
 	if err != nil {
 		return nil, err
 	}
-	for _, un := range uns {
+	uns := []*unstructured.Unstructured{r.Output}
+	for _, name := range r.outputNames {
+		uns = append(uns, r.Outputs[name])
+	}
+	return uns, nil
+}
+
+// RenderedPolicy is a workload-bearing policy rendered as it is dispatched.
+type RenderedPolicy struct {
+	// Output and Outputs, by name, are defaulted to the policy's name and the
+	// Application's namespace, and labelled as the Application's.
+	Output  *unstructured.Unstructured
+	Outputs map[string]*unstructured.Unstructured
+	// Context is what the template rendered against.
+	Context process.Context
+
+	outputNames []string
+}
+
+// RenderPolicy renders a policy's template as it is dispatched.
+func (af *Appfile) RenderPolicy(workload *Component) (*RenderedPolicy, error) {
+	ctxData := GenerateContextDataFromAppFile(af, workload.Name)
+	// A policy's manifests are rendered once and dispatched to the hub - Dispatch
+	// is called with an empty cluster, which means local. GenerateContextDataFromAppFile
+	// leaves Cluster unset because it serves paths that decide placement later, so
+	// without this a policy read context.cluster as "" while the component beside
+	// it read "local" in the same reconcile.
+	//
+	// It is not cosmetic: most sources do a cluster-scoped lookup, so they read
+	// context.cluster and key on it. An unset cluster makes every such source
+	// unusable from a policy, and makes the two cache entries for one ConfigMap
+	// collide on "".
+	ctxData.Cluster = pkgmulticluster.Local
+	r, err := generatePolicyUnstructuredFromCUEModule(workload, af.Artifacts, ctxData)
+	if err != nil {
+		return nil, err
+	}
+	all := []*unstructured.Unstructured{r.Output}
+	for _, name := range r.outputNames {
+		all = append(all, r.Outputs[name])
+	}
+	for _, un := range all {
 		if len(un.GetName()) == 0 {
 			un.SetName(workload.Name)
 		}
@@ -228,12 +319,16 @@ func (af *Appfile) generatePolicyUnstructured(workload *Component) ([]*unstructu
 			un.SetNamespace(af.Namespace)
 		}
 	}
-	return uns, nil
+	return r, nil
 }
 
-func generatePolicyUnstructuredFromCUEModule(comp *Component, artifacts []*types.ComponentManifest, ctxData velaprocess.ContextData) ([]*unstructured.Unstructured, error) {
+func generatePolicyUnstructuredFromCUEModule(comp *Component, artifacts []*types.ComponentManifest, ctxData velaprocess.ContextData) (*RenderedPolicy, error) {
 	pCtx := velaprocess.NewContext(ctxData)
 	pCtx.PushData(velaprocess.ContextDataArtifacts, prepareArtifactsData(artifacts))
+	// The policy's own identity, and the surface it renders on - its context is
+	// component-shaped but it is not a component, and context.name is the policy.
+	pCtx.PushData(velaprocess.ContextPolicyName, comp.Name)
+	pCtx.PushData(velaprocess.ContextPolicyType, comp.Type)
 	if err := comp.EvalContext(pCtx); err != nil {
 		return nil, errors.Wrapf(err, "evaluate base template app=%s in namespace=%s", ctxData.AppName, ctxData.Namespace)
 	}
@@ -245,16 +340,17 @@ func generatePolicyUnstructuredFromCUEModule(comp *Component, artifacts []*types
 	commonLabels := definition.GetCommonLabels(definition.GetBaseContextLabels(pCtx))
 	util.AddLabels(workload, commonLabels)
 
-	var res = []*unstructured.Unstructured{workload}
+	r := &RenderedPolicy{Output: workload, Outputs: map[string]*unstructured.Unstructured{}, Context: pCtx}
 	for _, assist := range auxs {
 		tr, err := assist.Ins.Unstructured()
 		if err != nil {
 			return nil, errors.Wrapf(err, "evaluate auxiliary=%s template for policy=%s app=%s", assist.Name, comp.Name, ctxData.AppName)
 		}
 		util.AddLabels(tr, commonLabels)
-		res = append(res, tr)
+		r.outputNames = append(r.outputNames, assist.Name)
+		r.Outputs[assist.Name] = tr
 	}
-	return res, nil
+	return r, nil
 }
 
 // isApplicationScopedPolicy checks if a policy has a non-default Scope
@@ -265,7 +361,7 @@ func (af *Appfile) isApplicationScopedPolicy(ctx context.Context, cli client.Cli
 
 	// Try to get from AppRevision first
 	if af.AppRevision != nil && af.AppRevision.Spec.PolicyDefinitions != nil {
-		if def, ok := af.AppRevision.Spec.PolicyDefinitions[policy.Type]; ok {
+		if def, ok := revisionPolicyDefinition(af.AppRevision, policy.Type); ok {
 			policyDef = &def
 		}
 	}
@@ -273,7 +369,7 @@ func (af *Appfile) isApplicationScopedPolicy(ctx context.Context, cli client.Cli
 	// If not in AppRevision, look it up from cluster
 	if policyDef == nil && cli != nil {
 		def := &v1beta1.PolicyDefinition{}
-		err := util.GetCapabilityDefinition(ctx, cli, def, policy.Type, af.app.Annotations)
+		err := GetTypeDefinition(ctx, cli, def, policy.Type, types.TypePolicy, af.app.Annotations)
 		if err != nil {
 			return false
 		}
@@ -454,11 +550,6 @@ func computeTraitContentHash(trait *unstructured.Unstructured) (string, error) {
 
 // workload and trait in the same component both have these labels, except componentRevision which should be evaluated with input/output
 func (af *Appfile) generateAndFilterCommonLabels(compName string) map[string]string {
-	filter := func(labels map[string]string, notAllowedKey []string) {
-		for _, l := range notAllowedKey {
-			delete(labels, strings.TrimSpace(l))
-		}
-	}
 	Labels := map[string]string{
 		oam.LabelAppName:      af.Name,
 		oam.LabelAppNamespace: af.Namespace,
@@ -467,27 +558,106 @@ func (af *Appfile) generateAndFilterCommonLabels(compName string) map[string]str
 	}
 	// merge application's all labels
 	finalLabels := util.MergeMapOverrideWithDst(af.AppLabels, Labels)
-	filterLabels, ok := af.AppAnnotations[oam.AnnotationFilterLabelKeys]
-	if ok {
-		filter(finalLabels, strings.Split(filterLabels, ","))
+	// app.oam.dev/cluster says where this Application was dispatched, by an
+	// Application that deployed it. It is not about the objects this one renders:
+	// dispatch only sets the cluster on an object that has none, so an inherited
+	// value would override this Application's own topology.
+	delete(finalLabels, oam.LabelAppCluster)
+	for _, k := range FilteredLabelKeys(af.AppAnnotations) {
+		delete(finalLabels, k)
 	}
 	return finalLabels
 }
 
-// workload and trait both have these annotations
-func (af *Appfile) filterAndSetAnnotations(obj *unstructured.Unstructured) {
-	var allFilterAnnotation []string
-	allFilterAnnotation = append(allFilterAnnotation, types.DefaultFilterAnnots...)
+// FilteredLabelKeys returns the label keys an Application with appAnnotations does not pass
+// down to the resources it renders (filter.oam.dev/label-keys).
+func FilteredLabelKeys(appAnnotations map[string]string) []string {
+	passed, ok := appAnnotations[oam.AnnotationFilterLabelKeys]
+	if !ok {
+		return nil
+	}
+	return splitKeys(passed)
+}
 
-	passedFilterAnnotation, ok := af.AppAnnotations[oam.AnnotationFilterAnnotationKeys]
-	if ok {
-		allFilterAnnotation = append(allFilterAnnotation, strings.Split(passedFilterAnnotation, ",")...)
+// FilteredAnnotationKeys returns the annotation keys an Application with appAnnotations does
+// not pass down to the resources it renders: the defaults in types.DefaultFilterAnnots and
+// those listed in filter.oam.dev/annotation-keys.
+func FilteredAnnotationKeys(appAnnotations map[string]string) []string {
+	keys := append([]string{}, types.DefaultFilterAnnots...)
+	if passed, ok := appAnnotations[oam.AnnotationFilterAnnotationKeys]; ok {
+		keys = append(keys, splitKeys(passed)...)
+	}
+	return keys
+}
+
+// splitKeys splits a comma-separated list of keys, trimming each.
+func splitKeys(list string) []string {
+	keys := strings.Split(list, ",")
+	for i := range keys {
+		keys[i] = strings.TrimSpace(keys[i])
+	}
+	return keys
+}
+
+// workload and trait both have these annotations
+//
+// The annotation map is read once and written once. util.AddAnnotations and
+// util.RemoveAnnotations would each fetch and set it again, and GetAnnotations
+// deep-copies on every call, so doing the merge and the filtering in one pass here
+// halves the allocations per rendered object.
+func (af *Appfile) filterAndSetAnnotations(obj *unstructured.Unstructured) {
+	ann := obj.GetAnnotations()
+	if ann == nil && af.AppAnnotations == nil {
+		// Nothing to merge and nothing to filter. Matches util.AddAnnotations, whose
+		// MergeMapOverrideWithDst returns nil when both sides are nil, so the
+		// metadata.annotations field stays absent rather than becoming an empty map.
+		return
+	}
+	if ann == nil {
+		ann = map[string]string{}
+	}
+
+	// The "-"/"skip" value of app.oam.dev/last-applied-configuration is a statement
+	// an object makes about itself (see pkg/utils/apply), so it must not be
+	// inherited. The addon-as-component flow sets it on the Application it renders
+	// because that single object can exceed Kubernetes' annotation size limit;
+	// letting it pass down would disable three-way merge for every resource inside
+	// the addon and break `vela status --tree --format raw`, which feeds this value
+	// to a JSON parser (pkg/resourcetracker/tree.go).
+	//
+	// Read before the merge below, because the Application's value would otherwise
+	// overwrite the component's own.
+	own := ann[oam.AnnotationLastAppliedConfig]
+	// A rendered Application, such as an addon's crate Application, runs its
+	// own workflow: the installing Application's publishVersion would pin it
+	// to its own spec, so it keeps the one it set.
+	ownPublishVersion, keepPublishVersion := "", false
+	if gvk := obj.GroupVersionKind(); gvk.Group == "core.oam.dev" && gvk.Kind == "Application" {
+		ownPublishVersion, keepPublishVersion = ann[oam.AnnotationPublishVersion]
 	}
 
 	// pass application's all annotations
-	util.AddAnnotations(obj, af.AppAnnotations)
-	// remove useless annotations for workload/trait
-	util.RemoveAnnotations(obj, allFilterAnnotation)
+	maps.Copy(ann, af.AppAnnotations)
+	for _, k := range FilteredAnnotationKeys(af.AppAnnotations) {
+		delete(ann, k)
+	}
+	if keepPublishVersion {
+		ann[oam.AnnotationPublishVersion] = ownPublishVersion
+	}
+
+	switch {
+	case own != "":
+		// The component set this key on its own output. Whatever it says, it is a
+		// statement about the component's own resource, so it wins over the copy
+		// inherited from the Application above -- including a recorded
+		// configuration, not just the "-"/"skip" opt-out.
+		ann[oam.AnnotationLastAppliedConfig] = own
+	case oam.IsSkipLastAppliedConfig(ann[oam.AnnotationLastAppliedConfig]):
+		// inherited from the parent Application; drop it
+		delete(ann, oam.AnnotationLastAppliedConfig)
+	}
+
+	obj.SetAnnotations(ann)
 }
 
 func (af *Appfile) setNamespace(obj *unstructured.Unstructured) {
@@ -607,6 +777,10 @@ func PrepareProcessContext(comp *Component, ctxData velaprocess.ContextData) (pr
 	if comp.Ctx == nil {
 		comp.Ctx = NewBasicContext(ctxData, comp.Params)
 	}
+	// Before EvalContext, not after: that call runs the component's template, and
+	// a source consumed there resolves during it.
+	comp.Ctx.PushData(velaprocess.ContextComponentName, comp.Name)
+	comp.Ctx.PushData(velaprocess.ContextComponentType, comp.Type)
 	if err := comp.EvalContext(comp.Ctx); err != nil {
 		return nil, errors.Wrapf(err, "evaluate base template app=%s in namespace=%s", ctxData.AppName, ctxData.Namespace)
 	}
@@ -636,8 +810,14 @@ func generateComponentFromTerraformModule(comp *Component, appName, ns string) (
 
 func baseGenerateComponent(pCtx process.Context, comp *Component, appName, ns string) (*types.ComponentManifest, error) {
 	var err error
+	// The component identity is already in place from PrepareProcessContext; a
+	// trait inherits it and adds its own type.
+	pCtx.PushData(velaprocess.ContextComponentName, comp.Name)
 	pCtx.PushData(velaprocess.ContextComponentType, comp.Type)
 	for _, tr := range comp.Traits {
+		// Trait.Name is the TraitDefinition's name - the trait's *type*. There is
+		// no instance name in the API to expose alongside it.
+		pCtx.PushData(velaprocess.ContextTraitType, tr.Name)
 		if err := tr.EvalContext(pCtx); err != nil {
 			return nil, errors.Wrapf(err, "evaluate template trait=%s app=%s", tr.Name, comp.Name)
 		}
@@ -699,7 +879,21 @@ func makeWorkloadWithContext(pCtx process.Context, comp *Component, ns, appName 
 		}
 	}
 	commonLabels := definition.GetCommonLabels(definition.GetBaseContextLabels(pCtx))
-	util.AddLabels(workload, util.MergeMapOverrideWithDst(commonLabels, map[string]string{oam.WorkloadTypeLabel: comp.Type}))
+	// Keep revisioned definition names such as "configmap-component-v1" in the
+	// label. Resolve to the installed definition name only for crate references
+	// containing slashes (e.g. "s3/v1/bucket"), which are invalid label values.
+	// The name has to be non-empty to be preferred: a template loaded from a file
+	// or an application revision (dry-run, live-diff) carries a ComponentDefinition
+	// with no metadata.name, and taking it blindly would blank the label.
+	resolvedType := comp.Type
+	if strings.Contains(comp.Type, "/") && comp.FullTemplate != nil {
+		if comp.FullTemplate.ComponentDefinition != nil && comp.FullTemplate.ComponentDefinition.Name != "" {
+			resolvedType = comp.FullTemplate.ComponentDefinition.Name
+		} else if comp.FullTemplate.WorkloadDefinition != nil && comp.FullTemplate.WorkloadDefinition.Name != "" {
+			resolvedType = comp.FullTemplate.WorkloadDefinition.Name
+		}
+	}
+	util.AddLabels(workload, util.MergeMapOverrideWithDst(commonLabels, map[string]string{oam.WorkloadTypeLabel: resolvedType}))
 	return workload, nil
 }
 
@@ -708,7 +902,7 @@ func evalWorkloadWithContext(pCtx process.Context, comp *Component, ns, appName 
 	compManifest := &types.ComponentManifest{}
 	workload, err := makeWorkloadWithContext(pCtx, comp, ns, appName)
 	if err != nil {
-		return nil, err
+		return nil, replacedTypeError(comp.Reference, comp.FullTemplate, err)
 	}
 	compManifest.ComponentOutput = workload
 
@@ -718,7 +912,11 @@ func evalWorkloadWithContext(pCtx process.Context, comp *Component, ns, appName 
 	for i, assist := range assists {
 		tr, err := assist.Ins.Unstructured()
 		if err != nil {
-			return nil, errors.Wrapf(err, "evaluate trait=%s template for component=%s app=%s", assist.Name, comp.Name, appName)
+			err = errors.Wrapf(err, "evaluate trait=%s template for component=%s app=%s", assist.Name, comp.Name, appName)
+			if trait := comp.traitOfType(assist.Type); trait != nil {
+				err = replacedTypeError(trait.Reference, trait.FullTemplate, err)
+			}
+			return nil, err
 		}
 		labels := util.MergeMapOverrideWithDst(commonLabels, map[string]string{oam.TraitTypeLabel: assist.Type})
 		if assist.Name != "" {
@@ -852,15 +1050,75 @@ func setParameterValuesToKubeObj(obj *unstructured.Unstructured, values paramVal
 	return nil
 }
 
+// WorkflowContextData builds the process context for workflow (non-component)
+// execution: what a workflow step's template sees as its context, before the
+// engine adds the step it is running. The goCtx parameter should contain any
+// policy additionalContext stored by ApplyApplicationScopeTransforms.
+func WorkflowContextData(goCtx context.Context, app *v1beta1.Application, appRev string) velaprocess.ContextData {
+	data := velaprocess.ContextData{
+		Namespace:       app.Namespace,
+		AppName:         app.Name,
+		CompName:        app.Name,
+		AppRevisionName: appRev,
+		Ctx:             goCtx,
+	}
+	if app.Annotations != nil {
+		data.WorkflowName = app.Annotations[oam.AnnotationWorkflowName]
+		data.PublishVersion = app.Annotations[oam.AnnotationPublishVersion]
+	}
+	// pass labels and annotations to workflow context
+	if len(app.Labels) > 0 {
+		data.AppLabels = app.Labels
+	}
+	if len(app.Annotations) > 0 {
+		data.AppAnnotations = app.Annotations
+	}
+	return data
+}
+
 // GenerateContextDataFromAppFile generates process context data from app file
 func GenerateContextDataFromAppFile(appfile *Appfile, wlName string) velaprocess.ContextData {
 	data := velaprocess.ContextData{
-		Namespace:       appfile.Namespace,
-		AppName:         appfile.Name,
-		CompName:        wlName,
-		AppRevisionName: appfile.AppRevisionName,
-		Components:      appfile.Components,
-		Ctx:             appfile.Context,
+		// An unset cluster means the local one - multicluster.IsLocal treats "" and
+		// "local" alike, and routing relies on it. Nothing that compares or hashes
+		// the name does: ClusterObjectReference.Equal compares the string, and the
+		// source cache hashes it, so a caller that left this empty would key its
+		// sources on "" and take a second cache entry for a cluster that already
+		// has one. Callers rendering for a specific cluster overwrite this.
+		Cluster:              pkgmulticluster.Local,
+		Namespace:            appfile.Namespace,
+		AppNamespace:         appfile.Namespace,
+		AppName:              appfile.Name,
+		CompName:             wlName,
+		AppRevisionName:      appfile.AppRevisionName,
+		Components:           appfile.Components,
+		Ctx:                  appfile.Context,
+		Sources:              map[string]map[string]interface{}{},
+		SourceTypes:          map[string]string{},
+		SourceTemplates:      map[string]string{},
+		SourceSensitivePaths: map[string][]string{},
+		SourceCacheStore:     appfile.SourceCacheStore,
+	}
+	if data.SourceCacheStore == nil {
+		data.SourceCacheStore = sources.NewSecretSourceCacheStore(appfile.KubeClient)
+	}
+	// Front the persistent store (Layer 2) with the shared process-level LRU
+	// (Layer 1) so cache entries are shared across Applications and survive
+	// across reconciles. Keyed by the resolved storage.key.
+	data.SourceCacheStore = sources.NewLRUSourceCacheStore(data.SourceCacheStore)
+	for _, source := range appfile.Sources {
+		props := map[string]interface{}{}
+		if source.Properties != nil && len(source.Properties.Raw) > 0 {
+			_ = json.Unmarshal(source.Properties.Raw, &props)
+		}
+		data.Sources[source.Name] = props
+		data.SourceTypes[source.Name] = source.Type
+	}
+	for sourceType, def := range appfile.RelatedSourceDefinitions {
+		if def != nil && def.Spec.Schematic != nil && def.Spec.Schematic.CUE != nil {
+			data.SourceTemplates[sourceType] = def.Spec.Schematic.CUE.Template
+			data.SourceSensitivePaths[sourceType] = sources.ExtractSensitiveOutputPaths(def.Spec.Schematic.CUE.Template)
+		}
 	}
 	if appfile.AppAnnotations != nil {
 		data.WorkflowName = appfile.AppAnnotations[oam.AnnotationWorkflowName]
@@ -873,8 +1131,6 @@ func GenerateContextDataFromAppFile(appfile *Appfile, wlName string) velaprocess
 	return data
 }
 
-// WorkflowClient cache retrieved workflow if ApplicationRevision not exists in appfile
-// else use the workflow in ApplicationRevision
 func (af *Appfile) WorkflowClient(cli client.Client) client.Client {
 	return velaclient.DelegatingHandlerClient{
 		Client: cli,
@@ -890,12 +1146,37 @@ func (af *Appfile) WorkflowClient(cli client.Client) client.Client {
 				if err := cli.Get(ctx, key, obj); err != nil {
 					return err
 				}
+				if err := af.authorCanRead(ctx, cli, key); err != nil {
+					return err
+				}
 				af.ExternalWorkflow = obj.(*wfTypesv1alpha1.Workflow)
 				return nil
 			}
 			return cli.Get(ctx, key, obj)
 		},
 	}
+}
+
+// authorCanRead refuses a Workflow the Application's author may not get. The controller reads it
+// with its own identity, from its cache, where impersonation does not reach, so with
+// AuthenticateApplication on the author's access is asked for explicitly. Once per parse.
+func (af *Appfile) authorCanRead(ctx context.Context, cli client.Client, key client.ObjectKey) error {
+	if !utilfeature.DefaultMutableFeatureGate.Enabled(features.AuthenticateApplication) || af.app == nil ||
+		(af.ExternalWorkflow != nil && af.ExternalWorkflow.Namespace == key.Namespace && af.ExternalWorkflow.Name == key.Name) {
+		return nil
+	}
+	author := auth.UserInfoOf(auth.GetUserInfoInAnnotation(&af.app.ObjectMeta))
+	allowed, err := auth.UserCan(ctx, cli, author, authorizationv1.ResourceAttributes{
+		Verb: "get", Group: wfTypesv1alpha1.SchemeGroupVersion.Group, Version: wfTypesv1alpha1.SchemeGroupVersion.Version,
+		Resource: "workflows", Namespace: key.Namespace, Name: key.Name,
+	})
+	if err != nil {
+		return fmt.Errorf("cannot check whether %q may read Workflow %q: %w", author.Username, key.String(), err)
+	}
+	if !allowed {
+		return fmt.Errorf("cannot read Workflow %q: user %q may not get it", key.String(), author.Username)
+	}
+	return nil
 }
 
 // PolicyClient cache retrieved policy if ApplicationRevision not exists in appfile

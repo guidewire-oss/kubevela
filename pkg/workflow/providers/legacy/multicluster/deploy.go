@@ -111,6 +111,7 @@ func (executor *deployWorkflowStepExecutor) Deploy(ctx context.Context) (bool, s
 	if err != nil {
 		return false, "", err
 	}
+	components = executor.af.ComponentsWithReadDependencies(components)
 	return applyComponents(ctx, executor.apply, executor.healthCheck, components, placements, int(executor.parameter.Parallelism))
 }
 
@@ -256,13 +257,17 @@ func (t *applyTask) generateOutput(output *unstructured.Unstructured, outputs []
 	for _, os := range outputs {
 		name := os.GetLabels()[oam.TraitResource]
 		if name != "" {
-			componentVal = componentVal.FillPath(cue.ParsePath(fmt.Sprintf("outputs.%s", name)), os.Object)
+			componentVal = componentVal.FillPath(cue.MakePath(cue.Str("outputs"), cue.Str(name)), os.Object)
 		}
 	}
 
 	for _, o := range t.component.Outputs {
 		pathToSetVar := t.varKey(o.Name)
-		actualOutput := componentVal.LookupPath(cue.ParsePath(o.ValueFrom))
+		path := cue.ParsePath(o.ValueFrom)
+		if path.Err() != nil {
+			return errors.Wrapf(path.Err(), "invalid output path %q", o.ValueFrom)
+		}
+		actualOutput := componentVal.LookupPath(path)
 		if !actualOutput.Exists() {
 			return workflowerrors.LookUpNotFoundErr(o.ValueFrom)
 		}
@@ -294,10 +299,10 @@ func (t *applyTask) allInputReady(cache *pkgmaps.SyncMap[string, cue.Value]) boo
 
 type applyTaskResult struct {
 	healthy bool
+	// waiting is why the task was not applied yet, when it was not.
+	waiting string
 	err     error
 	task    *applyTask
-	// outputReady indicates whether all declared outputs are ready
-	outputReady bool
 }
 
 // applyComponents will apply components to placements.
@@ -324,8 +329,6 @@ func applyComponents(ctx context.Context, apply oamprovidertypes.ComponentApply,
 	}
 	unhealthyResults := make([]*applyTaskResult, 0)
 	maxHealthCheckTimes := len(tasks)
-	outputNotReadyReasons := make([]string, 0)
-	outputsReady := true
 HealthCheck:
 	for i := 0; i < maxHealthCheckTimes; i++ {
 		checkTasks := make([]*applyTask, 0)
@@ -350,23 +353,23 @@ HealthCheck:
 			if healthy {
 				if errOutput := task.generateOutput(output, outputs, cache, makeValue); errOutput != nil {
 					var notFound workflowerrors.LookUpNotFoundErr
-					if errors.As(errOutput, &notFound) && strings.HasPrefix(string(notFound), "outputs.") && len(outputs) == 0 {
-						// PostDispatch traits are not rendered/applied yet, so trait outputs are unavailable.
-						// Skip blocking the deploy step; the outputs will be populated after PostDispatch runs.
-						errOutput = nil
+					switch {
+					case errors.As(errOutput, &notFound) && strings.HasPrefix(string(notFound), "outputs.") && len(outputs) == 0:
+						// Trait outputs of PostDispatch traits appear only after the deploy step, so they do not hold it.
+					case errors.As(errOutput, &notFound):
+						// An error, not a wait, so the workflow retries the step with
+						// backoff and fails it once the retries run out.
+						err = fmt.Errorf("the component is healthy, but its output %s is not there", string(notFound))
+					default:
+						err = errOutput
 					}
-					err = errOutput
 				}
 			}
-			return &applyTaskResult{healthy: healthy, err: err, task: task, outputReady: true}
+			return &applyTaskResult{healthy: healthy, err: err, task: task}
 		}, slices.Parallelism(parallelism))
 
 		for _, res := range checkResults {
 			taskHealthyMap[res.task.key()] = res.healthy
-			if !res.outputReady {
-				outputsReady = false
-				outputNotReadyReasons = append(outputNotReadyReasons, fmt.Sprintf("%s outputs not ready", res.task.key()))
-			}
 			if !res.healthy || res.err != nil {
 				unhealthyResults = append(unhealthyResults, res)
 			}
@@ -391,13 +394,16 @@ HealthCheck:
 		results = slices.ParMap[*applyTask, *applyTaskResult](todoTasks, func(task *applyTask) *applyTaskResult {
 			err := task.fillInputs(cache, makeValue)
 			if err != nil {
-				return &applyTaskResult{healthy: false, err: err, task: task, outputReady: true}
+				return &applyTaskResult{healthy: false, err: err, task: task}
 			}
-			_, _, healthy, err := apply(ctx, task.component, nil, task.placement.Cluster, task.placement.Namespace)
+			_, _, healthy, waiting, err := apply(ctx, task.component, nil, task.placement.Cluster, task.placement.Namespace)
+			if waiting != "" {
+				return &applyTaskResult{healthy: false, waiting: waiting, task: task}
+			}
 			if err != nil {
-				return &applyTaskResult{healthy: healthy, err: err, task: task, outputReady: true}
+				return &applyTaskResult{healthy: healthy, err: err, task: task}
 			}
-			return &applyTaskResult{healthy: healthy, err: err, task: task, outputReady: true}
+			return &applyTaskResult{healthy: healthy, err: err, task: task}
 		}, slices.Parallelism(parallelism))
 	}
 	var errs []error
@@ -409,6 +415,12 @@ HealthCheck:
 		}
 	}
 	for _, res := range results {
+		if res.waiting != "" {
+			// Not applied yet, and not an error: its reason is the step's message.
+			allHealthy = false
+			reasons = append(reasons, fmt.Sprintf("%s is %s", res.task.key(), res.waiting))
+			continue
+		}
 		if res.err != nil {
 			errs = append(errs, fmt.Errorf("error encountered in cluster %s: %w", res.task.placement.Cluster, res.err))
 		}
@@ -418,13 +430,11 @@ HealthCheck:
 		}
 	}
 
-	reasons = append(reasons, outputNotReadyReasons...)
-
 	for _, t := range pendingTasks {
 		reasons = append(reasons, fmt.Sprintf("%s is waiting dependents", t.key()))
 	}
 
-	return allHealthy && outputsReady && len(pendingTasks) == 0, strings.Join(reasons, ","), velaerrors.AggregateErrors(errs)
+	return allHealthy && len(pendingTasks) == 0, strings.Join(reasons, ","), velaerrors.AggregateErrors(errs)
 }
 
 func fieldPathToComponent(input string) string {

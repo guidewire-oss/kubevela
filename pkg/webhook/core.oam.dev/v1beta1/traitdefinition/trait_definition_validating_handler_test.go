@@ -28,16 +28,19 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/pkg/errors"
+	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/common"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
+	"github.com/oam-dev/kubevela/pkg/crate/naming"
 )
 
 var handler ValidatingHandler
@@ -343,3 +346,117 @@ var _ = Describe("Test TraitDefinition validating handler", func() {
 		})
 	})
 })
+
+// The identity fields only make sense as a pair: a crate without an apiVersion
+// (or the reverse) cannot name a versioned definition, so the handler rejects it.
+func TestHandleValidatesIdentityFields(t *testing.T) {
+	sc := runtime.NewScheme()
+	require.NoError(t, v1beta1.SchemeBuilder.AddToScheme(sc))
+	h := &ValidatingHandler{
+		Decoder: admission.NewDecoder(sc),
+		Client:  fake.NewClientBuilder().WithScheme(sc).Build(),
+	}
+
+	build := func(crate, apiVersion string) admission.Request {
+		def := &v1beta1.TraitDefinition{
+			TypeMeta:   metav1.TypeMeta{Kind: "TraitDefinition", APIVersion: "core.oam.dev/v1beta1"},
+			ObjectMeta: metav1.ObjectMeta{Name: "identity-trait", Namespace: "vela-system"},
+			Spec:       v1beta1.TraitDefinitionSpec{Crate: crate, APIVersion: apiVersion},
+		}
+		if def.Spec.Crate != "" && def.Spec.APIVersion != "" {
+			short := def.Name
+			def.Name = naming.DefinitionName(def.Spec.Crate, def.Spec.APIVersion, short)
+			def.Labels = naming.IdentityLabels(def.Spec.Crate, def.Spec.APIVersion, short)
+			def.Annotations = map[string]string{naming.AnnoFullNameKey: naming.FullName(def.Spec.Crate, def.Spec.APIVersion, short)}
+		}
+		raw, err := json.Marshal(def)
+		require.NoError(t, err)
+		return admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+			UID:       "test-uid",
+			Operation: admissionv1.Create,
+			Resource: metav1.GroupVersionResource{
+				Group: traitDefGVR.Group, Version: traitDefGVR.Version, Resource: traitDefGVR.Resource,
+			},
+			Object: runtime.RawExtension{Raw: raw},
+		}}
+	}
+
+	t.Run("crate and apiVersion together are admitted", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build("s3", "v1"))
+		require.True(t, resp.Allowed, "%v", resp.Result)
+	})
+
+	t.Run("neither field is admitted", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build("", ""))
+		require.True(t, resp.Allowed, "%v", resp.Result)
+	})
+
+	t.Run("crate without apiVersion is denied", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build("s3", ""))
+		require.False(t, resp.Allowed)
+		require.Contains(t, resp.Result.Message, "spec.apiVersion is empty")
+	})
+
+	t.Run("apiVersion without crate is denied", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build("", "v1"))
+		require.False(t, resp.Allowed)
+		require.Contains(t, resp.Result.Message, "spec.crate is empty")
+	})
+
+	t.Run("an update is validated too", func(t *testing.T) {
+		req := build("s3", "")
+		req.Operation = admissionv1.Update
+		resp := h.Handle(context.Background(), req)
+		require.False(t, resp.Allowed)
+	})
+}
+
+func TestHandleValidatesConflictsWith(t *testing.T) {
+	sc := runtime.NewScheme()
+	require.NoError(t, v1beta1.SchemeBuilder.AddToScheme(sc))
+	h := &ValidatingHandler{
+		Decoder: admission.NewDecoder(sc),
+		Client:  fake.NewClientBuilder().WithScheme(sc).Build(),
+	}
+
+	build := func(op admissionv1.Operation, rules []string) admission.Request {
+		def := &v1beta1.TraitDefinition{
+			TypeMeta:   metav1.TypeMeta{Kind: "TraitDefinition", APIVersion: "core.oam.dev/v1beta1"},
+			ObjectMeta: metav1.ObjectMeta{Name: "label-conflict", Namespace: "vela-system"},
+			Spec:       v1beta1.TraitDefinitionSpec{ConflictsWith: rules},
+		}
+		raw, err := json.Marshal(def)
+		require.NoError(t, err)
+		return admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+			UID:       "test-uid",
+			Operation: op,
+			Resource: metav1.GroupVersionResource{
+				Group: traitDefGVR.Group, Version: traitDefGVR.Version, Resource: traitDefGVR.Resource,
+			},
+			Object: runtime.RawExtension{Raw: raw},
+		}}
+	}
+
+	t.Run("allows a valid selector on create", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build(admissionv1.Create, []string{"labelSelector:team=platform"}))
+		require.True(t, resp.Allowed, "%v", resp.Result)
+	})
+
+	t.Run("rejects an invalid selector on create", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build(admissionv1.Create, []string{"labelSelector:@@@"}))
+		require.False(t, resp.Allowed)
+		require.Contains(t, resp.Result.Message, `invalid spec.conflictsWith rule "labelSelector:@@@"`)
+	})
+
+	t.Run("rejects an empty selector on create", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build(admissionv1.Create, []string{"labelSelector:"}))
+		require.False(t, resp.Allowed)
+		require.Contains(t, resp.Result.Message, `invalid spec.conflictsWith rule "labelSelector:": empty label selector`)
+	})
+
+	t.Run("rejects an invalid selector on update", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build(admissionv1.Update, []string{"labelSelector:@@@"}))
+		require.False(t, resp.Allowed)
+		require.Contains(t, resp.Result.Message, `invalid spec.conflictsWith rule "labelSelector:@@@"`)
+	})
+}

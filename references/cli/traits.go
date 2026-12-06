@@ -31,6 +31,7 @@ import (
 	core "github.com/oam-dev/kubevela/apis/core.oam.dev"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
+	"github.com/oam-dev/kubevela/pkg/crate/naming"
 	common2 "github.com/oam-dev/kubevela/pkg/utils/common"
 	cmdutil "github.com/oam-dev/kubevela/pkg/utils/util"
 	"github.com/oam-dev/kubevela/references/common"
@@ -219,11 +220,28 @@ func PrintInstalledTraitDef(c common2.Args, io cmdutil.IOStreams, filter filterF
 		return errors.Wrap(err, "get trait definition list error")
 	}
 
+	// Leave out what the namespace the user is working in cannot use, so the list
+	// is what they can build with.
+	workingIn := currentNamespace(c)
+	objs := make([]client.Object, len(list.Items))
+	for i := range list.Items {
+		objs[i] = &list.Items[i]
+	}
+	usable, err := judgeUsability(context.Background(), clt, objs, workingIn)
+	if err != nil {
+		return err
+	}
+
 	table := newUITable()
 	table.AddRow("NAME", "APPLIES-TO")
 	table.AddRow("NAME", "APPLIES-TO", "DESCRIPTION")
 
-	for _, td := range list.Items {
+	for i, td := range list.Items {
+		if !usable[i] {
+			continue
+		}
+		// A typed list's items carry no kind, which parsing needs.
+		td.Kind = v1beta1.TraitDefinitionKind
 		data, err := json.Marshal(td)
 		if err != nil {
 			io.Infof("error encoding definition: %s\n", td.Name)
@@ -236,6 +254,9 @@ func PrintInstalledTraitDef(c common2.Args, io cmdutil.IOStreams, filter filterF
 		}
 		if filter != nil && !filter(capa) {
 			continue
+		}
+		if ref, ok := naming.ReferenceOf(naming.StampFrom(td.Spec.Crate, td.Spec.APIVersion, td.Name, td.Labels, td.Annotations)); ok {
+			capa.Name = ref
 		}
 		table.AddRow(capa.Name, capa.AppliesTo, capa.Description)
 	}

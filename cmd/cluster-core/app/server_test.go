@@ -49,6 +49,9 @@ var _ = It("DefaultOptions", func() {
 	assert.False(t, o.useWebhook)
 	assert.Equal(t, 9445, o.webhookPort)
 	assert.Equal(t, "/k8s-webhook-server/serving-certs", o.certDir)
+	assert.Equal(t, "", o.webhookTLSSecret)
+	assert.Equal(t, "", o.webhookConfiguration)
+	assert.Equal(t, "", o.webhookFailurePolicy)
 	assert.Equal(t, 5, o.concurrentReconciles)
 	assert.False(t, o.autoUpgradeSecret)
 	assert.Equal(t, 15*time.Minute, o.credentialCacheTTL)
@@ -73,6 +76,9 @@ var _ = It("AddFlags", func() {
 		"use-webhook",
 		"webhook-port",
 		"webhook-cert-dir",
+		"webhook-tls-secret",
+		"webhook-configuration",
+		"webhook-failure-policy",
 		"concurrent-reconciles",
 		"auto-upgrade-cluster-secret",
 		"credential-cache-ttl",

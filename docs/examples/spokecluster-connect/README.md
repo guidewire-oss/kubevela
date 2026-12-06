@@ -154,7 +154,7 @@ helm install vela-core charts/vela-core -n vela-system --create-namespace \
   --set featureGates.enableClusterInfrastructure=true
 ```
 
-For production, prefer cert-manager so the validating webhook can use `failurePolicy: Fail` from the first apply (job-patch installs briefly with `Ignore` until the patch Job rewrites the CA and policy):
+For production, prefer cert-manager so the validating webhook can use `failurePolicy: Fail` from the first apply (by default vela-cluster-core generates its own webhook certificate at startup and keeps `Ignore` until its webhook server serves, then sets the CA and policy itself):
 
 ```
 helm install vela-core charts/vela-core -n vela-system --create-namespace \

@@ -17,7 +17,9 @@ limitations under the License.
 package defkit
 
 import (
+	"github.com/oam-dev/kubevela/apis/core.oam.dev/common"
 	"github.com/oam-dev/kubevela/pkg/definition/defkit/placement"
+	"github.com/oam-dev/kubevela/pkg/oam"
 )
 
 // baseDefinition contains fields and methods common to all X-Definition types.
@@ -54,6 +56,10 @@ type baseDefinition struct {
 	// Placement constraints for cluster-aware definition deployment
 	runOn    []placement.Condition
 	notRunOn []placement.Condition
+	// Namespaces allowed to use the definition, and its per-namespace quota
+	restrictions *common.DefinitionRestrictions
+	// deprecated adds the deprecated label to the definition's own labels
+	deprecated bool
 }
 
 // --- Builder methods (used by embedding types) ---
@@ -146,6 +152,30 @@ func (b *baseDefinition) addRunOn(conditions ...placement.Condition) {
 // addNotRunOn adds placement conditions specifying where this definition should NOT run.
 func (b *baseDefinition) addNotRunOn(conditions ...placement.Condition) {
 	b.notRunOn = append(b.notRunOn, conditions...)
+}
+
+// markDeprecated marks the definition deprecated.
+func (b *baseDefinition) markDeprecated() {
+	b.deprecated = true
+}
+
+// IsDeprecated returns whether the definition is marked deprecated.
+func (b *baseDefinition) IsDeprecated() bool {
+	return b.deprecated
+}
+
+// withLifecycleLabels returns labels plus the lifecycle marks set on the
+// definition, as a copy when it adds any.
+func (b *baseDefinition) withLifecycleLabels(labels map[string]string) map[string]string {
+	if !b.deprecated {
+		return labels
+	}
+	out := make(map[string]string, len(labels)+1)
+	for k, v := range labels {
+		out[k] = v
+	}
+	out[oam.LabelDefinitionDeprecated] = "true"
+	return out
 }
 
 // --- Getter methods (shared by all definition types) ---

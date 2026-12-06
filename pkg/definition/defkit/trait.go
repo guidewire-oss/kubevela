@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"cuelang.org/go/cue/format"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 
 	"github.com/oam-dev/kubevela/pkg/definition/defkit/placement"
@@ -41,6 +42,8 @@ var topLevelTemplateRegex = regexp.MustCompile(`(?m)^[^\S\n]*template:`)
 // with ComponentDefinition and other definition types.
 type TraitDefinition struct {
 	baseDefinition                       // embedded common fields (name, description, params, template, etc.)
+	inheritance                          // extends and abstract
+	parent             *TraitDefinition  // the definition Extends names, when typed
 	appliesToWorkloads []string          // e.g., ["deployments.apps", "statefulsets.apps"]
 	conflictsWith      []string          // traits that conflict with this one
 	conflictsWithSet   bool              // true when ConflictsWith() was explicitly called
@@ -275,8 +278,15 @@ func (t *TraitDefinition) Labels(labels map[string]string) *TraitDefinition {
 	return t
 }
 
-// GetLabels returns the trait's metadata labels.
-func (t *TraitDefinition) GetLabels() map[string]string { return t.labels }
+// GetLabels returns the trait's metadata labels, lifecycle marks included.
+func (t *TraitDefinition) GetLabels() map[string]string { return t.withLifecycleLabels(t.labels) }
+
+// Deprecated marks the trait deprecated: a new use is refused unless the
+// Application opts in.
+func (t *TraitDefinition) Deprecated() *TraitDefinition {
+	t.markDeprecated()
+	return t
+}
 
 // RunOn adds placement conditions specifying which clusters this trait should run on.
 // Use the placement package's fluent API to build conditions.
@@ -303,6 +313,33 @@ func (t *TraitDefinition) RunOn(conditions ...placement.Condition) *TraitDefinit
 // If any NotRunOn condition matches, the trait is ineligible for that cluster.
 func (t *TraitDefinition) NotRunOn(conditions ...placement.Condition) *TraitDefinition {
 	t.addNotRunOn(conditions...)
+	return t
+}
+
+// RestrictNamespaces limits the definition to namespaces matching any of the
+// names or path.Match globs. With RestrictNamespaceSelector, matching either is enough.
+func (t *TraitDefinition) RestrictNamespaces(namespaces ...string) *TraitDefinition {
+	t.addRestrictNamespaces(namespaces...)
+	return t
+}
+
+// RestrictNamespaceSelector limits the definition to namespaces matching the
+// selector. With RestrictNamespaces, matching either is enough.
+func (t *TraitDefinition) RestrictNamespaceSelector(selector *metav1.LabelSelector) *TraitDefinition {
+	t.setRestrictNamespaceSelector(selector)
+	return t
+}
+
+// Quota caps how many times each namespace may use this TraitDefinition, counted
+// across its Applications and separately from any ComponentDefinition quota. The
+// first entry matching a namespace applies.
+//
+//	Quota(
+//	    defkit.QuotaFor("tenant-dev-*").Limit(3),
+//	    defkit.DefaultQuota().Warn(5),
+//	)
+func (t *TraitDefinition) Quota(entries ...*NamespaceQuota) *TraitDefinition {
+	t.addQuota(entries...)
 	return t
 }
 
@@ -394,32 +431,9 @@ func hasTopLevelTemplateBlock(cue string) bool {
 
 // ToYAML generates the Kubernetes YAML representation of the TraitDefinition.
 func (t *TraitDefinition) ToYAML() ([]byte, error) {
-	cueStr := t.ToCue()
-
-	// Build the TraitDefinition CR structure
-	cr := map[string]any{
-		"apiVersion": "core.oam.dev/v1beta1",
-		"kind":       "TraitDefinition",
-		"metadata": map[string]any{
-			"name": t.name,
-			"annotations": func() map[string]any {
-				a := map[string]any{}
-				for k, v := range t.GetAnnotations() {
-					a[k] = v
-				}
-				a["definition.oam.dev/description"] = t.description
-				return a
-			}(),
-		},
-		"spec": map[string]any{
-			"appliesToWorkloads": t.appliesToWorkloads,
-			"podDisruptive":      t.podDisruptive,
-			"schematic": map[string]any{
-				"cue": map[string]any{
-					"template": cueStr,
-				},
-			},
-		},
+	cr, err := definitionObject("TraitDefinition", t.ToCue())
+	if err != nil {
+		return nil, err
 	}
 
 	// Add conflictsWith if present
@@ -446,6 +460,9 @@ func (t *TraitDefinition) ToYAML() ([]byte, error) {
 		cr["spec"].(map[string]any)["revisionEnabled"] = true
 	}
 
+	setRestrictionsSpec(cr["spec"].(map[string]any), t.GetRestrictions())
+	setInheritanceSpec(cr["spec"].(map[string]any), t.inheritance)
+
 	return yaml.Marshal(cr)
 }
 
@@ -471,22 +488,16 @@ func (g *TraitCUEGenerator) WithImports(imports ...string) *TraitCUEGenerator {
 	return g
 }
 
-// addImportIfMissing adds an import only when not already present.
-func (g *TraitCUEGenerator) addImportIfMissing(imp string) {
-	for _, existing := range g.imports {
-		if existing == imp {
-			return
-		}
-	}
-	g.imports = append(g.imports, imp)
-}
+// detectRequiredImports analyzes the trait template and returns the CUE
+// standard library imports declared by its values via the ImportRequirer
+// interface. Mirrors CUEGenerator.detectRequiredImports for components so that
+// helpers like ArrayConcat (which renders as list.Concat) auto-pull "list"
+// without the trait author calling WithImports, and like it returns the
+// detected imports rather than adding them to g.imports, so a reused generator
+// does not carry one trait's imports into the next.
+func (g *TraitCUEGenerator) detectRequiredImports(t *TraitDefinition) []string {
+	scan := NewCUEGenerator()
 
-// detectRequiredImports analyzes the trait template and adds any CUE standard
-// library imports declared by its values via the ImportRequirer interface.
-// Mirrors CUEGenerator.detectRequiredImports for components so that helpers
-// like ArrayConcat (which renders as list.Concat) auto-pull "list" without
-// the trait author calling WithImports.
-func (g *TraitCUEGenerator) detectRequiredImports(t *TraitDefinition) {
 	// Trait params can declare ImportRequirer themselves (e.g. StringParam
 	// with MinLen/MaxLen requires "strings"). Scan params first so traits
 	// without a Template(func(tpl)) body (raw TemplateBlock, status-only,
@@ -494,18 +505,25 @@ func (g *TraitCUEGenerator) detectRequiredImports(t *TraitDefinition) {
 	for _, param := range t.GetParams() {
 		if ir, ok := param.(ImportRequirer); ok {
 			for _, imp := range ir.RequiredImports() {
-				g.addImportIfMissing(imp)
+				scan.addImportIfMissing(imp)
 			}
 		}
 	}
 
+	// Validator message expressions on nested params. Traits do not emit
+	// top-level validators, but writeParam emits the ones attached to map and
+	// array params, so those messages can still reference a CUE stdlib call.
+	// Scanned before the template check so traits without a Template body are
+	// covered too.
+	for _, param := range t.GetParams() {
+		scan.collectImportsFromParamValidators(param)
+	}
+
 	if !t.HasTemplate() {
-		return
+		return scan.imports
 	}
 	tpl := NewTemplate()
 	t.GetTemplate()(tpl)
-
-	scan := NewCUEGenerator()
 
 	// Template-level helpers (list.Concat / struct-array / dedupe / let bindings).
 	for _, helper := range tpl.GetConcatHelpers() {
@@ -537,22 +555,29 @@ func (g *TraitCUEGenerator) detectRequiredImports(t *TraitDefinition) {
 		scan.collectImportsFromOps(patch.Ops())
 	}
 
-	for _, imp := range scan.imports {
-		g.addImportIfMissing(imp)
-	}
+	return scan.imports
+}
+
+// mergedImports returns the imports to emit for t: the WithImports set first,
+// then the ones detected for t that are not already present. g is left
+// untouched.
+func (g *TraitCUEGenerator) mergedImports(t *TraitDefinition) []string {
+	return mergeImports(g.imports, g.detectRequiredImports(t))
 }
 
 // GenerateFullDefinition generates the complete CUE definition for a trait.
 func (g *TraitCUEGenerator) GenerateFullDefinition(t *TraitDefinition) string {
-	// Auto-detect imports needed by template values (e.g. ArrayConcat → list).
-	g.detectRequiredImports(t)
+	// Explicit imports plus the ones auto-detected from this trait's params and
+	// template (e.g. ArrayConcat → list). Kept in a local so nothing leaks into
+	// the next call.
+	imports := g.mergedImports(t)
 
 	var sb strings.Builder
 
 	// Write imports if any
-	if len(g.imports) > 0 {
+	if len(imports) > 0 {
 		sb.WriteString("import (\n")
-		for _, imp := range g.imports {
+		for _, imp := range imports {
 			sb.WriteString(fmt.Sprintf("\t%q\n", imp))
 		}
 		sb.WriteString(")\n\n")
@@ -576,20 +601,17 @@ func (g *TraitCUEGenerator) GenerateFullDefinition(t *TraitDefinition) string {
 		sb.WriteString(fmt.Sprintf("%sannotations: {}\n", g.indent))
 	}
 
-	if len(t.labels) > 0 {
-		labelKeys := sortedKeys(t.labels)
+	if labels := t.GetLabels(); len(labels) > 0 {
+		labelKeys := sortedKeys(labels)
 		sb.WriteString(fmt.Sprintf("%slabels: {\n", g.indent))
 		for _, k := range labelKeys {
-			sb.WriteString(fmt.Sprintf("%s\t%q: %q\n", g.indent, k, t.labels[k]))
+			sb.WriteString(fmt.Sprintf("%s\t%q: %q\n", g.indent, k, labels[k]))
 		}
 		sb.WriteString(fmt.Sprintf("%s}\n", g.indent))
 	} else {
 		sb.WriteString(fmt.Sprintf("%slabels: {}\n", g.indent))
 	}
 	sb.WriteString(fmt.Sprintf("%sdescription: %q\n", g.indent, t.GetDescription()))
-	if t.GetVersion() != "" {
-		sb.WriteString(fmt.Sprintf("%sversion: %q\n", g.indent, t.GetVersion()))
-	}
 
 	// Write attributes
 	sb.WriteString(fmt.Sprintf("%sattributes: {\n", g.indent))
@@ -607,6 +629,10 @@ func (g *TraitCUEGenerator) GenerateFullDefinition(t *TraitDefinition) string {
 // writeAttributes writes the trait attributes block.
 func (g *TraitCUEGenerator) writeAttributes(sb *strings.Builder, t *TraitDefinition, depth int) {
 	indent := strings.Repeat(g.indent, depth)
+
+	writeVersion(sb, t.GetVersion(), indent)
+	writeRestrictions(sb, t.GetRestrictions(), indent)
+	writeInheritance(sb, t.inheritance, indent)
 
 	// podDisruptive (always emit — vela CUE always includes this attribute)
 	sb.WriteString(fmt.Sprintf("%spodDisruptive: %v\n", indent, t.IsPodDisruptive()))
@@ -720,7 +746,7 @@ func (g *TraitCUEGenerator) GenerateTemplate(t *TraitDefinition) string {
 	}
 
 	// Generate helper type definitions (like #HealthProbe, #labelSelector)
-	gen := NewCUEGenerator()
+	gen := NewCUEGenerator().forHelpers(t.GetHelperDefinitions())
 	for _, helperDef := range t.GetHelperDefinitions() {
 		gen.WriteHelperDefinition(&sb, helperDef, 1)
 	}
@@ -740,6 +766,8 @@ func (g *TraitCUEGenerator) writeUnifiedTemplate(sb *strings.Builder, t *TraitDe
 
 	indent := strings.Repeat(g.indent, depth)
 	gen := NewCUEGenerator()
+
+	gen.writeInheritanceBlock(sb, tpl, depth)
 
 	// Generate PatchContainer pattern if configured
 	if config := tpl.GetPatchContainerConfig(); config != nil {
@@ -1310,7 +1338,7 @@ func (g *TraitCUEGenerator) generateParameterBlock(t *TraitDefinition, depth int
 	// Standard parameter block
 	sb.WriteString(fmt.Sprintf("%sparameter: {\n", indent))
 
-	gen := NewCUEGenerator()
+	gen := NewCUEGenerator().forHelpers(t.GetHelperDefinitions())
 	for _, param := range t.GetParams() {
 		// Handle OpenArrayParam specially
 		if openArr, ok := param.(*OpenArrayParam); ok {
@@ -1681,7 +1709,8 @@ func (g *TraitCUEGenerator) writePatchGroupMapping(sb *strings.Builder, group Pa
 func (g *TraitCUEGenerator) GenerateDefinitionWithRawTemplate(t *TraitDefinition, rawTemplate string) string {
 	var sb strings.Builder
 
-	// Write imports if any
+	// Write imports if any. Nothing is detected from a raw template, so these
+	// are only the ones added through WithImports.
 	if len(g.imports) > 0 {
 		sb.WriteString("import (\n")
 		for _, imp := range g.imports {
@@ -1708,11 +1737,11 @@ func (g *TraitCUEGenerator) GenerateDefinitionWithRawTemplate(t *TraitDefinition
 		sb.WriteString(fmt.Sprintf("%sannotations: {}\n", g.indent))
 	}
 
-	if len(t.labels) > 0 {
-		labelKeys := sortedKeys(t.labels)
+	if labels := t.GetLabels(); len(labels) > 0 {
+		labelKeys := sortedKeys(labels)
 		sb.WriteString(fmt.Sprintf("%slabels: {\n", g.indent))
 		for _, k := range labelKeys {
-			sb.WriteString(fmt.Sprintf("%s\t%q: %q\n", g.indent, k, t.labels[k]))
+			sb.WriteString(fmt.Sprintf("%s\t%q: %q\n", g.indent, k, labels[k]))
 		}
 		sb.WriteString(fmt.Sprintf("%s}\n", g.indent))
 	} else {

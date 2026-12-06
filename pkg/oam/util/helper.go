@@ -134,6 +134,7 @@ var DefinitionKindToNameLabel = map[common.DefinitionType]string{
 	common.TraitType:        oam.LabelTraitDefinitionName,
 	common.PolicyType:       oam.LabelPolicyDefinitionName,
 	common.WorkflowStepType: oam.LabelWorkflowStepDefinitionName,
+	common.SourceType:       oam.LabelSourceDefinitionName,
 }
 
 // A ConditionedObject is an Object type with condition field
@@ -233,13 +234,27 @@ func GetCapabilityDefinition(ctx context.Context, cli client.Reader, definition 
 	if err != nil {
 		return err
 	}
-	isLatestRevision, defRev, err := fetchDefinitionRevision(ctx, cli, definitionName, definitionType, annotations)
+	isLatestRevision, defRev, err := fetchDefinitionRevision(ctx, cli, definition, definitionName, definitionType, annotations)
 	if err != nil {
 		return err
 	}
 	if isLatestRevision {
 
 		return GetDefinition(ctx, cli, definition, definitionName)
+	}
+	// A DefinitionRevision is named "<definition>-v<n>" with no kind in it, so
+	// definitions of different kinds sharing a name share revision names too -
+	// KubeVela ships a "configmap" trait, and a SourceDefinition named after what
+	// it reads collides with it. Without this check the mismatch is silent: the
+	// switch below copies the field for the kind asked for, which on a revision
+	// of another kind is a zero struct, so the caller gets an empty definition
+	// and no error. That surfaces much later as "declares no parameters" or
+	// "undefined field", neither of which points at the collision.
+	if defRev.Spec.DefinitionType != definitionType {
+		return fmt.Errorf("definition revision %q holds a %s definition, but %s was requested as a %s; "+
+			"revision names do not carry the kind, so definitions of different kinds sharing the name %q share revisions",
+			defRev.Name, defRev.Spec.DefinitionType, definitionName, definitionType,
+			strings.Split(definitionName, "@")[0])
 	}
 	switch def := definition.(type) {
 	case *v1beta1.ComponentDefinition:
@@ -250,6 +265,8 @@ func GetCapabilityDefinition(ctx context.Context, cli client.Reader, definition 
 		*def = defRev.Spec.PolicyDefinition
 	case *v1beta1.WorkflowStepDefinition:
 		*def = defRev.Spec.WorkflowStepDefinition
+	case *v1beta1.SourceDefinition:
+		*def = defRev.Spec.SourceDefinition
 	default:
 	}
 	return nil
@@ -266,13 +283,15 @@ func getDefinitionType(definition client.Object) (common.DefinitionType, error) 
 		definitionType = common.PolicyType
 	case *v1beta1.WorkflowStepDefinition:
 		definitionType = common.WorkflowStepType
+	case *v1beta1.SourceDefinition:
+		definitionType = common.SourceType
 	default:
 		return definitionType, fmt.Errorf("invalid definition type for %v", definition.GetName())
 	}
 	return definitionType, nil
 }
 
-func fetchDefinitionRevision(ctx context.Context, cli client.Reader, definitionName string, definitionType common.DefinitionType, annotations map[string]string) (bool, *v1beta1.DefinitionRevision, error) {
+func fetchDefinitionRevision(ctx context.Context, cli client.Reader, definition client.Object, definitionName string, definitionType common.DefinitionType, annotations map[string]string) (bool, *v1beta1.DefinitionRevision, error) {
 	// if the component's type doesn't contain '@' means user want to use the latest Definition.
 	if !strings.Contains(definitionName, "@") {
 		return true, nil, nil
@@ -293,12 +312,89 @@ func fetchDefinitionRevision(ctx context.Context, cli client.Reader, definitionN
 		defRevName = latestRevisionName
 	}
 
-	defRev := new(v1beta1.DefinitionRevision)
-	if err := GetDefinition(ctx, cli, defRev, defRevName); err != nil {
+	defRev, err := getRevisionOf(ctx, cli, definition, defName, defRevName)
+	if err != nil {
 		return false, nil, err
 	}
-
 	return false, defRev, nil
+}
+
+// getRevisionOf reads the revision defRevName of the definition defName. A revision's name is
+// "<definition>-v<version>", so a definition whose name starts "<defName>-v" has revisions that
+// look like defName's too: "foo@vault-v1" names "foo-vault-v1", a revision of "foo-vault". The
+// revision is looked for where GetDefinition looks for defName, and only in the first namespace
+// that has either: a definition named defName there with no such revision is not served one from
+// a later namespace. The revision found must belong to defName.
+func getRevisionOf(ctx context.Context, cli client.Reader, definition client.Object, defName, defRevName string) (*v1beta1.DefinitionRevision, error) {
+	var err error
+	for i, ns := range []string{GetDefinitionNamespaceWithCtx(ctx), GetXDefinitionNamespaceWithCtx(ctx), oam.SystemDefinitionNamespace} {
+		defRev := new(v1beta1.DefinitionRevision)
+		if i == 0 {
+			err = cli.Get(ctx, types.NamespacedName{Name: defRevName, Namespace: ns}, defRev)
+		} else {
+			err = GetDefinitionFromNamespace(ctx, cli, defRev, defRevName, ns)
+		}
+		if err == nil {
+			return defRev, checkRevisionOwner(defRev, defName)
+		}
+		if !apierrors.IsNotFound(err) {
+			return nil, err
+		}
+		owner, ok := definition.DeepCopyObject().(client.Object)
+		if !ok {
+			continue
+		}
+		switch ownerErr := cli.Get(ctx, types.NamespacedName{Name: defName, Namespace: ns}, owner); {
+		case ownerErr == nil:
+			return nil, err
+		case !apierrors.IsNotFound(ownerErr) && !meta.IsNoMatchError(ownerErr):
+			return nil, ownerErr
+		}
+	}
+	return nil, err
+}
+
+// checkRevisionOwner refuses a revision of a definition other than defName.
+func checkRevisionOwner(defRev *v1beta1.DefinitionRevision, defName string) error {
+	if !RevisionBelongsTo(defRev, defName) {
+		return fmt.Errorf("definition revision %q belongs to %q, not %q: a pinned type loads only a revision of the definition it names",
+			defRev.Name, revisionOwner(defRev), defName)
+	}
+	return nil
+}
+
+// RevisionBelongsTo reports whether defRev is a revision of the definition defName. The definition
+// controller labels a revision with its definition's name and stores a copy of the definition in it,
+// so either says whose it is. A revision with neither is judged by its name: "<defName>-v" and then a
+// version with no "-". A revision of another definition that only looks like one of defName's, such
+// as "foo-vault-v1" for "foo", always has a "-" there.
+func RevisionBelongsTo(defRev *v1beta1.DefinitionRevision, defName string) bool {
+	if owner := revisionOwner(defRev); owner != "" {
+		return owner == defName
+	}
+	version, ok := strings.CutPrefix(defRev.Name, defName+"-v")
+	return ok && version != "" && !strings.Contains(version, "-")
+}
+
+// revisionOwner is the definition defRev says it belongs to: its name label, else the name of the
+// definition copy it holds, else "".
+func revisionOwner(defRev *v1beta1.DefinitionRevision) string {
+	if label := defRev.Labels[DefinitionKindToNameLabel[defRev.Spec.DefinitionType]]; label != "" {
+		return label
+	}
+	switch defRev.Spec.DefinitionType {
+	case common.ComponentType:
+		return defRev.Spec.ComponentDefinition.Name
+	case common.TraitType:
+		return defRev.Spec.TraitDefinition.Name
+	case common.PolicyType:
+		return defRev.Spec.PolicyDefinition.Name
+	case common.WorkflowStepType:
+		return defRev.Spec.WorkflowStepDefinition.Name
+	case common.SourceType:
+		return defRev.Spec.SourceDefinition.Name
+	}
+	return ""
 }
 
 // GetLatestDefinitionRevisionName returns the latest definition revision name in specified version range.

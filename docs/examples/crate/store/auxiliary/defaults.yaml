@@ -1,0 +1,7 @@
+# No annotation, not under hub/, and no default set, so this is runtime.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: store-defaults
+data:
+  role: defaults

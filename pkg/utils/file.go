@@ -93,6 +93,29 @@ func IsJSONYAMLorCUEFile(path string) bool {
 		strings.HasSuffix(path, ".cue")
 }
 
+// CUETestFileSuffix marks a CUE file as definition tests, run by `vela def test`.
+const CUETestFileSuffix = "_test.cue"
+
+// CUETestsDirName is the top-level folder of a crate or an addon holding its
+// tests and their fixtures.
+const CUETestsDirName = "tests"
+
+// IsCUETestPath reports whether rel, a path relative to the root of a crate
+// or an addon, is test content that ships with neither: a *_test.cue file at
+// any depth, or the root's tests folder.
+func IsCUETestPath(rel string, isDir bool) bool {
+	if isDir {
+		return filepath.Clean(rel) == CUETestsDirName
+	}
+	return IsCUETestFile(rel)
+}
+
+// IsCUETestFile reports whether path is a CUE definition test file. Tools that
+// read definitions from a directory skip these, as the cue loader does.
+func IsCUETestFile(path string) bool {
+	return strings.HasSuffix(filepath.Base(path), CUETestFileSuffix)
+}
+
 // IsCUEFile check if the path is a cue file
 func IsCUEFile(path string) bool {
 	return strings.HasSuffix(path, ".cue")

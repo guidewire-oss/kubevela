@@ -36,7 +36,7 @@ import (
 	"sync"
 	"time"
 
-	recorder "github.com/crossplane/crossplane-runtime/pkg/event"
+	recorder "github.com/crossplane/crossplane-runtime/v2/pkg/event"
 	"github.com/kubevela/pkg/util/k8s"
 	clusterv1alpha1 "github.com/oam-dev/cluster-gateway/pkg/apis/cluster/v1alpha1"
 	clustercommon "github.com/oam-dev/cluster-gateway/pkg/common"

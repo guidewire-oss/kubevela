@@ -1,0 +1,11 @@
+name: widget-latest
+version: 1.0.0
+description: "Test addon importing widget-kit without a version pin (highest semver tag wins)."
+tags:
+  - test
+  - crate-import
+dependencies: []
+# Imported crates install as type: crate components, which need this gate.
+system:
+  featureGates:
+    - EnableCrateComponent

@@ -42,6 +42,7 @@ import (
 	"github.com/oam-dev/kubevela/pkg/multicluster"
 	"github.com/oam-dev/kubevela/pkg/spokecluster/credential"
 	common "github.com/oam-dev/kubevela/pkg/utils/common"
+	webhookcerts "github.com/oam-dev/kubevela/pkg/webhook/certs"
 	webhookspokecluster "github.com/oam-dev/kubevela/pkg/webhook/core.oam.dev/v1beta1/spokecluster"
 
 	clustercommon "github.com/oam-dev/cluster-gateway/pkg/common"
@@ -60,6 +61,9 @@ type options struct {
 	useWebhook           bool
 	webhookPort          int
 	certDir              string
+	webhookTLSSecret     string
+	webhookConfiguration string
+	webhookFailurePolicy string
 	concurrentReconciles int
 	autoUpgradeSecret    bool
 	credentialCacheTTL   time.Duration
@@ -110,6 +114,16 @@ func addFlags(fs *pflag.FlagSet, o *options) {
 		"The port the webhook server binds to.")
 	fs.StringVar(&o.certDir, "webhook-cert-dir", o.certDir,
 		"The directory containing the webhook server's TLS certificate and key.")
+	fs.StringVar(&o.webhookTLSSecret, "webhook-tls-secret", o.webhookTLSSecret,
+		"The <namespace>/<name> of the Secret that holds the SpokeCluster webhook serving cert. Requires --use-webhook. "+
+			"If set, vela-cluster-core creates or renews the cert at startup and every minute, writes it to --webhook-cert-dir "+
+			"and sets the caBundle of --webhook-configuration. If empty (the default), cert-manager or another tool must supply the cert.")
+	fs.StringVar(&o.webhookConfiguration, "webhook-configuration", o.webhookConfiguration,
+		"The name of the MutatingWebhookConfiguration and the ValidatingWebhookConfiguration whose caBundle vela-cluster-core sets. "+
+			"Use with --webhook-tls-secret.")
+	fs.StringVar(&o.webhookFailurePolicy, "webhook-failure-policy", o.webhookFailurePolicy,
+		"The failurePolicy (Fail or Ignore) vela-cluster-core sets on its webhooks once its webhook server serves requests. "+
+			"Use with --webhook-tls-secret. If empty, the failurePolicy is left as it is.")
 	fs.IntVar(&o.concurrentReconciles, "concurrent-reconciles", o.concurrentReconciles,
 		"The number of concurrent reconciles for cluster-infrastructure controllers.")
 	fs.BoolVar(&o.autoUpgradeSecret, "auto-upgrade-cluster-secret", o.autoUpgradeSecret,
@@ -209,6 +223,7 @@ func detectClusterGateway(initialize func() error, clusterInfrastructureEnabled 
 func run(o *options) error {
 	ctrl.SetLogger(textlogger.NewLogger(textlogger.NewConfig()))
 
+	ctx := ctrl.SetupSignalHandler()
 	restConfig := ctrl.GetConfigOrDie()
 
 	// Resolve the gateway Secret namespace before building the manager cache. Without a
@@ -229,6 +244,26 @@ func run(o *options) error {
 	credential.DenyPrivateEndpoints = o.denyPrivateEndpoints
 	if o.denyPrivateEndpoints {
 		klog.InfoS("spoke endpoint policy denies RFC1918 and CGNAT addresses (--spoke-endpoint-deny-private)")
+	}
+
+	// With --webhook-tls-secret the serving cert is set up before the manager, so the
+	// webhook server finds it at start. The client is uncached: a cache would watch
+	// every Secret in the cluster.
+	var webhookTLS *webhookcerts.Options
+	var certClient client.Client
+	if webhookCertsManaged(o) {
+		opts, err := webhookTLSOptions(o)
+		if err != nil {
+			return err
+		}
+		if certClient, err = client.New(restConfig, client.Options{Scheme: common.Scheme}); err != nil {
+			return fmt.Errorf("failed to create client for the webhook serving cert: %w", err)
+		}
+		if err := setupWebhookTLS(ctx, certClient, opts, o.certDir); err != nil {
+			klog.ErrorS(err, "Failed to set up the SpokeCluster webhook serving cert")
+			return err
+		}
+		webhookTLS = &opts
 	}
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
@@ -277,6 +312,11 @@ func run(o *options) error {
 	// Setup does its own feature-gate check and registers nothing when the gate is off, but
 	// the error still has to be returned: swallowing it would start a manager that looks
 	// healthy and silently reconciles nothing.
+	if webhookTLS != nil {
+		started := mgr.GetWebhookServer().StartedChecker()
+		go resyncWebhookTLS(ctx, certClient, *webhookTLS, o.certDir, func() bool { return started(nil) == nil })
+	}
+
 	if err := spokecluster.Setup(mgr, oamcontroller.Args{ConcurrentReconciles: o.concurrentReconciles}, o.credentialCacheTTL, o.inventoryInterval); err != nil {
 		klog.ErrorS(err, "Unable to register the SpokeCluster controller")
 		return err
@@ -307,7 +347,14 @@ func run(o *options) error {
 	}
 
 	klog.InfoS("Starting vela-cluster-core manager")
-	return mgr.Start(ctrl.SetupSignalHandler())
+	return mgr.Start(ctx)
+}
+
+// webhookCertsManaged reports whether this process manages the webhook serving cert:
+// only when it serves the webhooks at all and --webhook-tls-secret is set.
+func webhookCertsManaged(o *options) bool {
+	return o.useWebhook && o.webhookTLSSecret != "" &&
+		utilfeature.DefaultMutableFeatureGate.Enabled(features.EnableClusterInfrastructure)
 }
 
 // resolveGatewaySecretNamespace picks the Secret namespace the manager cache (and

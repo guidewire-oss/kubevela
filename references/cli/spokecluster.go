@@ -492,14 +492,6 @@ func authField(cred v1beta1.CredentialSpec) string {
 	return string(cred.Type)
 }
 
-// orDash returns s, or "-" when s is empty.
-func orDash(s string) string {
-	if s == "" {
-		return dash
-	}
-	return s
-}
-
 const defaultKubeconfigSecretKey = "kubeconfig"
 
 // spokeClusterCreateOpts is the input for runSpokeClusterCreate.

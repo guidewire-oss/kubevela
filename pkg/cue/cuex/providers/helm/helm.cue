@@ -26,13 +26,13 @@ package helm
 					// +usage=Secret name.
 					name: string
 					// +usage=Secret namespace. MAY be omitted (defaults to the
-					// release namespace). When set, it MUST equal either the
-					// release namespace or the Application namespace.
+					// Application namespace). When set, it MUST equal the
+					// Application namespace; the release namespace is refused.
 					namespace?: string
 				}
 			}
 		}
-		
+
 		// +usage=Release configuration
 		release?: {
 			// +usage=Release name
@@ -40,24 +40,24 @@ package helm
 			// +usage=Target namespace
 			namespace?: string
 		}
-		
+
 		// +usage=Inline values for the chart
 		values?: {...}
-		
+
 		// +usage=Value sources to merge
 		valuesFrom?: [...{
 			// +usage=Source kind. Only Secret and ConfigMap are supported.
 			kind: "Secret" | "ConfigMap"
 			// +usage=Resource name
 			name: string
-			// +usage=Resource namespace
+			// +usage=Resource namespace. MAY be omitted (defaults to the Application namespace). When set, it MUST equal the Application namespace.
 			namespace?: string
 			// +usage=Specific key in ConfigMap/Secret
 			key?: string
 			// +usage=Don't fail if source doesn't exist
 			optional?: bool
 		}]
-		
+
 		// +usage=KubeVela ownership context — injected as labels on every deployed resource
 		context?: {
 			// +usage=Application name
@@ -68,6 +68,8 @@ package helm
 			name: string
 			// +usage=Component namespace
 			namespace: string
+			// +usage=Cluster the component is rendered for, the local cluster when unset
+			cluster?: string
 		}
 
 		// +usage=Rendering options
@@ -94,7 +96,7 @@ package helm
 			recreatePods?: bool
 			// +usage=Cleanup on failure (upgrade-only; ignored on first install)
 			cleanupOnFail?: bool
-			
+
 			// +usage=Cache configuration
 			cache?: {
 				// +usage=Cache key prefix
@@ -106,9 +108,16 @@ package helm
 				// +usage=TTL for mutable versions
 				mutableTTL?: string
 			}
-			
+
 			// +usage=Post-rendering configuration
 			postRender?: {
+				// +usage=CUE template evaluated once per rendered resource, with
+				// that resource bound to context.resource; its `patch` field is
+				// merged back into the resource. Producing no `patch` leaves the
+				// resource untouched.
+				cue?: {
+					template: string
+				}
 				// +usage=Kustomize patches
 				kustomize?: {
 					patches?: [...]
@@ -117,22 +126,16 @@ package helm
 					images?: [...]
 					replicas?: [...]
 				}
-				// +usage=External binary
-				exec?: {
-					command: string
-					args?: [...]
-					env?: [...]
-				}
 			}
 		}
 	}
-	
+
 	// +usage=The returns of rendering Helm chart
 	$returns?: {
 		// +usage=Rendered Kubernetes resources
 		resources: [...{
 			apiVersion?: string
-			kind?: string
+			kind?:       string
 			metadata?: {...}
 			...
 		}]

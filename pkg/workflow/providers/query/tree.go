@@ -44,6 +44,7 @@ import (
 	velatypes "github.com/oam-dev/kubevela/apis/types"
 	"github.com/oam-dev/kubevela/pkg/multicluster"
 	"github.com/oam-dev/kubevela/pkg/oam"
+	"github.com/oam-dev/kubevela/pkg/resourcehealth"
 	"github.com/oam-dev/kubevela/pkg/utils/types"
 
 	helmreleaseapi "github.com/fluxcd/helm-controller/api/v2beta1"
@@ -632,7 +633,9 @@ var checkServiceStatus = func(obj unstructured.Unstructured) (*types.HealthStatu
 	return &health, nil
 }
 
-// CheckResourceStatus return object status data
+// CheckResourceStatus is an object's health: by the tree's own rules for Pod,
+// Service, PersistentVolumeClaim, ReplicaSet, HelmRelease and HelmRepository,
+// and by kstatus for every other kind.
 func CheckResourceStatus(obj unstructured.Unstructured) (*types.HealthStatus, error) {
 	group := obj.GroupVersionKind().Group
 	kind := obj.GroupVersionKind().Kind
@@ -670,7 +673,7 @@ func CheckResourceStatus(obj unstructured.Unstructured) (*types.HealthStatus, er
 	if checkFunc != nil {
 		return checkFunc(obj)
 	}
-	return &types.HealthStatus{Status: types.HealthStatusHealthy}, nil
+	return resourcehealth.KStatus(&obj), nil
 }
 
 type additionalInfoFunc func(obj unstructured.Unstructured) (map[string]interface{}, error)
@@ -886,8 +889,14 @@ func listItemByRule(clusterCTX context.Context, k8sClient client.Client, resourc
 	itemList.SetKind(fmt.Sprintf("%sList", resource.Kind))
 	var err error
 	if specifiedFunc == nil && defaultFunc == nil {
-		// if the relationShip between parent and child hasn't defined by any genListOption, list all subResource and filter by ownerReference UID
-		err = k8sClient.List(clusterCTX, &itemList)
+		// if the relationShip between parent and child hasn't defined by any genListOption, list all subResource and filter by ownerReference UID.
+		// A namespaced owner's dependents are in its namespace, so the list need not be cluster wide,
+		// which a reader confined to namespaces may not do.
+		var scope []client.ListOption
+		if ns := parentObject.GetNamespace(); ns != "" {
+			scope = append(scope, client.InNamespace(ns))
+		}
+		err = k8sClient.List(clusterCTX, &itemList, scope...)
 		if err != nil {
 			return nil, err
 		}
@@ -962,7 +971,8 @@ func iterateListSubResources(ctx context.Context, cluster string, k8sClient clie
 			clusterCTX := multicluster.ContextWithClusterName(ctx, cluster)
 			items, err := listItemByRule(clusterCTX, k8sClient, resource, *parentObject, specifiedFunc, rule.DefaultGenListOptionFunc, rule.DisableFilterByOwnerReference)
 			if err != nil {
-				if meta.IsNoMatchError(err) || runtime.IsNotRegisteredError(err) || kerrors.IsNotFound(err) {
+				// A kind the reader may not list is left out rather than losing the parent with it.
+				if meta.IsNoMatchError(err) || runtime.IsNotRegisteredError(err) || kerrors.IsNotFound(err) || kerrors.IsForbidden(err) {
 					klog.Warningf("ignore list resources: %s as %v", resource.Kind, err)
 					continue
 				}

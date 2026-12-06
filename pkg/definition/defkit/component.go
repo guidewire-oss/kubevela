@@ -17,6 +17,7 @@ limitations under the License.
 package defkit
 
 import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/common"
@@ -34,6 +35,8 @@ type ComponentDefinition struct {
 	labels             map[string]string // metadata labels for the component definition
 	childResourceKinds []common.ChildResourceKind
 	podSpecPath        string
+	inheritance                             // extends and abstract
+	parent             *ComponentDefinition // the definition Extends names, when typed
 }
 
 // WorkloadType represents the workload type for a component.
@@ -156,6 +159,33 @@ func (c *ComponentDefinition) Version(v string) *ComponentDefinition {
 	return c
 }
 
+// RestrictNamespaces limits the definition to namespaces matching any of the
+// names or path.Match globs. With RestrictNamespaceSelector, matching either is enough.
+func (c *ComponentDefinition) RestrictNamespaces(namespaces ...string) *ComponentDefinition {
+	c.addRestrictNamespaces(namespaces...)
+	return c
+}
+
+// RestrictNamespaceSelector limits the definition to namespaces matching the
+// selector. With RestrictNamespaces, matching either is enough.
+func (c *ComponentDefinition) RestrictNamespaceSelector(selector *metav1.LabelSelector) *ComponentDefinition {
+	c.setRestrictNamespaceSelector(selector)
+	return c
+}
+
+// Quota caps how many times each namespace may use this ComponentDefinition, counted
+// across its Applications and separately from any TraitDefinition quota. The
+// first entry matching a namespace applies.
+//
+//	Quota(
+//	    defkit.QuotaFor("tenant-dev-*").Limit(3),
+//	    defkit.DefaultQuota().Warn(5),
+//	)
+func (c *ComponentDefinition) Quota(entries ...*NamespaceQuota) *ComponentDefinition {
+	c.addQuota(entries...)
+	return c
+}
+
 // DefName implements Definition.DefName - returns the definition name.
 func (c *ComponentDefinition) DefName() string { return c.name }
 
@@ -182,8 +212,15 @@ func (c *ComponentDefinition) Labels(labels map[string]string) *ComponentDefinit
 	return c
 }
 
-// GetLabels returns the component's metadata labels.
-func (c *ComponentDefinition) GetLabels() map[string]string { return c.labels }
+// GetLabels returns the component's metadata labels, lifecycle marks included.
+func (c *ComponentDefinition) GetLabels() map[string]string { return c.withLifecycleLabels(c.labels) }
+
+// Deprecated marks the component deprecated: a new use is refused unless the
+// Application opts in.
+func (c *ComponentDefinition) Deprecated() *ComponentDefinition {
+	c.markDeprecated()
+	return c
+}
 
 // ChildResourceKind adds a child resource kind entry to the component definition.
 // Multiple calls accumulate entries.
@@ -298,45 +335,11 @@ func (c *ComponentDefinition) ToParameterSchema() string {
 
 // ToYAML generates the Kubernetes YAML representation of the ComponentDefinition.
 // This produces a ComponentDefinition custom resource that can be applied to a cluster.
-// Note: The CUE template is embedded in the spec.schematic.cue field.
+// The body of the CUE template is embedded in the spec.schematic.cue field.
 func (c *ComponentDefinition) ToYAML() ([]byte, error) {
-	cueStr := c.ToCue()
-
-	// Build the ComponentDefinition CR structure
-	cr := map[string]any{
-		"apiVersion": "core.oam.dev/v1beta1",
-		"kind":       "ComponentDefinition",
-		"metadata": map[string]any{
-			"name": c.GetName(),
-			"annotations": func() map[string]any {
-				a := map[string]any{}
-				for k, v := range c.GetAnnotations() {
-					a[k] = v
-				}
-				a["definition.oam.dev/description"] = c.GetDescription()
-				return a
-			}(),
-		},
-		"spec": map[string]any{
-			"workload": map[string]any{
-				"definition": map[string]any{
-					"apiVersion": c.workload.apiVersion,
-					"kind":       c.workload.kind,
-				},
-			},
-			"schematic": map[string]any{
-				"cue": map[string]any{
-					"template": cueStr,
-				},
-			},
-		},
-	}
-
-	// Handle autodetect workload type
-	if c.workload.autodetect {
-		cr["spec"].(map[string]any)["workload"] = map[string]any{
-			"type": "autodetects.core.oam.dev",
-		}
+	cr, err := definitionObject("ComponentDefinition", c.ToCue())
+	if err != nil {
+		return nil, err
 	}
 
 	if len(c.childResourceKinds) > 0 {
@@ -349,6 +352,12 @@ func (c *ComponentDefinition) ToYAML() ([]byte, error) {
 
 	if c.GetVersion() != "" {
 		cr["spec"].(map[string]any)["version"] = c.GetVersion()
+	}
+
+	setRestrictionsSpec(cr["spec"].(map[string]any), c.GetRestrictions())
+	setInheritanceSpec(cr["spec"].(map[string]any), c.inheritance)
+	if c.GetExtends() != "" && !c.hasDeclaredWorkload() {
+		delete(cr["spec"].(map[string]any), "workload")
 	}
 
 	return yaml.Marshal(cr)

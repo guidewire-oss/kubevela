@@ -31,6 +31,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
+	corev1 "k8s.io/api/core/v1"
 	pkgtypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,17 +43,19 @@ import (
 	"github.com/kubevela/workflow/pkg/utils"
 
 	commontypes "github.com/oam-dev/kubevela/apis/core.oam.dev/common"
+	"github.com/oam-dev/kubevela/apis/core.oam.dev/condition"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1alpha1"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
 	pkgappfile "github.com/oam-dev/kubevela/pkg/appfile"
+	"github.com/oam-dev/kubevela/pkg/appkeeper"
 	"github.com/oam-dev/kubevela/pkg/multicluster"
 	"github.com/oam-dev/kubevela/pkg/policy"
-	"github.com/oam-dev/kubevela/pkg/resourcetracker"
 	"github.com/oam-dev/kubevela/pkg/utils/common"
 	types2 "github.com/oam-dev/kubevela/pkg/utils/types"
 	cmdutil "github.com/oam-dev/kubevela/pkg/utils/util"
 	"github.com/oam-dev/kubevela/references/appfile"
+	"github.com/oam-dev/kubevela/references/cli/resourcetree"
 	references "github.com/oam-dev/kubevela/references/common"
 )
 
@@ -161,6 +164,20 @@ func NewAppStatusCommand(c common.Args, order string, ioStreams cmdutil.IOStream
 				return printMetrics(newClient, restConf, appName, namespace)
 			}
 
+			if showSources, err := cmd.Flags().GetBool("sources"); showSources && err == nil {
+				component, _ := cmd.Flags().GetString("component")
+				cluster, _ := cmd.Flags().GetString("cluster")
+				return printAppSources(newClient, namespace, appName, Filter{
+					Component: component,
+					Cluster:   cluster,
+				}, outputFormat, cmd.OutOrStdout())
+			}
+
+			if showDeps, err := cmd.Flags().GetBool("dependencies"); showDeps && err == nil {
+				component, _ := cmd.Flags().GetString("component")
+				return printAppDependencies(newClient, namespace, appName, Filter{Component: component}, outputFormat, cmd.OutOrStdout())
+			}
+
 			if outputFormat != "" {
 				return printRawApplication(context.Background(), c, outputFormat, cmd.OutOrStdout(), namespace, appName)
 			}
@@ -179,8 +196,10 @@ func NewAppStatusCommand(c common.Args, order string, ioStreams cmdutil.IOStream
 	cmd.Flags().BoolP("pod", "", false, "show pod list of the application")
 	cmd.Flags().BoolVarP(&detail, "detail", "d", false, "display more details in the application like input/output data in context. Note that if you want to show the realtime details of application resources, please use it with --tree")
 	cmd.Flags().StringP("detail-format", "", "inline", "the format for displaying details, must be used with --detail. Can be one of inline, wide, list, table, raw.")
-	cmd.Flags().StringVarP(&outputFormat, "output", "o", "", "raw Application output format. One of: (json, yaml, jsonpath)")
+	cmd.Flags().StringVarP(&outputFormat, "output", "o", "", "output format, also applies to --sources. One of: (json, yaml, jsonpath)")
 	cmd.Flags().BoolP("metrics", "m", false, "show resource quota and consumption metrics of the application")
+	cmd.Flags().BoolP("dependencies", "", false, "show what each component depends on: dependsOn, inputs, and the components its property expressions read")
+	cmd.Flags().BoolP("sources", "", false, "show what the application read from its declared sources, and which component, trait or workflow step used each value")
 	addNamespaceAndEnvArg(cmd)
 	return cmd
 }
@@ -202,11 +221,20 @@ func printAppStatus(_ context.Context, c client.Client, ioStreams cmdutil.IOStre
 	table.AddRow("  Created at:", app.CreationTimestamp.String())
 	table.AddRow("  Healthy:", healthStatusEmoji)
 	table.AddRow("  Details:", getAppPhaseColor(app.Status.Phase).Sprint(app.Status.Phase))
+	if ready := readyConditionText(app); ready != "" {
+		table.AddRow("  Ready:", ready)
+	}
 	cmd.Printf("%s\n\n", table.String())
 	if err := printWorkflowStatus(c, ioStreams, appName, namespace, detail); err != nil {
 		return err
 	}
-	return loopCheckStatus(c, ioStreams, appName, namespace)
+	if err := loopCheckStatus(c, ioStreams, appName, namespace); err != nil {
+		return err
+	}
+	// After Services: a source feeds components, so it reads as context for what
+	// is above it rather than as a preamble to the workflow.
+	printSourcesOverview(ioStreams, app)
+	return nil
 }
 
 func formatEndpoints(endpoints []types2.ServiceEndpoint) [][]string {
@@ -253,6 +281,33 @@ func loadRemoteApplication(c client.Client, ns string, name string) (*v1beta1.Ap
 		Name:      name,
 	}, app)
 	return app, err
+}
+
+// redirectedTypes are the types app names that are redirected to the
+// definition replacing them, by kind and type, as its Redirected condition
+// lists them: where each is redirected, and whether the redirect is not
+// permitted.
+func redirectedTypes(app *v1beta1.Application) map[string]string {
+	cond := app.Status.GetCondition("Redirected")
+	if cond.Status != corev1.ConditionTrue {
+		return nil
+	}
+	out := map[string]string{}
+	for _, r := range pkgappfile.ParseRedirects(cond.Message) {
+		out[r.Kind+"/"+r.Type] = r.ReplacedBy
+		if r.Denied {
+			out[r.Kind+"/"+r.Type] += ", not permitted"
+		}
+	}
+	return out
+}
+
+// withRedirect is typ, with where it is redirected when it is.
+func withRedirect(redirects map[string]string, kind, typ string) string {
+	if to, ok := redirects[kind+"/"+typ]; ok {
+		return fmt.Sprintf("%s (redirected to %s)", typ, to)
+	}
+	return typ
 }
 
 func getComponentType(app *v1beta1.Application, name string) string {
@@ -363,6 +418,7 @@ func loopCheckStatus(c client.Client, ioStreams cmdutil.IOStreams, appName strin
 		}
 	}
 
+	redirects := redirectedTypes(remoteApp)
 	if len(remoteApp.Status.Services) > 0 {
 		ioStreams.Infof("Services:\n\n")
 	}
@@ -380,7 +436,7 @@ func loopCheckStatus(c client.Client, ioStreams cmdutil.IOStreams, appName strin
 		if comp.Namespace != "" {
 			ioStreams.Infof("%s", fmt.Sprintf("    Namespace: %s\n", comp.Namespace))
 		}
-		ioStreams.Infof("    Type: %s\n", getComponentType(specApp, compName))
+		ioStreams.Infof("    Type: %s\n", withRedirect(redirects, "ComponentDefinition", getComponentType(specApp, compName)))
 
 		var healthEmoji = emojiSucceed
 		if !comp.Healthy {
@@ -404,7 +460,7 @@ func loopCheckStatus(c client.Client, ioStreams cmdutil.IOStreams, appName strin
 			ioStreams.Infof("    No trait applied\n")
 		}
 		for _, tr := range comp.Traits {
-			ioStreams.Infof("      %s: %s\n", "Type", tr.Type)
+			ioStreams.Infof("      %s: %s\n", "Type", withRedirect(redirects, "TraitDefinition", tr.Type))
 			var trHealthEmoji = emojiSucceed
 			if !tr.Healthy {
 				trHealthEmoji = emojiFail
@@ -492,12 +548,37 @@ func getAppPhaseColor(appPhase commontypes.ApplicationPhase) *color.Color {
 	}
 }
 
+// readyConditionText is the Application's Ready condition as one line: its
+// status alone when True, otherwise followed by the reason and message. It is
+// empty when the controller set no Ready condition (before KubeVela 1.12).
+func readyConditionText(app *v1beta1.Application) string {
+	var cond *condition.Condition
+	for i := range app.Status.Conditions {
+		if app.Status.Conditions[i].Type == condition.TypeReady {
+			cond = &app.Status.Conditions[i]
+		}
+	}
+	if cond == nil {
+		return ""
+	}
+	if cond.Status == corev1.ConditionTrue {
+		return string(cond.Status)
+	}
+	text := string(cond.Status)
+	if cond.Reason != "" {
+		text += " (" + string(cond.Reason) + ")"
+	}
+	if cond.Message != "" {
+		text += ": " + cond.Message
+	}
+	return text
+}
+
 func getAppHealth(app *v1beta1.Application) bool {
-	// Terminal / unhealthy application phases must never report as healthy.
-	// This includes cases where no component services were recorded yet (e.g. CUE
-	// parameter errors fail the workflow before any service status is written).
-	// Previously empty Services made this function return true (vacuous truth),
-	// so `vela status` incorrectly showed Healthy: ✅ on workflowFailed apps.
+	// Terminal and unhealthy phases must never report as healthy, including when
+	// no component services were recorded - a CUE parameter error fails the
+	// workflow before any service status is written, and an empty Services list
+	// would otherwise be vacuously healthy.
 	switch app.Status.Phase {
 	case commontypes.ApplicationWorkflowFailed,
 		commontypes.ApplicationWorkflowTerminated,
@@ -562,7 +643,7 @@ func printApplicationTree(c common.Args, cmd *cobra.Command, appName string, app
 		return err
 	}
 	ctx := context.Background()
-	_, currentRT, historyRTs, _, err := resourcetracker.ListApplicationResourceTrackers(ctx, cli, app)
+	_, currentRT, historyRTs, _, err := appkeeper.ListApplicationResourceTrackers(ctx, cli, app)
 	if err != nil {
 		return err
 	}
@@ -582,10 +663,10 @@ func printApplicationTree(c common.Args, cmd *cobra.Command, appName string, app
 	if w, _, err := term.GetSize(0); err == nil && w > 0 {
 		maxWidth = ptr.To(w)
 	}
-	options := resourcetracker.ResourceTreePrintOptions{MaxWidth: maxWidth, Format: format, ClusterNameMapper: clusterNameMapper}
+	options := resourcetree.ResourceTreePrintOptions{MaxWidth: maxWidth, Format: format, ClusterNameMapper: clusterNameMapper}
 	printDetails, _ := cmd.Flags().GetBool("detail")
 	if printDetails {
-		msgRetriever, err := resourcetracker.RetrieveKubeCtlGetMessageGenerator(config)
+		msgRetriever, err := resourcetree.RetrieveKubeCtlGetMessageGenerator(config)
 		if err != nil {
 			return err
 		}

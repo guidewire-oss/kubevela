@@ -216,8 +216,8 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 
 	// The CEL rules have to be exercised against a real API server, because that is
 	// the thing evaluating them. No webhook runs here, which is the point: with the
-	// webhook off, or failing open during a job-patch install, these rejections are
-	// what is enforced at apply time.
+	// webhook off, or failing open while a fresh install waits for vela-cluster-core
+	// to serve it, these rejections are what is enforced at apply time.
 	It("CELRejectsInvalidSpecs", func() {
 		t := GinkgoT()
 		r := require.New(t)

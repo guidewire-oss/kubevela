@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -92,13 +93,21 @@ func (ref *ParseReference) getCapabilities(ctx context.Context, c common.Args) (
 			}
 		} else {
 			var rcap *types.Capability
-			if ref.Remote.Rev == 0 {
+			switch {
+			case ref.Remote.Version != "":
+				rcap, err = GetCapabilityFromDefinitionVersion(ctx, c, ref.Remote.Namespace, ref.DefinitionName, ref.Remote.Version)
+				if err != nil {
+					return nil, fmt.Errorf("failed to get version %s of capability %s: %w", ref.Remote.Version, ref.DefinitionName, err)
+				}
+			case ref.Remote.Rev == 0:
 				rcap, err = GetCapabilityByName(ctx, c, ref.DefinitionName, ref.Remote.Namespace)
 				if err != nil {
 					return nil, fmt.Errorf("failed to get capability %s: %w", ref.DefinitionName, err)
 				}
-			} else {
-				rcap, err = GetCapabilityFromDefinitionRevision(ctx, c, ref.Remote.Namespace, ref.DefinitionName, ref.Remote.Rev)
+			default:
+				// A bare number is the major version of a definition type that sets spec.version and
+				// the revision number of one that does not, decided per type of this name.
+				rcap, err = GetCapabilityFromRevisionNumber(ctx, c, ref.Remote.Namespace, ref.DefinitionName, ref.Remote.Rev)
 				if err != nil {
 					return nil, fmt.Errorf("failed to get revision %v of capability %s: %w", ref.Remote.Rev, ref.DefinitionName, err)
 				}
@@ -198,6 +207,95 @@ func getConcreteOrValueType(val cue.Value) string {
 	return strings.Join(printTypes, " or ")
 }
 
+// listBehindSizeValidator returns the list operand of a value such as
+// `list.MinItems(1) & [...T]`. CUE evaluates an open list against a minimum
+// size as if it were empty, so the conjunction is bottom until the list is
+// concrete and its kind and element type are only reachable through the list
+// operand. The second result is false for anything else, including a
+// conjunction that no list can satisfy.
+func listBehindSizeValidator(val cue.Value) (cue.Value, bool) {
+	if val.IncompleteKind() != cue.BottomKind {
+		return val, false
+	}
+	var (
+		list     cue.Value
+		found    bool
+		bounded  bool
+		minItems int64
+		maxItems int64 = math.MaxInt64
+	)
+	var walk func(v cue.Value) bool
+	walk = func(v cue.Value) bool {
+		op, operands := v.Expr()
+		switch op {
+		case cue.AndOp:
+			for _, operand := range operands {
+				if !walk(operand) {
+					return false
+				}
+			}
+			return true
+		case cue.CallOp:
+			if len(operands) != 2 {
+				return false
+			}
+			n, err := operands[1].Int64()
+			if err != nil {
+				return false
+			}
+			switch listSizeFunc(operands[0]) {
+			case "MinItems":
+				minItems = max(minItems, n)
+			case "MaxItems":
+				maxItems = min(maxItems, n)
+			default:
+				return false
+			}
+			bounded = true
+			return true
+		default:
+			// only an open list has a length that is not known yet
+			if v.IncompleteKind() != cue.ListKind || v.Len().IsConcrete() {
+				return false
+			}
+			if found {
+				v = list.Unify(v)
+			}
+			list, found = v, true
+			return true
+		}
+	}
+	if !walk(val) || !found || !bounded || minItems > maxItems || list.IncompleteKind() != cue.ListKind {
+		return val, false
+	}
+	// two open lists whose element types conflict unify to a list of bottom
+	if elem := list.LookupPath(cue.MakePath(cue.AnyIndex)); elem.Exists() && elem.IncompleteKind() == cue.BottomKind {
+		return val, false
+	}
+	return list, true
+}
+
+// listSizeFunc returns "MinItems" or "MaxItems" when fn is that function of
+// CUE's list package, whatever name the package was imported under, and ""
+// for anything else. The package value has no name of its own, so it is
+// recognised by the functions it holds.
+func listSizeFunc(fn cue.Value) string {
+	op, args := fn.Expr()
+	if op != cue.SelectorOp || len(args) != 2 {
+		return ""
+	}
+	name, err := args[1].String()
+	if err != nil || (name != "MinItems" && name != "MaxItems") {
+		return ""
+	}
+	for _, other := range []string{"MinItems", "MaxItems", "UniqueItems"} {
+		if !args[0].LookupPath(cue.ParsePath(other)).Exists() {
+			return ""
+		}
+	}
+	return name
+}
+
 func getSuffix(capName string, containSuffix bool) (string, string) {
 	var suffixTitle = " (" + capName + ")"
 	var suffixRef = "-" + strings.ToLower(capName)
@@ -255,6 +353,9 @@ func (ref *ParseReference) parseParameters(capName string, paraValue cue.Value, 
 			}
 			param.Required = !fi.IsOptional && (param.Default == nil)
 			param.Short, param.Usage, param.Alias, param.Ignore, param.Immutable = velacue.RetrieveComments(val)
+			if list, ok := listBehindSizeValidator(val); ok {
+				val = list
+			}
 			param.Type = val.IncompleteKind()
 			switch val.IncompleteKind() {
 			case cue.StructKind:
@@ -463,7 +564,7 @@ func (ref *ParseReference) parseTerraformCapabilityParameters(capability types.C
 			}
 			gitCredentialsSecretReference := compDef.Spec.Schematic.Terraform.GitCredentialsSecretReference
 			if gitCredentialsSecretReference != nil {
-				publicKey, err = utils.GetGitSSHPublicKey(ctx, ref.Client, gitCredentialsSecretReference)
+				publicKey, err = utils.GetGitSSHPublicKey(ctx, ref.Client, gitCredentialsSecretReference, compDef.Namespace)
 				if err != nil {
 					return nil, nil, fmt.Errorf("failed to  get publickey git credentials secret: %w", err)
 				}
@@ -553,7 +654,7 @@ func ParseLocalFiles(localFilePath string, c common.Args) ([]*types.Capability, 
 			if err != nil {
 				return err
 			}
-			if info.IsDir() {
+			if info.IsDir() || pkgUtils.IsCUETestFile(path) {
 				return nil
 			}
 			if !strings.HasSuffix(info.Name(), ".yaml") && !strings.HasSuffix(info.Name(), ".cue") {

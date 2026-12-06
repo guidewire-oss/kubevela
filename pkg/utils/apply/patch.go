@@ -17,6 +17,7 @@ limitations under the License.
 package apply
 
 import (
+	"bytes"
 	"encoding/json"
 	"time"
 
@@ -94,6 +95,34 @@ func threeWayMergePatch(currentObj, modifiedObj client.Object, a *applyAction) (
 	return client.RawPatch(patchType, patchData), nil
 }
 
+// withResourceVersion makes the patch apply only to obj's current version.
+func withResourceVersion(patch client.Patch, obj client.Object) (client.Patch, error) {
+	rv := obj.GetResourceVersion()
+	if rv == "" {
+		return patch, nil
+	}
+	data, err := patch.Data(obj)
+	if err != nil {
+		return nil, err
+	}
+	content := map[string]interface{}{}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber() // keep large integers exact
+	if err = decoder.Decode(&content); err != nil {
+		return nil, err
+	}
+	metadata, _ := content["metadata"].(map[string]interface{})
+	if metadata == nil {
+		metadata = map[string]interface{}{}
+	}
+	metadata["resourceVersion"] = rv
+	content["metadata"] = metadata
+	if data, err = json.Marshal(content); err != nil {
+		return nil, err
+	}
+	return client.RawPatch(patch.Type(), data), nil
+}
+
 // addLastAppliedConfigAnnotation creates annotation recording current configuration as
 // original configuration for latter use in computing a three way diff
 func addLastAppliedConfigAnnotation(obj runtime.Object) error {
@@ -168,7 +197,7 @@ func getOriginalConfiguration(obj runtime.Object) ([]byte, error) {
 
 	oamOriginal, oamOk := annots[oam.AnnotationLastAppliedConfig]
 	if oamOk {
-		if oamOriginal == "-" || oamOriginal == "skip" {
+		if oam.IsSkipLastAppliedConfig(oamOriginal) {
 			return nil, nil
 		}
 		return []byte(oamOriginal), nil

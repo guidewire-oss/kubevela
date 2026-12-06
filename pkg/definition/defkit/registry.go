@@ -20,7 +20,9 @@ import (
 	"encoding/json"
 	"sync"
 
+	"github.com/oam-dev/kubevela/apis/core.oam.dev/common"
 	"github.com/oam-dev/kubevela/pkg/definition/defkit/placement"
+	"github.com/oam-dev/kubevela/pkg/definition/nsrestrict"
 )
 
 // DefinitionType represents the type of a KubeVela definition.
@@ -35,6 +37,8 @@ const (
 	DefinitionTypePolicy DefinitionType = "policy"
 	// DefinitionTypeWorkflowStep is a WorkflowStepDefinition
 	DefinitionTypeWorkflowStep DefinitionType = "workflow-step"
+	// DefinitionTypeSource is a SourceDefinition
+	DefinitionTypeSource DefinitionType = "source"
 )
 
 // Definition is the interface that all KubeVela X-Definitions implement.
@@ -42,7 +46,7 @@ const (
 type Definition interface {
 	// DefName returns the definition's name (e.g., "webservice", "scaler").
 	DefName() string
-	// DefType returns the definition type (component, trait, policy, workflow-step).
+	// DefType returns the definition type (component, trait, policy, workflow-step, source).
 	DefType() DefinitionType
 	// ToCue generates the complete CUE template for this definition.
 	ToCue() string
@@ -78,6 +82,22 @@ func Register(def Definition) {
 	if def.HasPlacement() {
 		if err := placement.ValidatePlacement(def.GetPlacement()); err != nil {
 			panic("defkit: invalid placement for definition '" + def.DefName() + "': " + err.Error())
+		}
+	}
+
+	if v, ok := def.(interface{ validateDefinition() error }); ok {
+		if err := v.validateDefinition(); err != nil {
+			panic("defkit: invalid definition '" + def.DefName() + "': " + err.Error())
+		}
+	}
+	if r, ok := def.(interface {
+		GetRestrictions() *common.DefinitionRestrictions
+	}); ok {
+		if err := nsrestrict.Validate(r.GetRestrictions()); err != nil {
+			panic("defkit: invalid restrictions for definition '" + def.DefName() + "': " + err.Error())
+		}
+		if err := validateQuotaCounts(r.GetRestrictions()); err != nil {
+			panic("defkit: invalid restrictions for definition '" + def.DefName() + "': " + err.Error())
 		}
 	}
 
@@ -143,6 +163,19 @@ func WorkflowSteps() []*WorkflowStepDefinition {
 	for _, def := range registry {
 		if step, ok := def.(*WorkflowStepDefinition); ok {
 			result = append(result, step)
+		}
+	}
+	return result
+}
+
+// Sources returns all registered SourceDefinitions.
+func Sources() []*SourceDefinition {
+	registryLock.Lock()
+	defer registryLock.Unlock()
+	var result []*SourceDefinition
+	for _, def := range registry {
+		if source, ok := def.(*SourceDefinition); ok {
+			result = append(result, source)
 		}
 	}
 	return result

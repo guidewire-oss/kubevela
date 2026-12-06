@@ -22,7 +22,7 @@ import (
 	"fmt"
 	"time"
 
-	recorder "github.com/crossplane/crossplane-runtime/pkg/event"
+	recorder "github.com/crossplane/crossplane-runtime/v2/pkg/event"
 	pkgmulticluster "github.com/kubevela/pkg/multicluster"
 	clustercommon "github.com/oam-dev/cluster-gateway/pkg/common"
 	corev1 "k8s.io/api/core/v1"
@@ -154,7 +154,7 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 	status.ObservedGeneration = sc.Generation
 
 	// Re-check Phase 1 admission rules even when the validating webhook is Ignore
-	// (job-patch bootstrap window) or disabled. A stored provision/adopt/local/azure
+	// (bootstrap window before vela-cluster-core serves it) or disabled. A stored provision/adopt/local/azure
 	// object must not register a gateway Secret.
 	if errs := spokeadmission.Validate(sc); len(errs) > 0 {
 		msg := errs.ToAggregate().Error()

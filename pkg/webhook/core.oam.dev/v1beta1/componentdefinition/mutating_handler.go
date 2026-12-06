@@ -23,6 +23,8 @@ import (
 	"net/http"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -56,7 +58,7 @@ func (h *MutatingHandler) Handle(_ context.Context, req admission.Request) admis
 		return admission.Errored(http.StatusBadRequest, err)
 	}
 	// mutate the object
-	if err := h.Mutate(obj); err != nil {
+	if err := h.mutate(obj, req.DryRun != nil && *req.DryRun); err != nil {
 		klog.ErrorS(err, "failed to mutate the componentDefinition", "name", obj.Name)
 		return admission.Errored(http.StatusBadRequest, err)
 	}
@@ -74,8 +76,36 @@ func (h *MutatingHandler) Handle(_ context.Context, req admission.Request) admis
 	return resp
 }
 
+// workloadReference names the WorkloadDefinition a workload kind is served
+// as. Definitions live on the hub while the kind may be served by spokes only,
+// so a kind the hub does not serve takes the definition's own type, or the
+// resource name its kind gives when the type is empty. A kind with no
+// apiVersion is refused as unserved.
+func workloadReference(mapper meta.RESTMapper, def common.WorkloadGVK, workloadType string) (common.DefinitionReference, error) {
+	ref, err := util.ConvertWorkloadGVK2Definition(mapper, def)
+	if err == nil || !meta.IsNoMatchError(err) || def.APIVersion == "" {
+		return ref, err
+	}
+	gv, err := schema.ParseGroupVersion(def.APIVersion)
+	if err != nil {
+		return ref, err
+	}
+	if workloadType == "" {
+		plural, _ := meta.UnsafeGuessKindToResource(gv.WithKind(def.Kind))
+		workloadType = plural.GroupResource().String()
+	}
+	return common.DefinitionReference{Name: workloadType, Version: gv.Version}, nil
+}
+
 // Mutate sets all the default value for the ComponentDefinition
 func (h *MutatingHandler) Mutate(obj *v1beta1.ComponentDefinition) error {
+	return h.mutate(obj, false)
+}
+
+// mutate creates nothing on a dry-run: the definition is not stored, and the webhook is
+// registered with sideEffects: NoneOnDryRun. The WorkloadDefinition is still submitted as a
+// dry-run, so a dry-run fails where the real create would. The type is filled in either way.
+func (h *MutatingHandler) mutate(obj *v1beta1.ComponentDefinition, dryRun bool) error {
 	klog.InfoS("mutate", "name", obj.Name)
 
 	// If the Type field is not empty, it means that ComponentDefinition refers to an existing WorkloadDefinition
@@ -86,7 +116,7 @@ func (h *MutatingHandler) Mutate(obj *v1beta1.ComponentDefinition) error {
 
 	if obj.Spec.Workload.Definition != (common.WorkloadGVK{}) {
 		// If only Definition field exists, fill Type field according to Definition.
-		defRef, err := util.ConvertWorkloadGVK2Definition(h.Client.RESTMapper(), obj.Spec.Workload.Definition)
+		defRef, err := workloadReference(h.Client.RESTMapper(), obj.Spec.Workload.Definition, obj.Spec.Workload.Type)
 		if err != nil {
 			return err
 		}
@@ -104,7 +134,11 @@ func (h *MutatingHandler) Mutate(obj *v1beta1.ComponentDefinition) error {
 					workloadDef.SetName(defRef.Name)
 					workloadDef.SetNamespace(obj.Namespace)
 					workloadDef.Spec.Reference = defRef
-					return h.Client.Create(context.TODO(), workloadDef)
+					var opts []client.CreateOption
+					if dryRun {
+						opts = append(opts, client.DryRunAll)
+					}
+					return h.Client.Create(context.TODO(), workloadDef, opts...)
 				}
 
 				return fmt.Errorf("workloadDefinition %s referenced by componentDefinition is not found, please create the workloadDefinition first", defRef.Name)

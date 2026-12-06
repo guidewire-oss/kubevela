@@ -44,6 +44,7 @@ import (
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1alpha1"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
+	"github.com/oam-dev/kubevela/pkg/cue/nesting"
 	"github.com/oam-dev/kubevela/pkg/cue/process"
 	"github.com/oam-dev/kubevela/pkg/multicluster"
 	"github.com/oam-dev/kubevela/pkg/oam"
@@ -66,6 +67,20 @@ type addonCueTemplateRender struct {
 	contextInfo map[string]interface{}
 }
 
+// formatContext is the CUE an addon's templates, resources, workflow and
+// outputs render with: parameter, and context with metadata (metadata.yaml),
+// addon (namespace, targetVersion, and previousVersion, previousParameters
+// and previousScenarios after a change), cluster (kubernetesVersion and
+// velaVersion) and system (featureGates). A semantic version is {semver,
+// major, minor, patch}; any other version is {semver} alone. Each part that can be unknown is absent then, so a
+// template guards it before reading inside it, in a nested if, since CUE's
+// && does not short-circuit:
+//
+//	if context.addon.previousVersion != _|_ {
+//		if context.addon.previousVersion.major < 2 {...}
+//	}
+//
+// metadata.cue's scenarios read none of it.
 func (a addonCueTemplateRender) formatContext() (string, error) {
 	args := a.inputArgs
 	if args == nil {
@@ -86,8 +101,17 @@ func (a addonCueTemplateRender) formatContext() (string, error) {
 	// in case the user defined data has packages
 	contextFile.WriteString(a.addon.Parameters + "\n")
 
-	// add metadata of addon into context
-	contextInfo["metadata"] = a.addon.Meta
+	// add metadata of addon into context; metadata.cue is planned, not read by the template
+	meta := a.addon.Meta
+	meta.Conditions = nil
+	contextInfo["metadata"] = meta
+	contextInfo["addon"] = addonContext(a.addon)
+	if a.addon.Hub != nil && a.addon.Hub.FeatureGates != nil {
+		contextInfo["system"] = map[string]interface{}{"featureGates": a.addon.Hub.FeatureGates}
+	}
+	if cluster := a.addon.Hub.clusterContext(); len(cluster) > 0 {
+		contextInfo["cluster"] = cluster
+	}
 	contextJSON, err := json.Marshal(contextInfo)
 	if err != nil {
 		return "", err
@@ -96,6 +120,9 @@ func (a addonCueTemplateRender) formatContext() (string, error) {
 	// parameter definition
 	contextFile.WriteString(paramFile + "\n")
 
+	if err := nesting.Check(contextFile.String(), nesting.MaxDepth); err != nil {
+		return "", errors.Wrap(err, "parameter context")
+	}
 	return contextFile.String(), nil
 }
 
@@ -182,6 +209,9 @@ func (a addonCueTemplateRender) renderApp() (*v1beta1.Application, []*unstructur
 func newValueWithMainAndFiles(main string, slaveFiles []string, _ string, opts ...func(*ast.File) error) (cue.Value, error) {
 	builder := &build.Instance{}
 
+	if err := nesting.Check(main, nesting.MaxDepth); err != nil {
+		return cue.Value{}, errors.Wrap(err, "parse main file")
+	}
 	mainFile, err := parser.ParseFile("main.cue", main, parser.ParseComments)
 	if err != nil {
 		return cue.Value{}, errors.Wrap(err, "parse main file")
@@ -203,6 +233,9 @@ func newValueWithMainAndFiles(main string, slaveFiles []string, _ string, opts .
 	}
 
 	for idx, sf := range slaveFiles {
+		if err := nesting.Check(sf, nesting.MaxDepth); err != nil {
+			return cue.Value{}, errors.Wrap(err, "parse added file "+strconv.Itoa(idx))
+		}
 		cueSF, err := parser.ParseFile("sf-"+strconv.Itoa(idx)+".cue", sf, parser.ParseComments)
 		if err != nil {
 			return cue.Value{}, errors.Wrap(err, "parse added file "+strconv.Itoa(idx)+" \n"+sf)
@@ -237,7 +270,8 @@ func generateAppFramework(addon *InstallPackage, parameters map[string]interface
 			return nil, nil, err
 		}
 	} else {
-		app = addon.AppTemplate
+		// A copy: the package is cached and rendered again.
+		app = addon.AppTemplate.DeepCopy()
 		if app == nil {
 			app = &v1beta1.Application{
 				TypeMeta: metav1.TypeMeta{APIVersion: v1beta1.SchemeGroupVersion.String(), Kind: v1beta1.ApplicationKind},
@@ -253,17 +287,24 @@ func generateAppFramework(addon *InstallPackage, parameters map[string]interface
 	}
 	app.SetName(addonutil.Addon2AppName(addon.Name))
 
-	if app.Namespace != "" && app.Namespace != types.DefaultKubeVelaNS {
-		klog.Warningf("Namespace %s will be overwritten with %s. Consider removing metadata.namespace in template.", app.Namespace, types.DefaultKubeVelaNS)
+	namespace := addon.installNamespace()
+	if app.Namespace != "" && app.Namespace != namespace {
+		klog.Warningf("Namespace %s will be overwritten with %s. Consider removing metadata.namespace in template.", app.Namespace, namespace)
 	}
-	// force override the namespace defined vela with DefaultVelaNS. This value can be modified by env
-	app.SetNamespace(types.DefaultKubeVelaNS)
+	// The addon Application always lives in the namespace the addon installs into.
+	app.SetNamespace(namespace)
 
 	if app.Labels == nil {
 		app.Labels = make(map[string]string)
 	}
 	app.Labels[oam.LabelAddonName] = addon.Name
 	app.Labels[oam.LabelAddonVersion] = addon.Version
+	if addon.PreviousVersion != "" {
+		app.SetAnnotations(util.MergeMapOverrideWithDst(app.GetAnnotations(), map[string]string{oam.AnnotationAddonPreviousVersion: addon.PreviousVersion}))
+	}
+	if err := recordRenderedFacts(app, addon); err != nil {
+		return nil, nil, err
+	}
 
 	for _, aux := range auxiliaryObjects {
 		aux.SetLabels(util.MergeMapOverrideWithDst(aux.GetLabels(), map[string]string{oam.LabelAddonName: addon.Name, oam.LabelAddonVersion: addon.Version}))
@@ -310,7 +351,7 @@ func RenderApp(ctx context.Context, addon *InstallPackage, k8sClient client.Clie
 	}
 	app.Spec.Components = append(app.Spec.Components, renderNeededNamespaceAsComps(addon)...)
 
-	resources, err := renderResources(addon, args)
+	resources, err := RenderResources(addon, args)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -381,7 +422,13 @@ func attachPolicyForLegacyAddon(ctx context.Context, app *v1beta1.Application, a
 	return nil
 }
 
-func renderResources(addon *InstallPackage, args map[string]interface{}) ([]common2.ApplicationComponent, error) {
+// RenderResources renders the addon's resources/ tier: the YAML-based
+// k8s-objects component (when the addon has YAMLTemplates) and one component
+// per non-main CUE template. It is exported so callers assembling the addon
+// Application from outside this package (see pkg/addon/service/renderer.go)
+// can derive the resulting component names without re-implementing this
+// rendering.
+func RenderResources(addon *InstallPackage, args map[string]interface{}) ([]common2.ApplicationComponent, error) {
 	var resources []common2.ApplicationComponent
 	if len(addon.YAMLTemplates) != 0 {
 		comp, err := renderK8sObjectsComponent(addon.YAMLTemplates, addon.Name)
@@ -438,6 +485,9 @@ func isDeployToRuntime(addon *InstallPackage) bool {
 }
 
 func checkCueFileHasPackageHeader(cueTemplate ElementFile) (bool, error) {
+	if err := nesting.Check(cueTemplate.Data, nesting.MaxDepth); err != nil {
+		return false, errors.Wrap(err, cueTemplate.Name)
+	}
 	cueFile, err := parser.ParseFile(cueTemplate.Name, cueTemplate.Data, parser.ParseComments)
 	if err != nil {
 		return false, err

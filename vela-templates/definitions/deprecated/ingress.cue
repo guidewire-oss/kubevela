@@ -2,7 +2,8 @@ ingress: {
 	type: "trait"
 	annotations: {}
 	labels: {
-		"deprecated": "true"
+		"definition.oam.dev/deprecated":              "true"
+		"definition.oam.dev/permit-deprecated-usage": "true"
 	}
 	description: "Enable public web traffic for the component."
 	attributes: {
@@ -50,18 +51,36 @@ template: {
 		}
 	}
 
+	legacyAPI: context.clusterVersion.minor < 19
+
 	outputs: ingress: {
-		apiVersion: "networking.k8s.io/v1beta1"
-		kind:       "Ingress"
+		if legacyAPI {
+			apiVersion: "networking.k8s.io/v1beta1"
+		}
+		if !legacyAPI {
+			apiVersion: "networking.k8s.io/v1"
+		}
+		kind: "Ingress"
 		metadata: name: context.name
 		spec: rules: [{
 			host: parameter.domain
 			http: paths: [
 				for k, v in parameter.http {
 					path: k
+					if !legacyAPI {
+						pathType: "ImplementationSpecific"
+					}
 					backend: {
-						serviceName: context.name
-						servicePort: v
+						if legacyAPI {
+							serviceName: context.name
+							servicePort: v
+						}
+						if !legacyAPI {
+							service: {
+								name: context.name
+								port: number: v
+							}
+						}
 					}
 				},
 			]

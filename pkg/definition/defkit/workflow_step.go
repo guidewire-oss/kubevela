@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 
 	"github.com/oam-dev/kubevela/pkg/definition/defkit/placement"
@@ -127,8 +128,17 @@ func (w *WorkflowStepDefinition) Labels(labels map[string]string) *WorkflowStepD
 	return w
 }
 
-// GetLabels returns the workflow step's metadata labels.
-func (w *WorkflowStepDefinition) GetLabels() map[string]string { return w.labels }
+// GetLabels returns the workflow step's metadata labels, lifecycle marks included.
+func (w *WorkflowStepDefinition) GetLabels() map[string]string {
+	return w.withLifecycleLabels(w.labels)
+}
+
+// Deprecated marks the workflow step deprecated: a new use is refused unless the
+// Application opts in.
+func (w *WorkflowStepDefinition) Deprecated() *WorkflowStepDefinition {
+	w.markDeprecated()
+	return w
+}
 
 // Alias sets an optional alias for the workflow step definition.
 // This maps to metadata annotation `definition.oam.dev/alias` in generated YAML.
@@ -265,6 +275,20 @@ func (w *WorkflowStepDefinition) NotRunOn(conditions ...placement.Condition) *Wo
 	return w
 }
 
+// RestrictNamespaces limits the definition to namespaces matching any of the
+// names or path.Match globs. With RestrictNamespaceSelector, matching either is enough.
+func (w *WorkflowStepDefinition) RestrictNamespaces(namespaces ...string) *WorkflowStepDefinition {
+	w.addRestrictNamespaces(namespaces...)
+	return w
+}
+
+// RestrictNamespaceSelector limits the definition to namespaces matching the
+// selector. With RestrictNamespaces, matching either is enough.
+func (w *WorkflowStepDefinition) RestrictNamespaceSelector(selector *metav1.LabelSelector) *WorkflowStepDefinition {
+	w.setRestrictNamespaceSelector(selector)
+	return w
+}
+
 // DefName implements Definition.DefName.
 func (w *WorkflowStepDefinition) DefName() string { return w.GetName() }
 
@@ -303,35 +327,16 @@ func (w *WorkflowStepDefinition) ToCue() string {
 
 // ToYAML generates the Kubernetes YAML representation of the WorkflowStepDefinition.
 func (w *WorkflowStepDefinition) ToYAML() ([]byte, error) {
-	cueStr := w.ToCue()
-
-	// Build the WorkflowStepDefinition CR structure
-	cr := map[string]any{
-		"apiVersion": "core.oam.dev/v1beta1",
-		"kind":       "WorkflowStepDefinition",
-		"metadata": map[string]any{
-			"name": w.GetName(),
-			"annotations": func() map[string]any {
-				a := map[string]any{}
-				for k, v := range w.GetAnnotations() {
-					a[k] = v
-				}
-				a["definition.oam.dev/description"] = w.GetDescription()
-				return a
-			}(),
-		},
-		"spec": map[string]any{
-			"schematic": map[string]any{
-				"cue": map[string]any{
-					"template": cueStr,
-				},
-			},
-		},
+	cr, err := definitionObject("WorkflowStepDefinition", w.ToCue())
+	if err != nil {
+		return nil, err
 	}
 
 	if w.GetVersion() != "" {
 		cr["spec"].(map[string]any)["version"] = w.GetVersion()
 	}
+
+	setRestrictionsSpec(cr["spec"].(map[string]any), w.GetRestrictions())
 
 	return yaml.Marshal(cr)
 }
@@ -488,14 +493,89 @@ func (g *WorkflowStepCUEGenerator) WithImports(imports ...string) *WorkflowStepC
 	return g
 }
 
+// detectRequiredImports returns the CUE standard library imports the step's
+// values declare via the ImportRequirer interface, so that a parameter such as
+// String("team").MinLen(3) (strings.MinRunes) or a condition such as
+// StringList("tags").Contains("gpu") (list.Contains) pulls its package without
+// the author calling WithImports. Mirrors PolicyCUEGenerator.detectRequiredImports:
+// the detected imports are returned rather than added to g.imports, so a reused
+// generator does not carry one step's imports into the next.
+func (g *WorkflowStepCUEGenerator) detectRequiredImports(w *WorkflowStepDefinition) []string {
+	scan := NewCUEGenerator()
+	params := append([]Param{}, w.GetParams()...)
+	for _, helper := range w.GetHelperDefinitions() {
+		params = append(params, helperRenderedParams(helper)...)
+	}
+	for _, param := range params {
+		scan.collectImportsFromValue(param)
+		scan.collectImportsFromParamValidators(param)
+	}
+	if w.stepTemplate != nil {
+		wt := NewWorkflowStepTemplate()
+		w.stepTemplate(wt)
+		for _, action := range wt.GetActions() {
+			collectImportsFromWorkflowAction(scan, action)
+		}
+	}
+	return scan.imports
+}
+
+// mergedImports returns the imports to emit for w: the WithImports set first,
+// then the ones detected for w that are not already present. g is left
+// untouched.
+func (g *WorkflowStepCUEGenerator) mergedImports(w *WorkflowStepDefinition) []string {
+	return mergeImports(g.imports, g.detectRequiredImports(w))
+}
+
+// helperRenderedParams returns the params a helper definition renders in full.
+// WriteHelperDefinition writes the fields of an Object or Array helper with
+// writeParam, but renders a scalar as `_` and drops an array's own constraints,
+// so only those fields can need an import.
+func helperRenderedParams(helper HelperDefinition) []Param {
+	switch p := helper.GetParam().(type) {
+	case *MapParam:
+		return p.GetFields()
+	case *ArrayParam:
+		return p.GetFields()
+	}
+	return nil
+}
+
+// collectImportsFromWorkflowAction adds the imports an action's values and
+// conditions need to scan.
+func collectImportsFromWorkflowAction(scan *CUEGenerator, action WorkflowAction) {
+	switch a := action.(type) {
+	case *BuiltinAction:
+		if a.useFullParam {
+			// The call passes the whole parameter object; params are not rendered.
+			break
+		}
+		for _, name := range sortedKeys(a.params) {
+			scan.collectImportsFromValue(a.params[name])
+		}
+	case *ValueAction:
+		scan.collectImportsFromValue(a.value)
+	case *ConditionalAction:
+		scan.collectImportsFromValue(a.cond)
+		collectImportsFromWorkflowAction(scan, a.action)
+	case *GuardedBlockAction:
+		scan.collectImportsFromValue(a.cond)
+		scan.collectImportsFromValue(a.value)
+	}
+}
+
 // GenerateFullDefinition generates the complete CUE definition for a workflow step.
 func (g *WorkflowStepCUEGenerator) GenerateFullDefinition(w *WorkflowStepDefinition) string {
+	// Explicit imports plus the ones auto-detected from this step's
+	// parameters and template. Kept in a local so nothing leaks into the next call.
+	imports := g.mergedImports(w)
+
 	var sb strings.Builder
 
 	// Write imports if any
-	if len(g.imports) > 0 {
+	if len(imports) > 0 {
 		sb.WriteString("import (\n")
-		for _, imp := range g.imports {
+		for _, imp := range imports {
 			sb.WriteString(fmt.Sprintf("\t%q\n", imp))
 		}
 		sb.WriteString(")\n\n")
@@ -552,8 +632,11 @@ func (g *WorkflowStepCUEGenerator) GenerateFullDefinition(w *WorkflowStepDefinit
 	}
 
 	sb.WriteString(fmt.Sprintf("%sdescription: %q\n", g.indent, w.GetDescription()))
-	if w.GetVersion() != "" {
-		sb.WriteString(fmt.Sprintf("%sversion: %q\n", g.indent, w.GetVersion()))
+	if w.GetVersion() != "" || w.GetRestrictions() != nil {
+		sb.WriteString(fmt.Sprintf("%sattributes: {\n", g.indent))
+		writeVersion(&sb, w.GetVersion(), strings.Repeat(g.indent, 2))
+		writeRestrictions(&sb, w.GetRestrictions(), strings.Repeat(g.indent, 2))
+		sb.WriteString(fmt.Sprintf("%s}\n", g.indent))
 	}
 	sb.WriteString("}\n")
 
@@ -568,7 +651,7 @@ func (g *WorkflowStepCUEGenerator) GenerateTemplate(w *WorkflowStepDefinition) s
 	var sb strings.Builder
 	sb.WriteString("template: {\n")
 
-	gen := NewCUEGenerator()
+	gen := NewCUEGenerator().forHelpers(w.GetHelperDefinitions())
 
 	// Generate helper type definitions
 	for _, helperDef := range w.GetHelperDefinitions() {
@@ -779,7 +862,7 @@ func (g *WorkflowStepCUEGenerator) generateParameterBlock(w *WorkflowStepDefinit
 
 	sb.WriteString(fmt.Sprintf("%sparameter: {\n", indent))
 
-	gen := NewCUEGenerator()
+	gen := NewCUEGenerator().forHelpers(w.GetHelperDefinitions())
 	for _, param := range w.GetParams() {
 		gen.writeParam(&sb, param, depth+1)
 	}

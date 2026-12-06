@@ -26,18 +26,25 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	"github.com/kubevela/pkg/util/singleton"
+
 	core "github.com/oam-dev/kubevela/apis/core.oam.dev"
+
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/common"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
+	"github.com/oam-dev/kubevela/pkg/crate/naming"
 	"github.com/oam-dev/kubevela/pkg/cue/upgrade"
+	"github.com/oam-dev/kubevela/pkg/oam"
 )
 
 var handler ValidatingHandler
@@ -47,6 +54,8 @@ var td v1beta1.WorkflowStepDefinition
 var validCueTemplate string
 var inValidCueTemplate string
 var legacyCueTemplate string
+var unusedImportCueTemplate string
+var velaOpCueTemplate string
 var cfg *rest.Config
 var testScheme = runtime.NewScheme()
 var testEnv *envtest.Environment
@@ -67,6 +76,8 @@ parameter: {
 }
 combined: parameter.items + parameter.extra
 `
+	unusedImportCueTemplate = "import \"vela/kube\"\n\nparameter: {\n\tname: string\n}\n"
+	velaOpCueTemplate = "import \"vela/op\"\n\nwait: op.#ConditionalWait & {\n\tcontinue: true\n}\n"
 
 	var yamlPath string
 	if _, set := os.LookupEnv("COMPATIBILITY_TEST"); set {
@@ -90,8 +101,26 @@ combined: parameter.items + parameter.extra
 	decoder = admission.NewDecoder(testScheme)
 	Expect(err).Should(BeNil())
 
+	// Building the workflow compiler lists external Package CRDs through
+	// singleton.KubeConfig -> config.GetConfigOrDie(), which os.Exit(1)s with no
+	// ambient kubeconfig, and envtest hands back a *rest.Config rather than
+	// writing one to disk. Point the singleton at it so the lookup resolves.
+	singleton.KubeConfig.Set(cfg)
+
 	td = v1beta1.WorkflowStepDefinition{}
 	td.SetGroupVersionKind(v1beta1.WorkflowStepDefinitionGroupVersionKind)
+})
+
+var _ = AfterSuite(func() {
+	// Undo the BeforeSuite mutation so it doesn't leak out of this suite. Reset
+	// to nil rather than restoring the prior value: reading it back with
+	// singleton.KubeConfig.Get() would fire the very GetConfigOrDie() loader
+	// this file works around.
+	singleton.KubeConfig.Set(nil)
+
+	By("tearing down the test environment")
+	err := testEnv.Stop()
+	Expect(err).ToNot(HaveOccurred())
 })
 
 var _ = Describe("Test workflowstepdefinition validating handler", func() {
@@ -187,6 +216,146 @@ var _ = Describe("Test workflowstepdefinition validating handler", func() {
 			Expect(string(resp.Result.Message)).Should(ContainSubstring("Only one can be present"))
 		})
 
+		updateRequest := func(stored, updated v1beta1.WorkflowStepDefinition) admission.Request {
+			storedRaw, _ := json.Marshal(stored)
+			updatedRaw, _ := json.Marshal(updated)
+			return admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Update,
+				Resource:  reqResource,
+				Object:    runtime.RawExtension{Raw: updatedRaw},
+				OldObject: runtime.RawExtension{Raw: storedRaw},
+			}}
+		}
+		brokenDefinition := func() v1beta1.WorkflowStepDefinition {
+			wsd := v1beta1.WorkflowStepDefinition{}
+			wsd.SetGroupVersionKind(v1beta1.WorkflowStepDefinitionGroupVersionKind)
+			wsd.SetName("wsd-stored-invalid-cue")
+			wsd.SetNamespace("default")
+			wsd.Spec = v1beta1.WorkflowStepDefinitionSpec{Schematic: &common.Schematic{CUE: &common.CUE{Template: inValidCueTemplate}}}
+			return wsd
+		}
+
+		It("admits a label change to a stored definition whose template does not compile, with a warning", func() {
+			updated := brokenDefinition()
+			updated.SetLabels(map[string]string{"team": "platform"})
+			resp := handler.Handle(context.TODO(), updateRequest(brokenDefinition(), updated))
+			Expect(resp.Allowed).Should(BeTrue(), "%v", resp.Result)
+			Expect(resp.Warnings).ShouldNot(BeEmpty())
+		})
+
+		It("refuses a template change that still does not compile", func() {
+			updated := brokenDefinition()
+			updated.Spec.Schematic.CUE.Template = inValidCueTemplate + "\n// edited\n"
+			resp := handler.Handle(context.TODO(), updateRequest(brokenDefinition(), updated))
+			Expect(resp.Allowed).Should(BeFalse())
+		})
+
+		It("refuses a malformed restrict-namespaces annotation added by a metadata-only update", func() {
+			stored := brokenDefinition()
+			stored.Spec.Schematic.CUE.Template = validCueTemplate
+			updated := stored
+			updated.SetAnnotations(map[string]string{oam.AnnotationRestrictNamespaces: "tenant-["})
+			resp := handler.Handle(context.TODO(), updateRequest(stored, updated))
+			Expect(resp.Allowed).Should(BeFalse())
+			Expect(string(resp.Result.Message)).Should(ContainSubstring(oam.AnnotationRestrictNamespaces))
+		})
+
+		It("admits a label change to a stored definition whose restrict-namespaces annotation is malformed, with a warning", func() {
+			stored := brokenDefinition()
+			stored.Spec.Schematic.CUE.Template = validCueTemplate
+			stored.SetAnnotations(map[string]string{oam.AnnotationRestrictNamespaces: "tenant-["})
+			updated := *stored.DeepCopy()
+			updated.SetLabels(map[string]string{"team": "platform"})
+			resp := handler.Handle(context.TODO(), updateRequest(stored, updated))
+			Expect(resp.Allowed).Should(BeTrue(), "%v", resp.Result)
+			Expect(resp.Warnings).ShouldNot(BeEmpty())
+		})
+
+		It("refuses a revision annotation that conflicts with spec.version, whatever the spec", func() {
+			stored := brokenDefinition()
+			stored.Spec.Schematic.CUE.Template = validCueTemplate
+			stored.Spec.Version = "1.0.0"
+			updated := stored
+			updated.SetAnnotations(map[string]string{oam.AnnotationDefinitionRevisionName: "1.0.0"})
+			resp := handler.Handle(context.TODO(), updateRequest(stored, updated))
+			Expect(resp.Allowed).Should(BeFalse())
+		})
+
+		It("Test WorkflowStepDefinition with an invalid CUE template is denied", func() {
+			wsd := v1beta1.WorkflowStepDefinition{}
+			wsd.SetGroupVersionKind(v1beta1.WorkflowStepDefinitionGroupVersionKind)
+			wsd.SetName("wsd-invalid-cue")
+			wsd.SetNamespace("default")
+			wsd.Spec = v1beta1.WorkflowStepDefinitionSpec{
+				Schematic: &common.Schematic{
+					CUE: &common.CUE{
+						Template: inValidCueTemplate,
+					},
+				},
+			}
+			wsdRaw, _ := json.Marshal(wsd)
+			req := admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Operation: admissionv1.Create,
+					Resource:  reqResource,
+					Object:    runtime.RawExtension{Raw: wsdRaw},
+				},
+			}
+			resp := handler.Handle(context.TODO(), req)
+			Expect(resp.Allowed).Should(BeFalse())
+		})
+
+		// An identically broken ComponentDefinition was already rejected; issue
+		// #7277 is that this one was admitted.
+		It("Test WorkflowStepDefinition with an unused import is denied", func() {
+			wsd := v1beta1.WorkflowStepDefinition{}
+			wsd.SetGroupVersionKind(v1beta1.WorkflowStepDefinitionGroupVersionKind)
+			wsd.SetName("wsd-unused-import")
+			wsd.SetNamespace("default")
+			wsd.Spec = v1beta1.WorkflowStepDefinitionSpec{
+				Schematic: &common.Schematic{
+					CUE: &common.CUE{
+						Template: unusedImportCueTemplate,
+					},
+				},
+			}
+			wsdRaw, _ := json.Marshal(wsd)
+			req := admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Operation: admissionv1.Create,
+					Resource:  reqResource,
+					Object:    runtime.RawExtension{Raw: wsdRaw},
+				},
+			}
+			resp := handler.Handle(context.TODO(), req)
+			Expect(resp.Allowed).Should(BeFalse())
+			Expect(resp.Result.Message).Should(ContainSubstring("imported and not used"))
+		})
+
+		It("Test WorkflowStepDefinition importing vela/op is admitted", func() {
+			wsd := v1beta1.WorkflowStepDefinition{}
+			wsd.SetGroupVersionKind(v1beta1.WorkflowStepDefinitionGroupVersionKind)
+			wsd.SetName("wsd-vela-op")
+			wsd.SetNamespace("default")
+			wsd.Spec = v1beta1.WorkflowStepDefinitionSpec{
+				Schematic: &common.Schematic{
+					CUE: &common.CUE{
+						Template: velaOpCueTemplate,
+					},
+				},
+			}
+			wsdRaw, _ := json.Marshal(wsd)
+			req := admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Operation: admissionv1.Create,
+					Resource:  reqResource,
+					Object:    runtime.RawExtension{Raw: wsdRaw},
+				},
+			}
+			resp := handler.Handle(context.TODO(), req)
+			Expect(resp.Allowed).Should(BeTrue())
+		})
+
 		It("Test workflowstepdefinition without spec.version and with revision name annotation", func() {
 			wsd := v1beta1.WorkflowStepDefinition{}
 			wsd.SetGroupVersionKind(v1beta1.WorkflowStepDefinitionGroupVersionKind)
@@ -269,3 +438,67 @@ var _ = Describe("Test workflowstepdefinition validating handler", func() {
 		})
 	})
 })
+
+// The identity fields only make sense as a pair: a crate without an apiVersion
+// (or the reverse) cannot name a versioned definition, so the handler rejects it.
+func TestHandleValidatesIdentityFields(t *testing.T) {
+	sc := runtime.NewScheme()
+	require.NoError(t, v1beta1.SchemeBuilder.AddToScheme(sc))
+	h := &ValidatingHandler{
+		Decoder: admission.NewDecoder(sc),
+		Client:  fake.NewClientBuilder().WithScheme(sc).Build(),
+	}
+
+	build := func(crate, apiVersion string) admission.Request {
+		def := &v1beta1.WorkflowStepDefinition{
+			TypeMeta:   metav1.TypeMeta{Kind: "WorkflowStepDefinition", APIVersion: "core.oam.dev/v1beta1"},
+			ObjectMeta: metav1.ObjectMeta{Name: "identity-step", Namespace: "vela-system"},
+			Spec:       v1beta1.WorkflowStepDefinitionSpec{Crate: crate, APIVersion: apiVersion},
+		}
+		if def.Spec.Crate != "" && def.Spec.APIVersion != "" {
+			short := def.Name
+			def.Name = naming.DefinitionName(def.Spec.Crate, def.Spec.APIVersion, short)
+			def.Labels = naming.IdentityLabels(def.Spec.Crate, def.Spec.APIVersion, short)
+			def.Annotations = map[string]string{naming.AnnoFullNameKey: naming.FullName(def.Spec.Crate, def.Spec.APIVersion, short)}
+		}
+		raw, err := json.Marshal(def)
+		require.NoError(t, err)
+		return admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+			UID:       "test-uid",
+			Operation: admissionv1.Create,
+			Resource: metav1.GroupVersionResource{
+				Group: workflowStepDefGVR.Group, Version: workflowStepDefGVR.Version, Resource: workflowStepDefGVR.Resource,
+			},
+			Object: runtime.RawExtension{Raw: raw},
+		}}
+	}
+
+	t.Run("crate and apiVersion together are admitted", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build("s3", "v1"))
+		require.True(t, resp.Allowed, "%v", resp.Result)
+	})
+
+	t.Run("neither field is admitted", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build("", ""))
+		require.True(t, resp.Allowed, "%v", resp.Result)
+	})
+
+	t.Run("crate without apiVersion is denied", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build("s3", ""))
+		require.False(t, resp.Allowed)
+		require.Contains(t, resp.Result.Message, "spec.apiVersion is empty")
+	})
+
+	t.Run("apiVersion without crate is denied", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build("", "v1"))
+		require.False(t, resp.Allowed)
+		require.Contains(t, resp.Result.Message, "spec.crate is empty")
+	})
+
+	t.Run("an update is validated too", func(t *testing.T) {
+		req := build("s3", "")
+		req.Operation = admissionv1.Update
+		resp := h.Handle(context.Background(), req)
+		require.False(t, resp.Allowed)
+	})
+}

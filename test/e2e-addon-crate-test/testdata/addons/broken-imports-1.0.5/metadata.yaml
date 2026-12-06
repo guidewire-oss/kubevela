@@ -1,0 +1,11 @@
+name: broken-imports
+version: 1.0.5
+description: "Deliberately broken _imports.cue: two sources for one crate."
+tags:
+  - test
+  - crate-import
+dependencies: []
+# Imported crates install as type: crate components, which need this gate.
+system:
+  featureGates:
+    - EnableCrateComponent

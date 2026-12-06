@@ -1,0 +1,20 @@
+apiVersion: core.oam.dev/v1beta1
+kind: Application
+metadata:
+  name: store-deploy
+  namespace: default
+spec:
+  components:
+    - name: store
+      type: crate
+      properties:
+        crate: store
+        registry: crates
+        version: "1.0.0"
+        # Clusters for the runtime objects. Definitions and hub objects
+        # stay on the hub. Set clusters or clusterLabelSelector, not both.
+        # clusterLabelSelector: {} matches every cluster, as omitting
+        # runtimeClusters does.
+        runtimeClusters:
+          clusters:
+            - spoke

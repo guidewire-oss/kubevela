@@ -19,6 +19,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -26,8 +27,13 @@ import (
 
 	"github.com/fatih/color"
 	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	pkgaddon "github.com/oam-dev/kubevela/pkg/addon"
 	"github.com/oam-dev/kubevela/pkg/utils/common"
 	"github.com/oam-dev/kubevela/pkg/utils/util"
@@ -478,4 +484,377 @@ func TestCheckSpecifyRegistry(t *testing.T) {
 		assert.Equal(t, r, testCase.registry)
 		assert.Equal(t, n, testCase.addonName)
 	}
+}
+
+func TestSetPushPasswordFromStdin(t *testing.T) {
+	newCommand := func(input string) *cobra.Command {
+		cmd := &cobra.Command{}
+		cmd.Flags().String("password", "", "")
+		cmd.SetIn(strings.NewReader(input))
+		return cmd
+	}
+
+	t.Run("reads password and removes only line endings", func(t *testing.T) {
+		cmd := newCommand(" secret with spaces \r\n")
+		pushCmd := &pkgaddon.PushCmd{PasswordStdin: true}
+
+		err := setPushPasswordFromStdin(cmd, pushCmd)
+
+		assert.NoError(t, err)
+		assert.Equal(t, " secret with spaces ", pushCmd.Password)
+	})
+
+	t.Run("stdin overrides an environment-derived password", func(t *testing.T) {
+		cmd := newCommand("stdin-password\n")
+		pushCmd := &pkgaddon.PushCmd{
+			PasswordStdin: true,
+			Password:      "environment-password",
+		}
+
+		err := setPushPasswordFromStdin(cmd, pushCmd)
+
+		assert.NoError(t, err)
+		assert.Equal(t, "stdin-password", pushCmd.Password)
+	})
+
+	t.Run("rejects password flag with password stdin", func(t *testing.T) {
+		cmd := newCommand("stdin-password\n")
+		assert.NoError(t, cmd.Flags().Set("password", "flag-password"))
+		pushCmd := &pkgaddon.PushCmd{PasswordStdin: true}
+
+		err := setPushPasswordFromStdin(cmd, pushCmd)
+
+		assert.ErrorContains(t, err, "cannot be used together")
+	})
+
+	t.Run("rejects an empty stdin password", func(t *testing.T) {
+		cmd := newCommand("\r\n")
+		pushCmd := &pkgaddon.PushCmd{PasswordStdin: true}
+
+		err := setPushPasswordFromStdin(cmd, pushCmd)
+
+		assert.ErrorContains(t, err, "is empty")
+	})
+
+	t.Run("does not consume stdin when disabled", func(t *testing.T) {
+		cmd := newCommand("unused")
+		pushCmd := &pkgaddon.PushCmd{Password: "existing"}
+
+		err := setPushPasswordFromStdin(cmd, pushCmd)
+
+		assert.NoError(t, err)
+		assert.Equal(t, "existing", pushCmd.Password)
+	})
+}
+
+func TestSetRegistryPasswordFromStdin(t *testing.T) {
+	newCommand := func(input string) *cobra.Command {
+		cmd := &cobra.Command{}
+		parseArgsFromFlag(cmd)
+		cmd.SetIn(strings.NewReader(input))
+		assert.NoError(t, cmd.Flags().Set(addonPasswordStdin, "true"))
+		assert.NoError(t, cmd.Flags().Set(addonRegistryType, addonOCIType))
+		return cmd
+	}
+
+	t.Run("sets the shared password flag", func(t *testing.T) {
+		cmd := newCommand("registry-password\n")
+
+		err := setRegistryPasswordFromStdin(cmd)
+
+		assert.NoError(t, err)
+		password, getErr := cmd.Flags().GetString(addonPassword)
+		assert.NoError(t, getErr)
+		assert.Equal(t, "registry-password", password)
+	})
+
+	t.Run("rejects password flag with password stdin", func(t *testing.T) {
+		cmd := newCommand("stdin-password\n")
+		assert.NoError(t, cmd.Flags().Set(addonPassword, "flag-password"))
+
+		err := setRegistryPasswordFromStdin(cmd)
+
+		assert.ErrorContains(t, err, "cannot be used together")
+	})
+
+	t.Run("rejects empty input", func(t *testing.T) {
+		cmd := newCommand("\n")
+
+		err := setRegistryPasswordFromStdin(cmd)
+
+		assert.ErrorContains(t, err, "is empty")
+	})
+
+	// Only helm and oci records have a password field. For any other type the
+	// flag would consume the piped secret and discard it, leaving an
+	// unauthenticated registry and no explanation.
+	t.Run("rejects a registry type that has no password", func(t *testing.T) {
+		for _, registryType := range []string{addonGitType, addonGitlabType, addonGiteeType, addonOssType} {
+			cmd := newCommand("registry-password\n")
+			assert.NoError(t, cmd.Flags().Set(addonRegistryType, registryType))
+
+			err := setRegistryPasswordFromStdin(cmd)
+
+			assert.ErrorContains(t, err, "--password-stdin is only supported for")
+			password, getErr := cmd.Flags().GetString(addonPassword)
+			assert.NoError(t, getErr)
+			assert.Empty(t, password, "the piped password must not be consumed for %s", registryType)
+
+			// git/gitee/gitlab authenticate with --gitToken, so the error may
+			// point there. OSS has no credential flag at all: telling its user
+			// to use --gitToken would send them chasing a flag getRegistryFromArgs
+			// never reads for that type.
+			if registryType == addonOssType {
+				assert.NotContains(t, err.Error(), addonGitToken, "an OSS registry has no --gitToken to suggest")
+			}
+		}
+	})
+}
+
+// TestNewUpdateAddonRegistryCommandWiresIOStreamsIn is the same contract for
+// the update command, which discarded its IOStreams entirely and so read
+// --password-stdin from the process's os.Stdin.
+func TestNewUpdateAddonRegistryCommandWiresIOStreamsIn(t *testing.T) {
+	ioStream := util.IOStreams{In: strings.NewReader("updated-password\n")}
+	cmd := NewUpdateAddonRegistryCommand(common.Args{}, ioStream)
+	assert.NoError(t, cmd.Flags().Set(addonPasswordStdin, "true"))
+	assert.NoError(t, cmd.Flags().Set(addonRegistryType, addonOCIType))
+
+	err := setRegistryPasswordFromStdin(cmd)
+	assert.NoError(t, err)
+	password, err := cmd.Flags().GetString(addonPassword)
+	assert.NoError(t, err)
+	assert.Equal(t, "updated-password", password)
+}
+
+// TestNewAddonPushCommandWiresIOStreamsIn is the same contract for `vela addon
+// push --password-stdin`, which read the process's os.Stdin rather than the
+// IOStreams the command was constructed with.
+func TestNewAddonPushCommandWiresIOStreamsIn(t *testing.T) {
+	ioStream := util.IOStreams{In: strings.NewReader("pushed-password\n")}
+	cmd := NewAddonPushCommand(common.Args{}, ioStream)
+	pushCmd := &pkgaddon.PushCmd{PasswordStdin: true}
+
+	err := setPushPasswordFromStdin(cmd, pushCmd)
+
+	assert.NoError(t, err)
+	assert.Equal(t, "pushed-password", pushCmd.Password)
+}
+
+func TestGetRegistryFromArgsOCIWritesHelmBlock(t *testing.T) {
+	parse := func(flags ...string) (*pkgaddon.Registry, error) {
+		cmd := &cobra.Command{}
+		parseArgsFromFlag(cmd)
+		if err := cmd.Flags().Parse(flags); err != nil {
+			return nil, err
+		}
+		return getRegistryFromArgs(cmd, []string{"private"})
+	}
+
+	t.Run("--type oci writes a Helm block with a token", func(t *testing.T) {
+		registry, err := parse(
+			"--type=oci",
+			"--endpoint=oci://registry.example.com/addons",
+			"--username=robot",
+			"--password=secret",
+		)
+		require.NoError(t, err)
+		require.NotNil(t, registry.Helm)
+		assert.Equal(t, "oci://registry.example.com/addons", registry.Helm.URL)
+		assert.Equal(t, "secret", registry.Helm.Token)
+		assert.Empty(t, registry.Helm.Password, "an oci registry must not carry a ConfigMap password")
+	})
+
+	t.Run("--type helm with an oci endpoint produces the same record", func(t *testing.T) {
+		viaOCI, err := parse("--type=oci", "--endpoint=oci://registry.example.com/addons",
+			"--username=robot", "--password=secret")
+		require.NoError(t, err)
+		viaHelm, err := parse("--type=helm", "--endpoint=oci://registry.example.com/addons",
+			"--username=robot", "--password=secret")
+		require.NoError(t, err)
+		assert.Equal(t, viaOCI.Helm, viaHelm.Helm)
+	})
+
+	t.Run("--type helm with an https endpoint keeps using password", func(t *testing.T) {
+		registry, err := parse("--type=helm", "--endpoint=https://charts.example.com",
+			"--username=u", "--password=pw")
+		require.NoError(t, err)
+		assert.Equal(t, "pw", registry.Helm.Password)
+		assert.Empty(t, registry.Helm.Token, "an http repository must not carry a secret-backed token")
+	})
+
+	t.Run("--type oci rejects a non-oci endpoint", func(t *testing.T) {
+		_, err := parse("--type=oci", "--endpoint=https://registry.example.com/addons")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "oci://")
+	})
+
+	t.Run("credentials must be supplied together", func(t *testing.T) {
+		_, err := parse("--type=helm", "--endpoint=oci://registry.example.com/addons", "--password=secret")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "supplied together")
+	})
+}
+
+func TestInjectSchedulingArgs(t *testing.T) {
+	t.Cleanup(func() {
+		addonNodeSelector = nil
+		addonSchedulingFile = ""
+	})
+
+	t.Run("nodeSelector merges and clears package flags", func(t *testing.T) {
+		addonNodeSelector = map[string]string{"disktype": "ssd"}
+		addonSchedulingFile = ""
+		args := map[string]interface{}{}
+		require.NoError(t, injectSchedulingArgs(args))
+		require.Empty(t, addonNodeSelector)
+		require.Empty(t, addonSchedulingFile)
+
+		props, err := pkgaddon.ExtractSchedulingFromArgs(args)
+		require.NoError(t, err)
+		require.Equal(t, "ssd", props.NodeSelector["disktype"])
+	})
+
+	t.Run("scheduling-file loads affinity and clears path", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "sched-*.yaml")
+		require.NoError(t, err)
+		_, err = f.WriteString("nodeSelector:\n  node-type: infra\naffinity:\n  nodeAffinity:\n    requiredDuringSchedulingIgnoredDuringExecution:\n      nodeSelectorTerms: []\n")
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+
+		addonNodeSelector = nil
+		addonSchedulingFile = f.Name()
+		args := map[string]interface{}{}
+		require.NoError(t, injectSchedulingArgs(args))
+		require.Empty(t, addonSchedulingFile)
+
+		props, err := pkgaddon.ExtractSchedulingFromArgs(args)
+		require.NoError(t, err)
+		require.Equal(t, "infra", props.NodeSelector["node-type"])
+		require.NotNil(t, props.Affinity)
+	})
+
+	t.Run("nodeSelector overlays file values", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "sched-*.yaml")
+		require.NoError(t, err)
+		_, err = f.WriteString("nodeSelector:\n  disktype: hdd\n")
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+
+		addonSchedulingFile = f.Name()
+		addonNodeSelector = map[string]string{"disktype": "ssd", "zone": "a"}
+		args := map[string]interface{}{}
+		require.NoError(t, injectSchedulingArgs(args))
+
+		props, err := pkgaddon.ExtractSchedulingFromArgs(args)
+		require.NoError(t, err)
+		require.Equal(t, "ssd", props.NodeSelector["disktype"])
+		require.Equal(t, "a", props.NodeSelector["zone"])
+	})
+
+	t.Run("empty flags leave args untouched", func(t *testing.T) {
+		addonNodeSelector = nil
+		addonSchedulingFile = ""
+		args := map[string]interface{}{"replicas": 1}
+		require.NoError(t, injectSchedulingArgs(args))
+		_, ok := args[pkgaddon.SchedulingArg]
+		require.False(t, ok)
+		require.Equal(t, 1, args["replicas"])
+	})
+}
+
+func TestFormatDeprecatedDefinitions(t *testing.T) {
+	assert.Empty(t, formatDeprecatedDefinitions(nil))
+	got := formatDeprecatedDefinitions([]pkgaddon.DeprecatedDefinition{
+		{DefinitionRef: pkgaddon.DefinitionRef{Kind: "ComponentDefinition", Name: "xbucket-v1"}, By: "addon:crossplane@2.0.0",
+			UsedBy: []k8stypes.NamespacedName{{Namespace: "team-a", Name: "shop"}, {Namespace: "team-b", Name: "tea"}}},
+		{DefinitionRef: pkgaddon.DefinitionRef{Kind: "TraitDefinition", Name: "metrics-v1"}, By: "addon:crossplane@2.0.0"},
+	})
+	assert.Contains(t, got, "Deprecated definitions")
+	assert.Contains(t, got, "  ComponentDefinition xbucket-v1: left out by addon crossplane@2.0.0, used by team-a/shop, team-b/tea\n")
+	assert.Contains(t, got, "  TraitDefinition metrics-v1: left out by addon crossplane@2.0.0, unused\n")
+}
+
+func TestFormatDeprecatedDefinitionsNamesCrateDefinitionsAsApplicationsWriteThem(t *testing.T) {
+	got := formatDeprecatedDefinitions([]pkgaddon.DeprecatedDefinition{
+		{DefinitionRef: pkgaddon.DefinitionRef{Kind: "ComponentDefinition", Name: "aws-s3-v1-bucket"}, Type: "aws-s3/v1/bucket", By: "addon:storage@2.0.0",
+			UsedBy: []k8stypes.NamespacedName{{Namespace: "team-a", Name: "shop"}}},
+	})
+	assert.Equal(t, "Deprecated crate definitions (kept while in use; the next upgrade removes them once unused):\n"+
+		"  ComponentDefinition aws-s3/v1/bucket: left out by addon storage@2.0.0, used by team-a/shop\n", got)
+	assert.NotContains(t, got, "Deprecated definitions")
+}
+
+func TestDescribeRenderTrigger(t *testing.T) {
+	platform := &pkgaddon.ApplicationRef{Namespace: "default", Name: "platform"}
+	for trigger, want := range map[pkgaddon.RenderTrigger]string{
+		{Kind: pkgaddon.TriggerAddonUpgrade}:                              "the next `vela addon upgrade kit`",
+		{Kind: pkgaddon.TriggerAddonEnableChangedParameters}:              "the next `vela addon enable kit` with changed parameters",
+		{Kind: pkgaddon.TriggerComponentChange, Application: platform}:    "the next change to the addon component of Application default/platform, such as a version upgrade or a parameter change",
+		{Kind: pkgaddon.TriggerApplicationRestart, Application: platform}: "a restart of Application default/platform (`vela workflow restart platform -n default`)",
+		{Kind: pkgaddon.TriggerDefinitionChange, Application: platform}:   "the next change to a definition Application default/platform uses, since it has app.oam.dev/autoUpdate, such as a vela-core upgrade that ships a new addon ComponentDefinition",
+	} {
+		assert.Equal(t, want, describeRenderTrigger("kit", trigger))
+	}
+}
+
+func TestFormatRenderDrift(t *testing.T) {
+	assert.Empty(t, formatRenderDrift("kit", pkgaddon.Status{}), "nothing without drift")
+
+	got := formatRenderDrift("kit", pkgaddon.Status{RenderDrift: &pkgaddon.RenderDrift{
+		Changes: []pkgaddon.FactChange{
+			{Fact: "kubernetes", From: "v1.31.2", To: "v1.32.0"},
+			{Fact: "featureGates.EnableGlobalPolicies", From: "false", To: "true"},
+		},
+		AppliesAt: []pkgaddon.RenderTrigger{{Kind: pkgaddon.TriggerAddonUpgrade}, {Kind: pkgaddon.TriggerAddonEnableChangedParameters}},
+	}})
+	assert.Equal(t, "==> Rendered against an older cluster\n"+
+		"  kubernetes v1.31.2 -> v1.32.0\n"+
+		"  featureGates.EnableGlobalPolicies false -> true\n"+
+		"The plan is unaffected: applying the cluster as it is now only re-renders the templates.\n"+
+		"It applies at:\n"+
+		"  - the next `vela addon upgrade kit`\n"+
+		"  - the next `vela addon enable kit` with changed parameters\n", got)
+
+	got = formatRenderDrift("kit", pkgaddon.Status{RenderDrift: &pkgaddon.RenderDrift{
+		Changes:   []pkgaddon.FactChange{{Fact: "kubernetes", From: "v1.31.2", To: "v1.30.4"}},
+		Unmet:     "addon system requirement not met: addon crossplane needs Kubernetes >=1.31.0; the cluster is v1.30.4 (requirements[0])",
+		AppliesAt: []pkgaddon.RenderTrigger{{Kind: pkgaddon.TriggerApplicationRestart, Application: &pkgaddon.ApplicationRef{Namespace: "default", Name: "platform"}}},
+	}})
+	assert.Equal(t, "==> Rendered against an older cluster\n"+
+		"  kubernetes v1.31.2 -> v1.30.4\n"+
+		"The plan is unaffected: applying the cluster as it is now only re-renders the templates.\n"+
+		"The next render fails: addon system requirement not met: addon crossplane needs Kubernetes >=1.31.0; the cluster is v1.30.4 (requirements[0])\n"+
+		"It applies at:\n"+
+		"  - a restart of Application default/platform (`vela workflow restart platform -n default`)\n", got)
+
+	assert.Equal(t, "Could not compare the cluster with the one addon kit rendered against: boom\n",
+		formatRenderDrift("kit", pkgaddon.Status{RenderDriftError: "boom"}))
+}
+
+func TestFormatRecordedPlan(t *testing.T) {
+	app := &v1beta1.Application{ObjectMeta: metav1.ObjectMeta{Name: "addon-kit"}}
+	got, err := formatRecordedPlan(app)
+	require.NoError(t, err)
+	assert.Empty(t, got, "an addon without metadata.cue records no plan")
+
+	require.NoError(t, pkgaddon.RecordPlan(app, &pkgaddon.Plan{Addon: "kit", Version: "1.0.0", Scenarios: map[string]bool{"flux": true, "argo": false},
+		Dependencies: []pkgaddon.PlannedDependency{{Name: "fluxcd", Version: ">=2.3.0", Scenarios: []string{"flux"}}}}))
+	got, err = formatRecordedPlan(app)
+	require.NoError(t, err)
+	assert.Equal(t, "==> Plan\n"+
+		"  Scenarios     flux; not: argo\n"+
+		"  Dependencies  fluxcd >=2.3.0 (flux)\n", got)
+
+	app.Annotations[pkgaddon.AnnotationAddonPlan] = "{"
+	_, err = formatRecordedPlan(app)
+	require.Error(t, err)
+}
+
+func TestFormatPendingDefinitions(t *testing.T) {
+	assert.Empty(t, formatPendingDefinitions("kit", nil))
+	got := formatPendingDefinitions("kit", []pkgaddon.DefinitionRef{{Kind: "TraitDefinition", Name: "kit-route"}, {Kind: "ComponentDefinition", Name: "kit-db"}})
+	assert.Equal(t, "Definitions held until addon kit's workflow succeeds (other Applications cannot use them yet; "+
+		"\"vela def list\" shows them PENDING, with the reason in addons.oam.dev/pending-reason):\n"+
+		"  TraitDefinition kit-route\n  ComponentDefinition kit-db\n", got)
 }

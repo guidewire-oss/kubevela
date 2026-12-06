@@ -126,7 +126,7 @@ func compileRules(s *structuralschema.Structural, path *field.Path, messages map
 		return fmt.Errorf("%s: x-kubernetes-validations under allOf, anyOf, oneOf or not are not supported", path)
 	}
 	results, err := cel.Compile(s, model.SchemaDeclType(s, false), celconfig.PerCallLimit,
-		environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion(), true), cel.NewExpressionsEnvLoader())
+		environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion()), cel.NewExpressionsEnvLoader())
 	if err != nil {
 		return fmt.Errorf("%s: compile CEL rules: %w", path, err)
 	}

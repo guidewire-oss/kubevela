@@ -22,7 +22,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/crossplane/crossplane-runtime/pkg/test"
+	"github.com/crossplane/crossplane-runtime/v2/pkg/test"
 	"github.com/stretchr/testify/assert"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -48,6 +48,7 @@ func TestLoad(t *testing.T) {
 			*o = *def
 			return nil
 		},
+		MockList: test.NewMockListFn(nil),
 	}
 	loader := NewWorkflowStepTemplateLoader(cli, make(map[string]string))
 

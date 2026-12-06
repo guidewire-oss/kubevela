@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,17 +37,20 @@ import (
 	"cuelang.org/go/cue/cuecontext"
 	"cuelang.org/go/encoding/gocode/gocodec"
 	"github.com/fatih/color"
+	"github.com/kubevela/pkg/cue/cuex"
 	"github.com/kubevela/pkg/util/slices"
 	"github.com/kubevela/workflow/pkg/cue/model/sets"
 	crossplane "github.com/oam-dev/terraform-controller/api/types/crossplane-runtime"
 	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
+	corev1 "k8s.io/api/core/v1"
 	errors2 "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/serializer/json"
 	types2 "k8s.io/apimachinery/pkg/types"
+	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -54,11 +58,16 @@ import (
 	commontype "github.com/oam-dev/kubevela/apis/core.oam.dev/common"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
+	"github.com/oam-dev/kubevela/pkg/appfile"
+	"github.com/oam-dev/kubevela/pkg/crate/naming"
 	"github.com/oam-dev/kubevela/pkg/cue/process"
 	"github.com/oam-dev/kubevela/pkg/cue/upgrade"
 	pkgdef "github.com/oam-dev/kubevela/pkg/definition"
+	"github.com/oam-dev/kubevela/pkg/definition/cuetest"
 	"github.com/oam-dev/kubevela/pkg/definition/gen_sdk"
 	"github.com/oam-dev/kubevela/pkg/definition/goloader"
+	"github.com/oam-dev/kubevela/pkg/definition/nsrestrict"
+	"github.com/oam-dev/kubevela/pkg/oam"
 	"github.com/oam-dev/kubevela/pkg/utils"
 	addonutil "github.com/oam-dev/kubevela/pkg/utils/addon"
 	"github.com/oam-dev/kubevela/pkg/utils/common"
@@ -72,6 +81,23 @@ import (
 const (
 	// HelmChartNamespacePlaceholder is used as a placeholder for rendering definitions into helm chart format
 	HelmChartNamespacePlaceholder = "###HELM_NAMESPACE###"
+	// helmChartNamespaceInclude replaces the namespace placeholder. It stays quoted
+	// so the file is valid YAML before Helm expands it: the chart reads these files
+	// with .Files and renders them with tpl, and other callers read them unrendered.
+	helmChartNamespaceInclude = `'{{ include "systemDefinitionNamespace" . }}'`
+	// HelmChartRestrictionsPlaceholder stands in for spec.restrictions while the
+	// definition is a Go value, and is swapped for a Helm include once the YAML is
+	// marshalled.
+	HelmChartRestrictionsPlaceholder = "###HELM_RESTRICTIONS###"
+	// envOptIn is the value the definition-render environment variables take to
+	// opt in.
+	envOptIn = "true"
+	// RestrictionGenEnvName makes a chart render take its definitions' restrictions
+	// from chart values, discarding whatever their sources declared. Separate from
+	// AS_HELM_CHART so rendering as a chart does not imply that.
+	RestrictionGenEnvName = "WITH_RESTRICTION_GEN"
+	// restrictionsField matches the json tag carrying common.DefinitionRestrictions.
+	restrictionsField = "restrictions"
 	// HelmChartFormatEnvName is the name of the environment variable to enable render helm chart format YAML
 	HelmChartFormatEnvName = "AS_HELM_CHART"
 )
@@ -93,8 +119,10 @@ func DefinitionCommandGroup(c common.Args, order string, ioStreams util.IOStream
 	cmd.AddCommand(
 		NewDefinitionGetCommand(c),
 		NewDefinitionListCommand(c),
+		NewDefinitionListDeprecatedCommand(c),
 		NewDefinitionEditCommand(c),
 		NewDefinitionRenderCommand(c),
+		NewDefinitionTestCommand(),
 		NewDefinitionApplyCommand(c, ioStreams),
 		NewDefinitionDelCommand(c),
 		NewDefinitionInitCommand(c),
@@ -112,6 +140,7 @@ func DefinitionCommandGroup(c common.Args, order string, ioStreams util.IOStream
 		NewDefinitionListModuleCommand(c, ioStreams),
 		NewDefinitionValidateModuleCommand(c, ioStreams),
 		NewDefinitionGenModuleCommand(c, ioStreams),
+		NewDefinitionPublishModuleCommand(c, ioStreams),
 	)
 	// Set custom help function for grouped output
 	cmd.SetHelpFunc(defHelpFunc)
@@ -767,12 +796,18 @@ func generateTerraformTypedComponentDefinition(cmd *cobra.Command, name, kind, p
 	}
 }
 
+// getSingleDefinition finds the one definition definitionName names: a
+// crate-backed definition by its Form 3 reference (crate/v<N>/name), any
+// definition by its object name.
 func getSingleDefinition(cmd *cobra.Command, definitionName string, client client.Client, definitionType string, namespace string) (*pkgdef.Definition, error) {
-	definitions, err := pkgdef.SearchDefinition(client, definitionType, namespace, filters.ByName(definitionName))
+	definitions, err := pkgdef.SearchDefinition(client, definitionType, namespace, byDefinitionName(definitionName))
 	if err != nil {
 		return nil, err
 	}
 	if len(definitions) == 0 {
+		if refs, err := crateReferencesNamed(client, definitionType, namespace, definitionName); err == nil && len(refs) > 0 {
+			return nil, appfile.CrateNameRefusal(definitionName, refs)
+		}
 		return nil, fmt.Errorf("definition not found")
 	}
 	if len(definitions) > 1 {
@@ -789,6 +824,51 @@ func getSingleDefinition(cmd *cobra.Command, definitionName string, client clien
 		return nil, fmt.Errorf("found %d definitions, please specify which one to select with more arguments", len(definitions))
 	}
 	return &pkgdef.Definition{Unstructured: definitions[0]}, nil
+}
+
+// definitionDisplayName is the name an Application uses for a definition: the
+// Form 3 reference of a crate-backed one, the object name of any other.
+func definitionDisplayName(obj *unstructured.Unstructured) string {
+	if ref, ok := pkgdef.CrateReference(obj); ok {
+		return ref
+	}
+	return obj.GetName()
+}
+
+// byDefinitionName keeps the definitions name names: the crate-backed
+// definition a Form 3 reference names, or the definition with that object name.
+func byDefinitionName(name string) filters.Filter {
+	if _, _, _, ok := naming.ParseReference(name); !ok {
+		return filters.ByName(name)
+	}
+	return func(obj unstructured.Unstructured) bool {
+		ref, ok := pkgdef.CrateReference(&obj)
+		return ok && ref == name
+	}
+}
+
+// crateReferencesNamed lists, as sorted Form 3 references, the crate-backed
+// definitions whose short name is name.
+func crateReferencesNamed(c client.Client, definitionType, namespace, name string) ([]string, error) {
+	if strings.Contains(name, "/") {
+		return nil, nil
+	}
+	definitions, err := pkgdef.SearchDefinition(c, definitionType, namespace, func(obj unstructured.Unstructured) bool {
+		ref, ok := pkgdef.CrateReference(&obj)
+		return ok && strings.HasSuffix(ref, "/"+name)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var refs []string
+	for i := range definitions {
+		ref, _ := pkgdef.CrateReference(&definitions[i])
+		if !slices.Contains(refs, ref) {
+			refs = append(refs, ref)
+		}
+	}
+	sort.Strings(refs)
+	return refs, nil
 }
 
 // getDefRevs will search for DefinitionRevisions with specified conditions.
@@ -932,7 +1012,7 @@ func NewDefinitionDocGenCommand(c common.Args, ioStreams util.IOStreams) *cobra.
 			if err != nil {
 				return errors.Wrapf(err, "failed to get `%s`", Namespace)
 			}
-			return ShowReferenceMarkdown(context.Background(), c, ioStreams, args[0], docPath, location, i18nPath, namespace, 0)
+			return ShowReferenceMarkdown(context.Background(), c, ioStreams, args[0], docPath, location, i18nPath, namespace, 0, "")
 
 		},
 	}
@@ -949,10 +1029,11 @@ func NewDefinitionListCommand(c common.Args) *cobra.Command {
 		Use:   "list",
 		Short: "List definitions.",
 		Long:  "List definitions in kubernetes cluster.",
-		Example: "# Command below will list all definitions in all namespaces\n" +
+		Example: "# Command below lists the definitions you can use: those in your current\n" +
+			"# namespace and those in the system namespace\n" +
 			"> vela def list\n" +
-			"# Command below will list all definitions in the vela-system namespace\n" +
-			"> vela def get annotations --type trait --namespace vela-system",
+			"# Command below lists the definitions in one namespace\n" +
+			"> vela def list --namespace vela-system",
 		Args: cobra.ExactArgs(0),
 		Annotations: map[string]string{
 			types.TagCommandType:  types.TypeDefManagement,
@@ -971,57 +1052,115 @@ func NewDefinitionListCommand(c common.Args) *cobra.Command {
 			if err != nil {
 				return errors.Wrapf(err, "failed to get `%s`", "from")
 			}
+			showAbstract, err := cmd.Flags().GetBool("include-abstract")
+			if err != nil {
+				return errors.Wrapf(err, "failed to get `%s`", "include-abstract")
+			}
 			k8sClient, err := c.GetClient()
 			if err != nil {
 				return errors.Wrapf(err, "failed to get k8s client")
 			}
-			definitions, err := pkgdef.SearchDefinition(k8sClient,
-				definitionType,
-				namespace,
-				filters.ByOwnerAddon(addonName))
+			workingIn := currentNamespace(c)
+
+			definitions, err := listUsableDefinitions(cmd.Context(), k8sClient, definitionType, namespace, workingIn, addonName, showAbstract)
 			if err != nil {
 				return err
 			}
+
 			if len(definitions) == 0 {
 				cmd.Println("No definition found.")
 				return nil
 			}
 			// Determine if there is a definition in the list from some addons
 			// This is used to tell if we want the SOURCE-ADDON column
-			showSourceAddon := false
-			for _, def := range definitions {
+			showSourceAddon := anyDefinition(definitions, func(def unstructured.Unstructured) bool {
 				ownerRef := def.GetOwnerReferences()
-				if len(ownerRef) > 0 && strings.HasPrefix(ownerRef[0].Name, addonutil.AddonAppPrefix) {
-					showSourceAddon = true
-					break
-				}
-			}
+				return len(ownerRef) > 0 && strings.HasPrefix(ownerRef[0].Name, addonutil.AddonAppPrefix)
+			})
 			table := newUITable()
 
+			// Likewise ABSTRACT, only ever on show under --include-abstract
+			showAbstractColumn := anyDefinition(definitions, filters.IsAbstract)
+
+			// PENDING only when an addon has yet to finish enabling one, or one cannot render yet
+			showPending := anyDefinition(definitions, func(def unstructured.Unstructured) bool {
+				return def.GetLabels()[oam.LabelAddonPending] != "" || def.GetAnnotations()[oam.AnnotationAddonPendingReason] != ""
+			})
+
+			// LIFECYCLE only when one is deprecated or retired
+			showLifecycle := anyDefinition(definitions, func(def unstructured.Unstructured) bool {
+				return lifecycleOf(def) != ""
+			})
+
+			// REPLACES only when one replaces older definition names, or
+			// carries a replaces label or annotation that is invalid
+			showReplaces := anyDefinition(definitions, func(def unstructured.Unstructured) bool {
+				if _, ok := def.GetAnnotations()[naming.AnnoReplacesKey]; ok {
+					return true
+				}
+				for k := range def.GetLabels() {
+					if strings.HasPrefix(k, naming.LabelReplacesPrefix) {
+						return true
+					}
+				}
+				return false
+			})
+
 			// We only include SOURCE-ADDON if there is at least one definition from an addon
-			if showSourceAddon {
-				table.AddRow("NAME", "TYPE", "NAMESPACE", "SOURCE-ADDON", "DESCRIPTION")
-			} else {
-				table.AddRow("NAME", "TYPE", "NAMESPACE", "DESCRIPTION")
+			header := []interface{}{"NAME", "TYPE", "NAMESPACE"}
+			if showSourceAddon || showPending {
+				header = append(header, "SOURCE-ADDON")
 			}
+			if showAbstractColumn {
+				header = append(header, "ABSTRACT")
+			}
+			if showPending {
+				header = append(header, "PENDING")
+			}
+			if showLifecycle {
+				header = append(header, "LIFECYCLE")
+			}
+			if showReplaces {
+				header = append(header, "REPLACES")
+			}
+			table.AddRow(append(header, "DESCRIPTION")...)
 
 			for _, definition := range definitions {
 				desc := ""
 				if annotations := definition.GetAnnotations(); annotations != nil {
 					desc = annotations[pkgdef.DescriptionKey]
 				}
+				pendingOn := strings.TrimPrefix(definition.GetLabels()[oam.LabelAddonPending], "addon-")
 
-				// Do not show SOURCE-ADDON column
-				if !showSourceAddon {
-					table.AddRow(definition.GetName(), definition.GetKind(), definition.GetNamespace(), desc)
-					continue
+				row := []interface{}{definitionDisplayName(&definition), definition.GetKind(), definition.GetNamespace()}
+				if showSourceAddon || showPending {
+					sourceAddon := pendingOn
+					if len(definition.GetOwnerReferences()) > 0 {
+						sourceAddon = strings.TrimPrefix(definition.GetOwnerReferences()[0].Name, "addon-")
+					}
+					row = append(row, sourceAddon)
 				}
-
-				sourceAddon := ""
-				if len(definition.GetOwnerReferences()) > 0 {
-					sourceAddon = strings.TrimPrefix(definition.GetOwnerReferences()[0].Name, "addon-")
+				if showAbstractColumn {
+					abstract := ""
+					if filters.IsAbstract(definition) {
+						abstract = "yes"
+					}
+					row = append(row, abstract)
 				}
-				table.AddRow(definition.GetName(), definition.GetKind(), definition.GetNamespace(), sourceAddon, desc)
+				if showPending {
+					pending := definition.GetAnnotations()[oam.AnnotationAddonPendingReason]
+					if pending == "" && pendingOn != "" {
+						pending = "waiting on addon " + pendingOn
+					}
+					row = append(row, pending)
+				}
+				if showLifecycle {
+					row = append(row, lifecycleOf(definition))
+				}
+				if showReplaces {
+					row = append(row, replacesOf(definition))
+				}
+				table.AddRow(append(row, desc)...)
 			}
 			cmd.Println(table)
 			return nil
@@ -1029,8 +1168,73 @@ func NewDefinitionListCommand(c common.Args) *cobra.Command {
 	}
 	cmd.Flags().StringP(FlagType, "t", "", "Specify which definition type to list. If empty, all types will be searched. Valid types: "+strings.Join(pkgdef.ValidDefinitionTypes(), ", "))
 	cmd.Flags().String("from", "", "Filter definitions by which addon installed them.")
-	cmd.Flags().StringP(Namespace, "n", types.DefaultKubeVelaNS, "Specify which namespace the definition locates.")
+	cmd.Flags().Bool("include-abstract", false, "Include definitions that may only be extended, which are hidden by default.")
+	cmd.Flags().StringP(Namespace, "n", "", "Specify which namespace the definition locates. Defaults to your current namespace and the system namespace.")
 	return cmd
+}
+
+// anyDefinition reports whether any of definitions satisfies match.
+func anyDefinition(definitions []unstructured.Unstructured, match func(unstructured.Unstructured) bool) bool {
+	for _, def := range definitions {
+		if match(def) {
+			return true
+		}
+	}
+	return false
+}
+
+// replacesOf lists the older names definition replaces, or says its replaces
+// labels and annotation disagree.
+func replacesOf(definition unstructured.Unstructured) string {
+	olds, err := naming.ReplacesOf(definition.GetLabels(), definition.GetAnnotations())
+	if err != nil {
+		return "invalid: " + err.Error()
+	}
+	return strings.Join(olds, ", ")
+}
+
+// judgeUsability reports, per definition, whether an Application in namespace ns
+// may use it.
+//
+// The namespace's labels are read once, and only when some definition restricts
+// with a selector.
+func judgeUsability(ctx context.Context, c client.Client, definitions []client.Object, ns string) ([]bool, error) {
+	needLabels := false
+	for _, def := range definitions {
+		if nsrestrict.NeedsNamespaceLabels(def, ns) {
+			needLabels = true
+			break
+		}
+	}
+	var nsLabels map[string]string
+	if needLabels {
+		namespace := &corev1.Namespace{}
+		if err := c.Get(ctx, types2.NamespacedName{Name: ns}, namespace); err != nil {
+			if !errors2.IsNotFound(err) {
+				return nil, errors.Wrapf(err, "failed to read namespace %s", ns)
+			}
+			// A namespace that does not exist has no labels, so a selector matches
+			// nothing and those definitions read as unusable.
+		} else if nsLabels = namespace.Labels; nsLabels == nil {
+			nsLabels = map[string]string{}
+		}
+	}
+
+	usable := make([]bool, len(definitions))
+	for i, def := range definitions {
+		usable[i] = nsrestrict.Allows(nsrestrict.Of(def), ns, nsLabels)
+	}
+	return usable, nil
+}
+
+// currentNamespace is the namespace the user is working in: the current vela
+// env, else the kubeconfig context, else "default". GetFlagEnvOrCurrent falls
+// through all three and cannot fail.
+func currentNamespace(c common.Args) string {
+	if velaEnv, err := GetFlagEnvOrCurrent(nil, c); err == nil && velaEnv.Namespace != "" {
+		return velaEnv.Namespace
+	}
+	return types.DefaultAppNamespace
 }
 
 // NewDefinitionEditCommand create the `vela def edit` command to help user edit remote definitions
@@ -1139,6 +1343,9 @@ func prettyYAMLMarshal(obj map[string]interface{}) (string, error) {
 // FlagFormat is the flag for specifying the output format
 const FlagFormat = "format"
 
+// FlagClusterPackages makes vela def render load CUE packages from the cluster.
+const FlagClusterPackages = "cluster-packages"
+
 // NewDefinitionRenderCommand create the `vela def render` command to help user render definition cue file into k8s YAML file, if used without kubernetes environment, set IGNORE_KUBE_CONFIG=true
 //
 //nolint:gocyclo // CLI command handling multiple input/output formats and file types
@@ -1169,6 +1376,14 @@ func NewDefinitionRenderCommand(c common.Args) *cobra.Command {
 			types.TagCommandOrder: "5",
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			clusterPackages, err := cmd.Flags().GetBool(FlagClusterPackages)
+			if err != nil {
+				return errors.Wrapf(err, "failed to get `%s`", FlagClusterPackages)
+			}
+			// Each compiler is a process-wide singleton that reads this once, on its
+			// first use: set it before any compile, as a process that compiled
+			// earlier (one embedding this package) keeps what it read then.
+			cuex.EnableExternalPackageForDefaultCompiler = clusterPackages
 			output, err := cmd.Flags().GetString(FlagOutput)
 			if err != nil {
 				return errors.Wrapf(err, "failed to get `%s`", FlagOutput)
@@ -1187,6 +1402,73 @@ func NewDefinitionRenderCommand(c common.Args) *cobra.Command {
 			}
 
 			// renderCUE renders a CUE definition file to YAML or CUE output
+			// emitDefinitionYAML writes def as YAML, to outputFilename or, when it is
+			// empty, to the command's output under the input file's name.
+			emitDefinitionYAML := func(def pkgdef.Definition, inputFilename, outputFilename, source string) error {
+				helmChartFormatEnv := strings.ToLower(os.Getenv(HelmChartFormatEnvName))
+				if helmChartFormatEnv == envOptIn {
+					def.SetNamespace(HelmChartNamespacePlaceholder)
+					markRestrictionsPlaceholder(&def)
+				} else if helmChartFormatEnv == "system" {
+					def.SetNamespace(types.DefaultKubeVelaNS)
+				}
+				if len(def.GetLabels()) == 0 {
+					def.SetLabels(nil)
+				}
+				s, err := prettyYAMLMarshal(def.Object)
+				if err != nil {
+					return errors.Wrapf(err, "failed to marshal CRD into YAML")
+				}
+				s = strings.ReplaceAll(s, "'"+HelmChartNamespacePlaceholder+"'", helmChartNamespaceInclude) + "\n"
+				s = replaceRestrictionsPlaceholder(s, def.GetName(), def.GetKind())
+				if outputFilename == "" {
+					s = fmt.Sprintf("--- %s ---\n%s", filepath.Base(inputFilename), s)
+					cmd.Print(s)
+				} else {
+					if message != "" {
+						s = "# " + strings.ReplaceAll(message, "{{INPUT_FILENAME}}", filepath.Base(inputFilename)) + "\n" + s
+					}
+					s = "# Code generated by KubeVela templates. DO NOT EDIT. Please edit the original " + source + " file.\n" + s
+					if err := os.WriteFile(outputFilename, []byte(s), 0600); err != nil {
+						return errors.Wrapf(err, "failed to write YAML format definition to file %s", outputFilename)
+					}
+				}
+				return nil
+			}
+
+			// renderYAML renders each definition of a YAML file in a crate as the
+			// crate installs it. Outside a crate the file is already what installs.
+			renderYAML := func(inputFilename, outputFilename string) error {
+				content, err := os.ReadFile(filepath.Clean(inputFilename))
+				if err != nil {
+					return errors.Wrapf(err, "failed to read %s", inputFilename)
+				}
+				dec := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(content), 4096)
+				for {
+					obj := map[string]any{}
+					if err := dec.Decode(&obj); err != nil {
+						if errors.Is(err, io.EOF) {
+							return nil
+						}
+						return errors.Wrapf(err, "failed to parse %s", inputFilename)
+					}
+					if len(obj) == 0 {
+						continue
+					}
+					u := unstructured.Unstructured{Object: obj}
+					installed, inCrate, err := cuetest.InstalledCrateDefinition(inputFilename, u.GetKind(), u.GetName())
+					if err != nil {
+						return errors.Wrapf(err, "failed to render %s as its crate installs it", inputFilename)
+					}
+					if !inCrate {
+						return errors.Errorf("%s is not in a crate: a YAML definition outside a crate is already what installs", inputFilename)
+					}
+					if err := emitDefinitionYAML(pkgdef.Definition{Unstructured: unstructured.Unstructured{Object: installed}}, inputFilename, outputFilename, "yaml"); err != nil {
+						return err
+					}
+				}
+			}
+
 			renderCUE := func(inputFilename, outputFilename string) error {
 				cueBytes, err := utils.ReadRemoteOrLocalPath(inputFilename, false)
 				if err != nil {
@@ -1217,34 +1499,17 @@ func NewDefinitionRenderCommand(c common.Args) *cobra.Command {
 				if err := def.FromCUEString(string(cueBytes), config); err != nil {
 					return errors.Wrapf(err, "failed to parse CUE")
 				}
+				if _, statErr := os.Stat(inputFilename); statErr == nil {
+					installed, inCrate, err := cuetest.InstalledCrateDefinition(inputFilename, def.GetKind(), def.GetName())
+					if err != nil {
+						return errors.Wrapf(err, "failed to render %s as its crate installs it", inputFilename)
+					}
+					if inCrate {
+						def = pkgdef.Definition{Unstructured: unstructured.Unstructured{Object: installed}}
+					}
+				}
 
-				helmChartFormatEnv := strings.ToLower(os.Getenv(HelmChartFormatEnvName))
-				if helmChartFormatEnv == "true" {
-					def.SetNamespace(HelmChartNamespacePlaceholder)
-				} else if helmChartFormatEnv == "system" {
-					def.SetNamespace(types.DefaultKubeVelaNS)
-				}
-				if len(def.GetLabels()) == 0 {
-					def.SetLabels(nil)
-				}
-				s, err := prettyYAMLMarshal(def.Object)
-				if err != nil {
-					return errors.Wrapf(err, "failed to marshal CRD into YAML")
-				}
-				s = strings.ReplaceAll(s, "'"+HelmChartNamespacePlaceholder+"'", "{{ include \"systemDefinitionNamespace\" . }}") + "\n"
-				if outputFilename == "" {
-					s = fmt.Sprintf("--- %s ---\n%s", filepath.Base(inputFilename), s)
-					cmd.Print(s)
-				} else {
-					if message != "" {
-						s = "# " + strings.ReplaceAll(message, "{{INPUT_FILENAME}}", filepath.Base(inputFilename)) + "\n" + s
-					}
-					s = "# Code generated by KubeVela templates. DO NOT EDIT. Please edit the original cue file.\n" + s
-					if err := os.WriteFile(outputFilename, []byte(s), 0600); err != nil {
-						return errors.Wrapf(err, "failed to write YAML format definition to file %s", outputFilename)
-					}
-				}
-				return nil
+				return emitDefinitionYAML(def, inputFilename, outputFilename, "cue")
 			}
 
 			// renderGo renders a Go definition file to YAML or CUE output
@@ -1304,8 +1569,9 @@ func NewDefinitionRenderCommand(c common.Args) *cobra.Command {
 					}
 
 					helmChartFormatEnv := strings.ToLower(os.Getenv(HelmChartFormatEnvName))
-					if helmChartFormatEnv == "true" {
+					if helmChartFormatEnv == envOptIn {
 						def.SetNamespace(HelmChartNamespacePlaceholder)
+						markRestrictionsPlaceholder(&def)
 					} else if helmChartFormatEnv == "system" {
 						def.SetNamespace(types.DefaultKubeVelaNS)
 					}
@@ -1317,7 +1583,8 @@ func NewDefinitionRenderCommand(c common.Args) *cobra.Command {
 					if err != nil {
 						return errors.Wrapf(err, "failed to marshal CRD into YAML for %s", result.Definition.FunctionName)
 					}
-					s = strings.ReplaceAll(s, "'"+HelmChartNamespacePlaceholder+"'", "{{ include \"systemDefinitionNamespace\" . }}") + "\n"
+					s = strings.ReplaceAll(s, "'"+HelmChartNamespacePlaceholder+"'", helmChartNamespaceInclude) + "\n"
+					s = replaceRestrictionsPlaceholder(s, def.GetName(), def.GetKind())
 
 					if outputFilename == "" {
 						allYAML.WriteString(fmt.Sprintf("--- %s (%s) ---\n%s", filepath.Base(inputFilename), result.Definition.Name, s))
@@ -1356,8 +1623,10 @@ func NewDefinitionRenderCommand(c common.Args) *cobra.Command {
 					return renderGo(inputFilename, outputFilename)
 				case CUEExtension:
 					return renderCUE(inputFilename, outputFilename)
+				case YAMLExtension, ".yml":
+					return renderYAML(inputFilename, outputFilename)
 				default:
-					return errors.Errorf("unsupported file extension %s, expected .cue or .go", ext)
+					return errors.Errorf("unsupported file extension %s, expected .cue, .go, or a .yaml file in a crate", ext)
 				}
 			}
 
@@ -1374,7 +1643,7 @@ func NewDefinitionRenderCommand(c common.Args) *cobra.Command {
 					if err != nil {
 						return err
 					}
-					if info.IsDir() {
+					if info.IsDir() || utils.IsCUETestFile(path) {
 						return nil
 					}
 					filename := filepath.Base(path)
@@ -1440,6 +1709,7 @@ func NewDefinitionRenderCommand(c common.Args) *cobra.Command {
 	cmd.Flags().StringP(FlagOutput, "o", "", "Specify the output path of the rendered definition. If empty, the definition will be printed in the console. If input is a directory, the output path is expected to be a directory as well.")
 	cmd.Flags().StringP(FlagMessage, "", "", "Specify the header message of the generated file. For example, declaring author information.")
 	cmd.Flags().StringP(FlagFormat, "f", "yaml", "Specify the output format: 'yaml' (default) for Kubernetes YAML, or 'cue' for raw CUE template output.")
+	cmd.Flags().Bool(FlagClusterPackages, false, "Load CUE packages (Package resources) from the cluster the kubeconfig names, for definitions that import them. Off by default, so rendering does not depend on, or contact, a cluster.")
 	return cmd
 }
 
@@ -1493,9 +1763,9 @@ func NewDefinitionApplyCommand(c common.Args, streams util.IOStreams) *cobra.Com
 
 // isDefinitionFile checks if the path is a definition file (JSON, YAML, CUE, or Go)
 func isDefinitionFile(path string) bool {
-	// Check for standard definition file types
+	// Check for standard definition file types, skipping CUE test files
 	if utils.IsJSONYAMLorCUEFile(path) {
-		return true
+		return !utils.IsCUETestFile(path)
 	}
 	// Check for Go definition files (skip test files)
 	if strings.HasSuffix(path, GoExtension) && !strings.HasSuffix(path, "_test.go") {
@@ -1696,28 +1966,30 @@ func NewDefinitionDelCommand(c common.Args) *cobra.Command {
 				return err
 			}
 			desc := def.GetAnnotations()[pkgdef.DescriptionKey]
-			toDelete := false
-			_, err = getPrompt(cmd, bufio.NewReader(cmd.InOrStdin()),
-				fmt.Sprintf("Are you sure to delete the following definition in namespace %s?\n", def.GetNamespace())+
-					fmt.Sprintf("%s %s: %s\n", def.GetKind(), def.GetName(), desc),
-				"[yes|no] > ",
-				func(resp string) error {
-					switch strings.ToLower(resp) {
-					case "yes":
-						toDelete = true
-					case "y":
-						toDelete = true
-					case "no":
-						toDelete = false
-					case "n":
-						toDelete = false
-					default:
-						return errors.New("invalid input")
-					}
-					return nil
-				})
-			if err != nil {
-				return err
+			toDelete := assumeYes
+			if !toDelete {
+				_, err = getPrompt(cmd, bufio.NewReader(cmd.InOrStdin()),
+					fmt.Sprintf("Are you sure to delete the following definition in namespace %s?\n", def.GetNamespace())+
+						fmt.Sprintf("%s %s: %s\n", def.GetKind(), def.GetName(), desc),
+					"[yes|no] > ",
+					func(resp string) error {
+						switch strings.ToLower(resp) {
+						case "yes":
+							toDelete = true
+						case "y":
+							toDelete = true
+						case "no":
+							toDelete = false
+						case "n":
+							toDelete = false
+						default:
+							return errors.New("invalid input")
+						}
+						return nil
+					})
+				if err != nil {
+					return err
+				}
 			}
 			if !toDelete {
 				return nil
@@ -1737,7 +2009,7 @@ func NewDefinitionDelCommand(c common.Args) *cobra.Command {
 // isCUEorGoDefinitionFile checks if a file is a CUE file or a Go definition file
 func isCUEorGoDefinitionFile(path string) bool {
 	if utils.IsCUEFile(path) {
-		return true
+		return !utils.IsCUETestFile(path)
 	}
 	if strings.HasSuffix(path, GoExtension) && !strings.HasSuffix(path, "_test.go") {
 		isDefFile, err := goloader.IsGoDefinitionFile(path)
@@ -2028,7 +2300,7 @@ func NewDefinitionUpgradeCommand(c common.Args, ioStreams util.IOStreams) *cobra
 		Use:   "upgrade DEFINITION_FILE",
 		Short: "Upgrade CUE definition for version compatibility",
 		Long: "Upgrade CUE definition files to be compatible with a specific KubeVela version.\n" +
-			"This command automatically applies all necessary upgrades to ensure your definitions work with the target KubeVela version.\n" +
+			"This command applies the upgrades that are on by default; --enable-all also applies the opt-in passes, such as the default guards for boolean and generic fields.\n" +
 			"If no version is specified, upgrades to the current CLI version.\n\n" +
 			"Currently supported upgrades:\n" +
 			"• List concatenation syntax compatibility\n" +
@@ -2164,4 +2436,106 @@ func enableAllUpgradePasses(enableAll bool) func() {
 		upgrade.EnableKeepValidatorsSingletonUpgrade = origKeep
 		upgrade.EnableEvalv3SelfRefGuardUpgrade = origEval
 	}
+}
+
+// markRestrictionsPlaceholder puts a marker where spec.restrictions belongs, so
+// the marshalled YAML has a line to splice a Helm directive into. It discards any
+// restrictions the source declared, so it runs only under WITH_RESTRICTION_GEN.
+func markRestrictionsPlaceholder(def *pkgdef.Definition) {
+	if !restrictionGenEnabled() {
+		return
+	}
+	spec, ok := def.Object["spec"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	spec[restrictionsField] = HelmChartRestrictionsPlaceholder
+}
+
+func restrictionGenEnabled() bool {
+	return strings.ToLower(os.Getenv(RestrictionGenEnvName)) == envOptIn
+}
+
+// replaceRestrictionsPlaceholder swaps the marker line for an include of the
+// chart's definitionRestrictions helper, keyed by the definition's name so a value
+// can target one definition, and by its kind so the helper can refuse a quota on a
+// kind nothing counts before anything is applied.
+//
+// The include sits behind a "#". Helm expands the file as text before anything
+// parses it as YAML, so the directive still runs and the helper emits its content
+// on the lines below. This keeps the generated file valid YAML unrendered, which
+// callers that read it without Helm rely on.
+func replaceRestrictionsPlaceholder(s, name, kind string) string {
+	marker := fmt.Sprintf("  %s: '%s'\n", restrictionsField, HelmChartRestrictionsPlaceholder)
+	include := fmt.Sprintf("  #{{ include \"definitionRestrictions\" (dict \"name\" %q \"kind\" %q \"root\" $) }}\n", name, kind)
+	return strings.Replace(s, marker, include, 1)
+}
+
+// lifecycleOf describes a definition's deprecated or retired mark, or is
+// empty when it has neither.
+func lifecycleOf(def unstructured.Unstructured) string {
+	return lifecycleText(oam.LifecycleOf(def.GetLabels(), def.GetAnnotations()))
+}
+
+// lifecycleText is a definition's lifecycle as the LIFECYCLE column shows it.
+func lifecycleText(l oam.DefinitionLifecycle) string {
+	switch {
+	case l.Retired:
+		return "retired"
+	case !l.Deprecated:
+		return ""
+	case l.By != "":
+		return "deprecated: left out by " + l.ByText()
+	case l.Permitted:
+		return "deprecated, permitted"
+	default:
+		return "deprecated"
+	}
+}
+
+// listUsableDefinitions lists the definitions of definitionType that
+// workingIn can use, from namespace or, without one, from where a definition
+// is resolved.
+func listUsableDefinitions(ctx context.Context, k8sClient client.Client, definitionType, namespace, workingIn, addonName string, showAbstract bool) ([]unstructured.Unstructured, error) {
+	// Without --namespace, look where a definition is actually resolved
+	// from: the current namespace, then the system one.
+	searchIn := []string{namespace}
+	if namespace == "" {
+		searchIn = []string{workingIn}
+		if workingIn != types.DefaultKubeVelaNS {
+			searchIn = append(searchIn, types.DefaultKubeVelaNS)
+		}
+	}
+
+	var definitions []unstructured.Unstructured
+	for _, ns := range searchIn {
+		found, err := pkgdef.SearchDefinition(k8sClient,
+			definitionType,
+			ns,
+			filters.ByOwnerAddon(addonName),
+			filters.ByAbstract(showAbstract))
+		if err != nil {
+			return nil, err
+		}
+		definitions = append(definitions, found...)
+	}
+
+	// Leave out what this namespace cannot use. The list is what you can
+	// build with, so a definition reserved for somewhere else is not yours
+	// to see here.
+	objs := make([]client.Object, len(definitions))
+	for i := range definitions {
+		objs[i] = &definitions[i]
+	}
+	usable, err := judgeUsability(ctx, k8sClient, objs, workingIn)
+	if err != nil {
+		return nil, err
+	}
+	kept := definitions[:0]
+	for i, def := range definitions {
+		if usable[i] {
+			kept = append(kept, def)
+		}
+	}
+	return kept, nil
 }

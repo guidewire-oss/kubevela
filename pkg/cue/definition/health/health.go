@@ -42,6 +42,16 @@ type StatusRequest struct {
 	Custom    string
 	Details   string
 	Parameter map[string]interface{}
+	// Ancestors are the status snippets of the definitions this one extends,
+	// nearest parent first. A definition that extends nothing has none, and
+	// composes with nobody.
+	Ancestors []Snippets
+}
+
+// chain is this definition's snippets followed by its ancestors', which is the
+// order composition walks.
+func (r *StatusRequest) chain() []Snippets {
+	return append([]Snippets{{Health: r.Health, Custom: r.Custom, Details: r.Details}}, r.Ancestors...)
 }
 
 type StatusResult struct {
@@ -58,6 +68,12 @@ func CheckHealth(templateContext map[string]interface{}, healthPolicyTemplate st
 	if err != nil {
 		return false, err
 	}
+	return checkHealthWith(runtimeContextBuff, healthPolicyTemplate)
+}
+
+// checkHealthWith evaluates one policy against an already-formatted runtime
+// context, so a chain marshals the rendered workload once rather than per level.
+func checkHealthWith(runtimeContextBuff, healthPolicyTemplate string) (bool, error) {
 	var buff = healthPolicyTemplate + "\n" + runtimeContextBuff
 
 	val := cuecontext.New().CompileString(buff)
@@ -66,6 +82,11 @@ func CheckHealth(templateContext map[string]interface{}, healthPolicyTemplate st
 		return false, errors.WithMessage(val.Err(), "compile health template")
 	}
 
+	return isHealthOf(val)
+}
+
+// isHealthOf reads a compiled policy's isHealth.
+func isHealthOf(val cue.Value) (bool, error) {
 	healthy, err := val.LookupPath(value.FieldPath(IsHealthPolicy)).Bool()
 	if err != nil {
 		klog.Errorf("Health evaluation error: %v", err)
@@ -80,12 +101,23 @@ func GetStatus(templateContext map[string]interface{}, request *StatusRequest) (
 		templateContext["status"] = make(map[string]interface{})
 	}
 
-	templateContext, statusMap, mapErr := getStatusMap(templateContext, request.Details, request.Parameter)
+	// kstatus is read first, so customStatus and details can read its results.
+	verdicts, kstatusErr := kstatusChain(templateContext, request.chain(), request.Parameter)
+	if kstatusErr != nil {
+		klog.Warningf("failed to check kstatus: %v", kstatusErr)
+	}
+	if exposed := kstatusExposed(verdicts); exposed != nil {
+		if statusMap, ok := templateContext["status"].(map[string]interface{}); ok {
+			statusMap[KStatusField] = exposed
+		}
+	}
+
+	templateContext, statusMap, mapErr := getStatusMap(templateContext, detailsChain(request.chain()), request.Parameter)
 	if mapErr != nil {
 		klog.Warningf("failed to get status map: %v", mapErr)
 	}
 
-	healthy, healthErr := CheckHealth(templateContext, request.Health, request.Parameter)
+	healthy, healthErr := checkHealthChain(templateContext, request.chain(), request.Parameter, verdicts...)
 	if healthErr != nil {
 		klog.Warningf("failed to check health: %v", healthErr)
 	}
@@ -96,16 +128,19 @@ func GetStatus(templateContext map[string]interface{}, request *StatusRequest) (
 		klog.Warningf("templateContext['status'] is not a map[string]interface{}, cannot set healthy field")
 	}
 
-	message, msgErr := getStatusMessage(templateContext, request.Custom, request.Parameter)
+	message, msgErr := statusMessageChain(templateContext, request.chain(), request.Parameter)
 	if msgErr != nil {
 		klog.Warningf("failed to get status message: %v", msgErr)
+	}
+	if message == "" && !healthy && len(verdicts) > 0 {
+		message = kstatusMessage(request.chain(), verdicts)
 	}
 
 	return &StatusResult{
 		Healthy: healthy,
 		Message: message,
 		Details: statusMap,
-	}, goerrors.Join(mapErr, healthErr, msgErr)
+	}, goerrors.Join(kstatusErr, mapErr, healthErr, msgErr)
 }
 
 func getStatusMessage(templateContext map[string]interface{}, customStatusTemplate string, parameter interface{}) (string, error) {
@@ -116,6 +151,11 @@ func getStatusMessage(templateContext map[string]interface{}, customStatusTempla
 	if err != nil {
 		return "", err
 	}
+	return statusMessageWith(runtimeContextBuff, customStatusTemplate)
+}
+
+// statusMessageWith is getStatusMessage against an already-formatted context.
+func statusMessageWith(runtimeContextBuff, customStatusTemplate string) (string, error) {
 	var buff = customStatusTemplate + "\n" + runtimeContextBuff
 
 	val := cuecontext.New().CompileString(buff)

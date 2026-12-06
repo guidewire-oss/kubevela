@@ -1,14 +1,7 @@
 {{- if and .Values.featureGates.enableClusterInfrastructure .Values.clusterCore.webhook.enabled -}}
-{{- $name := printf "%s-cluster-core-admission" (include "kubevela.fullname" .) -}}
-{{- $existing := lookup "admissionregistration.k8s.io/v1" "ValidatingWebhookConfiguration" "" $name -}}
-{{- $caBundle := "" -}}
-{{- if $existing -}}
-{{- range $existing.webhooks -}}
-{{- if eq .name "validating.core.oam.dev.v1beta1.spokeclusters" -}}
-{{- $caBundle = .clientConfig.caBundle -}}
-{{- end -}}
-{{- end -}}
-{{- end -}}
+{{- /* Webhooks already in the cluster, to keep their caBundle and failurePolicy on upgrade. */}}
+{{- $hooks := include "kubevela.existingWebhooks" (dict "kind" "ValidatingWebhookConfiguration" "name" (printf "%s-cluster-core-admission" (include "kubevela.fullname" .))) | fromJson -}}
+{{- $runtime := include "kubevela.clusterCoreWebhookRuntimeCerts" . -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
@@ -19,16 +12,12 @@ metadata:
   {{- end }}
 webhooks:
   - clientConfig:
-      caBundle: {{ default "Cg==" $caBundle }}
+      {{- include "kubevela.webhookCABundle" (dict "root" $ "hooks" $hooks "name" "validating.core.oam.dev.v1beta1.spokeclusters" "runtime" $runtime) | nindent 6 }}
       service:
         name: {{ include "kubevela.fullname" . }}-cluster-core-webhook
         namespace: {{ .Release.Namespace }}
         path: /validating-core-oam-dev-v1beta1-spokeclusters
-    {{- if and .Values.admissionWebhooks.patch.enabled (not .Values.admissionWebhooks.certManager.enabled) }}
-    failurePolicy: Ignore
-    {{- else }}
-    failurePolicy: {{ .Values.admissionWebhooks.failurePolicy }}
-    {{- end }}
+    {{- include "kubevela.webhookFailurePolicy" (dict "root" $ "hooks" $hooks "name" "validating.core.oam.dev.v1beta1.spokeclusters" "policy" .Values.admissionWebhooks.failurePolicy "runtime" $runtime) | nindent 4 }}
     name: validating.core.oam.dev.v1beta1.spokeclusters
     sideEffects: None
     admissionReviewVersions:

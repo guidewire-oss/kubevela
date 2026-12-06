@@ -21,8 +21,10 @@ import (
 	"sort"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 
+	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/pkg/definition/defkit/placement"
 )
 
@@ -34,6 +36,11 @@ type PolicyDefinition struct {
 	policyTemplate    func(tpl *PolicyTemplate) // template function for policy logic (type-specific)
 	labels            map[string]string
 	manageHealthCheck bool
+	scope             v1beta1.PolicyScope
+	global            bool
+	priority          *int32
+	ctxSchema         []Param
+	ctxSchemaClosed   bool
 }
 
 // PolicyTemplate provides the building context for policy templates.
@@ -41,6 +48,9 @@ type PolicyDefinition struct {
 type PolicyTemplate struct {
 	// Policies usually don't have output resources, but may have computed values
 	computedFields map[string]Value
+	// enabled and output are only honoured on an Application-scoped policy
+	enabled Condition
+	output  *PolicyOutput
 }
 
 // NewPolicy creates a new PolicyDefinition builder.
@@ -147,8 +157,15 @@ func (p *PolicyDefinition) Labels(labels map[string]string) *PolicyDefinition {
 	return p
 }
 
-// GetLabels returns the policy's metadata labels.
-func (p *PolicyDefinition) GetLabels() map[string]string { return p.labels }
+// GetLabels returns the policy's metadata labels, lifecycle marks included.
+func (p *PolicyDefinition) GetLabels() map[string]string { return p.withLifecycleLabels(p.labels) }
+
+// Deprecated marks the policy deprecated: a new use is refused unless the
+// Application opts in.
+func (p *PolicyDefinition) Deprecated() *PolicyDefinition {
+	p.markDeprecated()
+	return p
+}
 
 // ManageHealthCheck marks this policy as managing health checks.
 func (p *PolicyDefinition) ManageHealthCheck() *PolicyDefinition {
@@ -187,6 +204,20 @@ func (p *PolicyDefinition) NotRunOn(conditions ...placement.Condition) *PolicyDe
 	return p
 }
 
+// RestrictNamespaces limits the definition to namespaces matching any of the
+// names or path.Match globs. With RestrictNamespaceSelector, matching either is enough.
+func (p *PolicyDefinition) RestrictNamespaces(namespaces ...string) *PolicyDefinition {
+	p.addRestrictNamespaces(namespaces...)
+	return p
+}
+
+// RestrictNamespaceSelector limits the definition to namespaces matching the
+// selector. With RestrictNamespaces, matching either is enough.
+func (p *PolicyDefinition) RestrictNamespaceSelector(selector *metav1.LabelSelector) *PolicyDefinition {
+	p.setRestrictNamespaceSelector(selector)
+	return p
+}
+
 // DefName implements Definition.DefName.
 func (p *PolicyDefinition) DefName() string { return p.GetName() }
 
@@ -213,39 +244,29 @@ func (p *PolicyDefinition) ToCue() string {
 
 // ToYAML generates the Kubernetes YAML representation of the PolicyDefinition.
 func (p *PolicyDefinition) ToYAML() ([]byte, error) {
-	cueStr := p.ToCue()
-
-	// Build the PolicyDefinition CR structure
-	cr := map[string]any{
-		"apiVersion": "core.oam.dev/v1beta1",
-		"kind":       "PolicyDefinition",
-		"metadata": map[string]any{
-			"name": p.GetName(),
-			"annotations": func() map[string]any {
-				a := map[string]any{}
-				for k, v := range p.GetAnnotations() {
-					a[k] = v
-				}
-				a["definition.oam.dev/description"] = p.GetDescription()
-				return a
-			}(),
-		},
-		"spec": map[string]any{
-			"schematic": map[string]any{
-				"cue": map[string]any{
-					"template": cueStr,
-				},
-			},
-		},
+	cr, err := definitionObject("PolicyDefinition", p.ToCue())
+	if err != nil {
+		return nil, err
 	}
 
 	if p.manageHealthCheck {
 		cr["spec"].(map[string]any)["manageHealthCheck"] = true
 	}
+	if p.scope != "" {
+		cr["spec"].(map[string]any)["scope"] = string(p.scope)
+	}
+	if p.global {
+		cr["spec"].(map[string]any)["global"] = true
+	}
+	if p.priority != nil {
+		cr["spec"].(map[string]any)["priority"] = *p.priority
+	}
 
 	if p.GetVersion() != "" {
 		cr["spec"].(map[string]any)["version"] = p.GetVersion()
 	}
+
+	setRestrictionsSpec(cr["spec"].(map[string]any), p.GetRestrictions())
 
 	return yaml.Marshal(cr)
 }
@@ -292,14 +313,54 @@ func (g *PolicyCUEGenerator) WithImports(imports ...string) *PolicyCUEGenerator 
 	return g
 }
 
+// detectRequiredImports returns the CUE standard library imports the policy's
+// values declare via the ImportRequirer interface, so that a parameter or
+// context schema field such as String("team").MinLen(3) (strings.MinRunes)
+// pulls "strings" without the policy author calling WithImports. Computed
+// fields are scanned in name order, so the import block is stable.
+//
+// The detected imports are returned rather than added to g.imports, so a
+// reused generator does not carry one policy's imports into the next.
+func (g *PolicyCUEGenerator) detectRequiredImports(p *PolicyDefinition) []string {
+	scan := NewCUEGenerator()
+	for _, param := range append(append([]Param{}, p.GetParams()...), p.ctxSchema...) {
+		scan.collectImportsFromValue(param)
+		scan.collectImportsFromParamValidators(param)
+	}
+	if p.policyTemplate != nil {
+		pt := NewPolicyTemplate()
+		p.policyTemplate(pt)
+		fields := pt.GetComputedFields()
+		for _, name := range sortedKeys(fields) {
+			scan.collectImportsFromValue(fields[name])
+		}
+		scan.collectImportsFromValue(pt.enabled)
+		if pt.output != nil {
+			scan.collectImportsFromResource(pt.output.res)
+		}
+	}
+	return scan.imports
+}
+
+// mergedImports returns the imports to emit for p: the WithImports set first,
+// then the ones detected for p that are not already present. g is left
+// untouched.
+func (g *PolicyCUEGenerator) mergedImports(p *PolicyDefinition) []string {
+	return mergeImports(g.imports, g.detectRequiredImports(p))
+}
+
 // GenerateFullDefinition generates the complete CUE definition for a policy.
 func (g *PolicyCUEGenerator) GenerateFullDefinition(p *PolicyDefinition) string {
+	// Explicit imports plus the ones auto-detected from this policy's
+	// parameters and template. Kept in a local so nothing leaks into the next call.
+	imports := g.mergedImports(p)
+
 	var sb strings.Builder
 
 	// Write imports if any
-	if len(g.imports) > 0 {
+	if len(imports) > 0 {
 		sb.WriteString("import (\n")
-		for _, imp := range g.imports {
+		for _, imp := range imports {
 			sb.WriteString(fmt.Sprintf("\t%q\n", imp))
 		}
 		sb.WriteString(")\n\n")
@@ -326,24 +387,21 @@ func (g *PolicyCUEGenerator) GenerateFullDefinition(p *PolicyDefinition) string 
 		sb.WriteString(fmt.Sprintf("%sannotations: {}\n", g.indent))
 	}
 	sb.WriteString(fmt.Sprintf("%sdescription: %q\n", g.indent, p.GetDescription()))
-	if p.GetVersion() != "" {
-		sb.WriteString(fmt.Sprintf("%sversion: %q\n", g.indent, p.GetVersion()))
-	}
-	if len(p.labels) > 0 {
-		keys := make([]string, 0, len(p.labels))
-		for k := range p.labels {
+	if labels := p.GetLabels(); len(labels) > 0 {
+		keys := make([]string, 0, len(labels))
+		for k := range labels {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		sb.WriteString(fmt.Sprintf("%slabels: {\n", g.indent))
 		for _, k := range keys {
-			sb.WriteString(fmt.Sprintf("%s\t%q: %q\n", g.indent, k, p.labels[k]))
+			sb.WriteString(fmt.Sprintf("%s\t%q: %q\n", g.indent, k, labels[k]))
 		}
 		sb.WriteString(fmt.Sprintf("%s}\n", g.indent))
 	} else {
 		sb.WriteString(fmt.Sprintf("%slabels: {}\n", g.indent))
 	}
-	sb.WriteString(fmt.Sprintf("%sattributes: {}\n", g.indent))
+	g.writeAttributes(&sb, p)
 	sb.WriteString(fmt.Sprintf("%stype: \"policy\"\n", g.indent))
 	sb.WriteString("}\n\n")
 
@@ -353,12 +411,29 @@ func (g *PolicyCUEGenerator) GenerateFullDefinition(p *PolicyDefinition) string 
 	return sb.String()
 }
 
+// writeAttributes writes the attributes block, which FromCUE copies into the spec.
+func (g *PolicyCUEGenerator) writeAttributes(sb *strings.Builder, p *PolicyDefinition) {
+	if p.GetVersion() == "" && !p.manageHealthCheck && p.GetRestrictions() == nil && p.scope == "" && p.priority == nil {
+		sb.WriteString(fmt.Sprintf("%sattributes: {}\n", g.indent))
+		return
+	}
+	indent := strings.Repeat(g.indent, 2)
+	sb.WriteString(fmt.Sprintf("%sattributes: {\n", g.indent))
+	writeVersion(sb, p.GetVersion(), indent)
+	writeRestrictions(sb, p.GetRestrictions(), indent)
+	writeAppScopeAttributes(sb, p, indent)
+	if p.manageHealthCheck {
+		sb.WriteString(fmt.Sprintf("%smanageHealthCheck: true\n", indent))
+	}
+	sb.WriteString(fmt.Sprintf("%s}\n", g.indent))
+}
+
 // GenerateTemplate generates the template block for a policy.
 func (g *PolicyCUEGenerator) GenerateTemplate(p *PolicyDefinition) string {
 	var sb strings.Builder
 	sb.WriteString("template: {\n")
 
-	gen := NewCUEGenerator()
+	gen := NewCUEGenerator().forHelpers(p.GetHelperDefinitions())
 
 	// Generate helper type definitions (like #RuleSelector, #ApplyOnceStrategy)
 	for _, helperDef := range p.GetHelperDefinitions() {
@@ -375,7 +450,14 @@ func (g *PolicyCUEGenerator) GenerateTemplate(p *PolicyDefinition) string {
 			val := pt.GetComputedFields()[name]
 			sb.WriteString(fmt.Sprintf("%s%s: %s\n", g.indent, name, gen.valueToCUE(val)))
 		}
+		if pt.enabled != nil {
+			sb.WriteString(fmt.Sprintf("%sconfig: enabled: %s\n", g.indent, gen.conditionToCUEValue(pt.enabled)))
+		}
+		if pt.output != nil {
+			g.writePolicyOutput(&sb, gen, pt.output)
+		}
 	}
+	g.writeCtxSchema(&sb, gen, p)
 
 	// Generate parameter section
 	sb.WriteString(g.generateParameterBlock(p, 1))
@@ -419,7 +501,7 @@ func (g *PolicyCUEGenerator) generateParameterBlock(p *PolicyDefinition, depth i
 
 	sb.WriteString(fmt.Sprintf("%sparameter: {\n", indent))
 
-	gen := NewCUEGenerator()
+	gen := NewCUEGenerator().forHelpers(p.GetHelperDefinitions())
 	for _, param := range p.GetParams() {
 		gen.writeParam(&sb, param, depth+1)
 	}

@@ -114,10 +114,10 @@ func TestApplyComponentsDepends(t *testing.T) {
 	}
 
 	applyMap := &sync.Map{}
-	apply := func(_ context.Context, comp apicommon.ApplicationComponent, patcher *cue.Value, clusterName string, overrideNamespace string) (*unstructured.Unstructured, []*unstructured.Unstructured, bool, error) {
+	apply := func(_ context.Context, comp apicommon.ApplicationComponent, patcher *cue.Value, clusterName string, overrideNamespace string) (*unstructured.Unstructured, []*unstructured.Unstructured, bool, string, error) {
 		time.Sleep(time.Duration(rand.Intn(200)+25) * time.Millisecond)
 		applyMap.Store(fmt.Sprintf("%s/%s", clusterName, comp.Name), true)
-		return nil, nil, true, nil
+		return nil, nil, true, "", nil
 	}
 	healthCheck := func(_ context.Context, comp apicommon.ApplicationComponent, patcher *cue.Value, clusterName string, overrideNamespace string) (bool, *apicommon.ApplicationComponentStatus, *unstructured.Unstructured, []*unstructured.Unstructured, error) {
 		_, found := applyMap.Load(fmt.Sprintf("%s/%s", clusterName, comp.Name))
@@ -158,31 +158,31 @@ func TestApplyComponentsIO(t *testing.T) {
 		applyMap    = new(sync.Map)
 		ctx         = context.Background()
 	)
-	apply := func(_ context.Context, comp apicommon.ApplicationComponent, patcher *cue.Value, clusterName string, overrideNamespace string) (*unstructured.Unstructured, []*unstructured.Unstructured, bool, error) {
+	apply := func(_ context.Context, comp apicommon.ApplicationComponent, patcher *cue.Value, clusterName string, overrideNamespace string) (*unstructured.Unstructured, []*unstructured.Unstructured, bool, string, error) {
 		time.Sleep(time.Duration(rand.Intn(200)+25) * time.Millisecond)
 		applyMap.Store(fmt.Sprintf("%s/%s", clusterName, comp.Name), true)
-		return nil, nil, true, nil
+		return nil, nil, true, "", nil
 	}
 	healthCheck := func(_ context.Context, comp apicommon.ApplicationComponent, patcher *cue.Value, clusterName string, overrideNamespace string) (bool, *apicommon.ApplicationComponentStatus, *unstructured.Unstructured, []*unstructured.Unstructured, error) {
 		_, found := applyMap.Load(fmt.Sprintf("%s/%s", clusterName, comp.Name))
 		return found, nil, &unstructured.Unstructured{Object: map[string]interface{}{
-				"spec": map[string]interface{}{
-					"path": fmt.Sprintf("%s/%s", clusterName, comp.Name),
-				},
-			}}, []*unstructured.Unstructured{
-				{
-					Object: map[string]interface{}{
-						"metadata": map[string]interface{}{
-							"labels": map[string]interface{}{
-								oam.TraitResource: "obj",
-							},
-						},
-						"spec": map[string]interface{}{
-							"path": fmt.Sprintf("%s/%s", clusterName, comp.Name),
+			"spec": map[string]interface{}{
+				"path": fmt.Sprintf("%s/%s", clusterName, comp.Name),
+			},
+		}}, []*unstructured.Unstructured{
+			{
+				Object: map[string]interface{}{
+					"metadata": map[string]interface{}{
+						"labels": map[string]interface{}{
+							oam.TraitResource: "obj",
 						},
 					},
+					"spec": map[string]interface{}{
+						"path": fmt.Sprintf("%s/%s", clusterName, comp.Name),
+					},
 				},
-			}, nil
+			},
+		}, nil
 	}
 
 	resetStore := func() {
@@ -249,14 +249,13 @@ func TestApplyComponentsIO(t *testing.T) {
 		}
 	})
 
-	t.Run("apply components with io failed", func(t *testing.T) {
-		resetStore()
-		components := []apicommon.ApplicationComponent{
+	ioComponents := func(valueFrom string) []apicommon.ApplicationComponent {
+		return []apicommon.ApplicationComponent{
 			{
 				Name: "comp-0",
 				Outputs: wfTypesv1alpha1.StepOutputs{
 					{
-						ValueFrom: "output.spec.error_path",
+						ValueFrom: valueFrom,
 						Name:      "var1",
 					},
 				},
@@ -271,6 +270,32 @@ func TestApplyComponentsIO(t *testing.T) {
 				},
 			},
 		}
+	}
+
+	// An output the healthy producer does not have is an error naming it, so
+	// the workflow retries the step with backoff and fails it once its
+	// retries run out, rather than waiting on it for ever.
+	t.Run("apply components with io fails on an output a healthy component does not have", func(t *testing.T) {
+		resetStore()
+		components := ioComponents("output.spec.error_path")
+		placements := []v1alpha1.PlacementDecision{
+			{Cluster: "cluster-0"},
+		}
+		healthy, _, err := applyComponents(ctx, apply, healthCheck, components, placements, parallelism)
+		r.NoError(err)
+		r.False(healthy)
+		for i := 0; i < 2; i++ {
+			healthy, _, err := applyComponents(ctx, apply, healthCheck, components, placements, parallelism)
+			r.ErrorContains(err, "the component is healthy, but its output output.spec.error_path is not there")
+			r.False(healthy)
+		}
+		_, applied := applyMap.Load("cluster-0/comp-1")
+		r.False(applied)
+	})
+
+	t.Run("apply components with io failed on a malformed output", func(t *testing.T) {
+		resetStore()
+		components := ioComponents("output.spec[")
 		placements := []v1alpha1.PlacementDecision{
 			{Cluster: "cluster-0"},
 		}
@@ -278,7 +303,7 @@ func TestApplyComponentsIO(t *testing.T) {
 		r.NoError(err)
 		r.False(healthy)
 		healthy, _, err = applyComponents(ctx, apply, healthCheck, components, placements, parallelism)
-		r.ErrorContains(err, "failed to lookup value")
+		r.ErrorContains(err, `invalid output path "output.spec["`)
 		r.False(healthy)
 	})
 
@@ -293,7 +318,7 @@ func TestApplyComponentsIO(t *testing.T) {
 			output  *unstructured.Unstructured
 			outputs []*unstructured.Unstructured
 		}
-		apply := func(_ context.Context, comp apicommon.ApplicationComponent, patcher *cue.Value, clusterName string, overrideNamespace string) (*unstructured.Unstructured, []*unstructured.Unstructured, bool, error) {
+		apply := func(_ context.Context, comp apicommon.ApplicationComponent, patcher *cue.Value, clusterName string, overrideNamespace string) (*unstructured.Unstructured, []*unstructured.Unstructured, bool, string, error) {
 			time.Sleep(time.Duration(rand.Intn(200)+25) * time.Millisecond)
 			key := storeKey(clusterName, comp)
 			result := applyResult{
@@ -318,7 +343,7 @@ func TestApplyComponentsIO(t *testing.T) {
 				},
 			}
 			applyMap.Store(storeKey(clusterName, comp), result)
-			return nil, nil, true, nil
+			return nil, nil, true, "", nil
 		}
 		healthCheck := func(_ context.Context, comp apicommon.ApplicationComponent, patcher *cue.Value, clusterName string, overrideNamespace string) (bool, *apicommon.ApplicationComponentStatus, *unstructured.Unstructured, []*unstructured.Unstructured, error) {
 			key := storeKey(clusterName, comp)
@@ -407,4 +432,20 @@ func TestApplyComponentsIO(t *testing.T) {
 		r.True(healthy)
 
 	})
+}
+
+// A component waiting on a read is reported with its reason, and is not an
+// error: the step retries it as it would any component not yet healthy.
+func TestApplyComponentsReportsAReadWait(t *testing.T) {
+	apply := func(_ context.Context, comp apicommon.ApplicationComponent, _ *cue.Value, _, _ string) (*unstructured.Unstructured, []*unstructured.Unstructured, bool, string, error) {
+		return nil, nil, false, `waiting for component "db" in hub to be healthy`, nil
+	}
+	healthCheck := func(context.Context, apicommon.ApplicationComponent, *cue.Value, string, string) (bool, *apicommon.ApplicationComponentStatus, *unstructured.Unstructured, []*unstructured.Unstructured, error) {
+		return false, nil, nil, nil, nil
+	}
+	healthy, reason, err := applyComponents(context.Background(), apply, healthCheck,
+		[]apicommon.ApplicationComponent{{Name: "api"}}, []v1alpha1.PlacementDecision{{Cluster: "east"}}, 1)
+	require.NoError(t, err)
+	require.False(t, healthy)
+	require.Equal(t, `east///api is waiting for component "db" in hub to be healthy`, reason)
 }

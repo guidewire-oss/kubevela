@@ -175,8 +175,8 @@ type BlueprintReference struct {
 //
 // The union is enforced here, in the schema, as well as in the validating
 // webhook. That is deliberate rather than redundant: the webhook can be turned
-// off, and a job-patch install admits with failurePolicy Ignore until its
-// certificate is patched in, so without these rules a spec whose arm does not
+// off, and an install where vela-cluster-core manages the webhook certificate
+// admits with failurePolicy Ignore until its webhook server serves, so without these rules a spec whose arm does not
 // match its type is stored and only reported later by the controller as SpecInvalid, which
 // makes kubectl apply look like it succeeded. Each rule names the arm the type
 // requires and forbids the other in one expression, so a mismatched or missing

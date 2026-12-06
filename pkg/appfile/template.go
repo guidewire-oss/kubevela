@@ -37,6 +37,8 @@ import (
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/common"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
+	"github.com/oam-dev/kubevela/pkg/crate/naming"
+	"github.com/oam-dev/kubevela/pkg/definition/inherit"
 	oamutil "github.com/oam-dev/kubevela/pkg/oam/util"
 )
 
@@ -67,6 +69,29 @@ type Template struct {
 
 	PolicyDefinition       *v1beta1.PolicyDefinition
 	WorkflowStepDefinition *v1beta1.WorkflowStepDefinition
+	SourceDefinition       *v1beta1.SourceDefinition
+
+	// ReplacedBy is set when the type named no definition and resolved to
+	// the one declaring it replaces the type: that definition as
+	// Applications name it.
+	ReplacedBy string
+
+	// Ancestors are the definitions this one extends, nearest parent first, in
+	// the form the render engine wants them.
+	Ancestors []inherit.Level
+	// AncestorComponentDefinitions and AncestorTraitDefinitions are those same
+	// ancestors as objects, keyed by the name the extending definition wrote.
+	//
+	// They are carried so the ApplicationRevision can record them: a render that
+	// went through a chain is only reproducible if every level it went through is
+	// written down beside it. Keying by the written name keeps
+	// `extends: webservice@v3` and a sibling component on plain `webservice` from
+	// fighting over one entry.
+	AncestorComponentDefinitions map[string]*v1beta1.ComponentDefinition
+	AncestorTraitDefinitions     map[string]*v1beta1.TraitDefinition
+	// AncestorStatus is each ancestor's status CUE, nearest parent first, so a
+	// health policy composes with the one it extends.
+	AncestorStatus []health.Snippets
 }
 
 // LoadTemplate gets the capability definition from cluster and resolve it.
@@ -74,6 +99,26 @@ type Template struct {
 // processing.
 func LoadTemplate(ctx context.Context, cli client.Client, capName string, capType types.CapType, annotations map[string]string) (*Template, error) {
 	ctx = multicluster.WithCluster(ctx, multicluster.Local)
+	resolved, err := ResolveType(ctx, cli, capName, capType)
+	if err != nil {
+		return nil, err
+	}
+	tmpl, err := loadTemplate(ctx, cli, resolved.Name, capType, annotations)
+	if err != nil && kerrors.IsNotFound(err) {
+		if missing := missingCrateDefinition(ctx, cli, capName, capType); missing != nil {
+			return nil, missing
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	tmpl.ReplacedBy = resolved.ReplacedBy
+	return tmpl, nil
+}
+
+// loadTemplate loads the template of the definition installed as capName.
+func loadTemplate(ctx context.Context, cli client.Client, capName string, capType types.CapType, annotations map[string]string) (*Template, error) {
+
 	// Application Controller only loads template from ComponentDefinition and TraitDefinition
 	switch capType {
 	case types.TypeComponentDefinition, types.TypeWorkload:
@@ -106,7 +151,7 @@ func LoadTemplate(ctx context.Context, cli client.Client, capName string, capTyp
 			}
 			return nil, errors.WithMessagef(err, "load template from component definition [%s] ", capName)
 		}
-		tmpl, err := newTemplateOfCompDefinition(cd)
+		tmpl, err := newTemplateOfCompDefinition(ctx, cd, clusterComponentFetcher(cli, cd.Namespace, annotations))
 		if err != nil {
 			return nil, err
 		}
@@ -118,7 +163,7 @@ func LoadTemplate(ctx context.Context, cli client.Client, capName string, capTyp
 		if err != nil {
 			return nil, errors.WithMessagef(err, "load template from trait definition [%s] ", capName)
 		}
-		tmpl, err := newTemplateOfTraitDefinition(td)
+		tmpl, err := newTemplateOfTraitDefinition(ctx, td, clusterTraitFetcher(cli, td.Namespace, annotations))
 		if err != nil {
 			return nil, err
 		}
@@ -145,6 +190,17 @@ func LoadTemplate(ctx context.Context, cli client.Client, capName string, capTyp
 			return nil, err
 		}
 		return tmpl, nil
+	case types.TypeSource:
+		d := new(v1beta1.SourceDefinition)
+		err := oamutil.GetCapabilityDefinition(ctx, cli, d, capName, annotations)
+		if err != nil {
+			return nil, errors.WithMessagef(err, "load template from source definition [%s] ", capName)
+		}
+		tmpl, err := newTemplateOfSourceDefinition(d)
+		if err != nil {
+			return nil, err
+		}
+		return tmpl, nil
 	}
 	return nil, fmt.Errorf("kind(%s) of %s not supported", capType, capName)
 }
@@ -154,9 +210,53 @@ func LoadTemplateFromRevision(capName string, capType types.CapType, apprev *v1b
 	if apprev == nil {
 		return nil, errors.Errorf("fail to find template for %s as app revision is empty", capName)
 	}
-	capName = verifyRevisionName(capName, capType, apprev)
+	written := capName
+	capName, err := resolveRevisionCapabilityName(capName, capType, apprev)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPinnedRevisionCopy(written, capName, capType, apprev); err != nil {
+		return nil, err
+	}
+	tmpl, err := loadTemplateFromRevision(capName, capType, apprev, mapper)
+	if err != nil {
+		return nil, err
+	}
+	if capName != written {
+		if def := revisionDefinitions(capType, apprev)[capName]; def != nil && ReplacesType(def, written) {
+			tmpl.ReplacedBy = DefinitionReference(def)
+		}
+	}
+	return tmpl, nil
+}
+
+// checkPinnedRevisionCopy refuses to render a pinned type "<name>@v<version>" from a copy of
+// another definition. The live lookup loads only a revision of <name>; an ApplicationRevision
+// recorded before it checked that may hold another definition's revision under the pin, such as
+// "foo-vault" under "foo@vault-v1". A crate type "<crate>/<line>/<name>@v<version>" names the
+// definition "<crate>-<line>-<name>". A recorded definition may replace the type written; that
+// is kept.
+func checkPinnedRevisionCopy(written, capName string, capType types.CapType, apprev *v1beta1.ApplicationRevision) error {
+	base, _, pinned := strings.Cut(written, "@")
+	if !pinned {
+		return nil
+	}
+	if form, crateName, apiVersion, shortName, err := parseTypeRef(base); err == nil && form == 3 {
+		base = naming.DefinitionName(crateName, apiVersion, shortName)
+	}
+	def := revisionDefinitions(capType, apprev)[capName]
+	if def == nil || def.GetName() == "" || def.GetName() == base || ReplacesType(def, written) {
+		return nil
+	}
+	return errors.Errorf("%s recorded in app revision %s is definition %q, not %q: a pinned type renders only a revision of the definition it names",
+		written, apprev.Name, def.GetName(), base)
+}
+
+// loadTemplateFromRevision loads the template of the definition apprev holds
+// under capName.
+func loadTemplateFromRevision(capName string, capType types.CapType, apprev *v1beta1.ApplicationRevision, mapper meta.RESTMapper) (*Template, error) {
 	switch capType {
-	case types.TypeComponentDefinition:
+	case types.TypeComponentDefinition, types.TypeWorkload:
 		cd, ok := apprev.Spec.ComponentDefinitions[capName]
 		if !ok {
 			wd, ok := apprev.Spec.WorkloadDefinitions[capName]
@@ -182,7 +282,7 @@ func LoadTemplateFromRevision(capName string, capType types.CapType, apprev *v1b
 			}
 			return tmpl, nil
 		}
-		tmpl, err := newTemplateOfCompDefinition(cd.DeepCopy())
+		tmpl, err := newTemplateOfCompDefinition(context.Background(), cd.DeepCopy(), revisionComponentFetcher(apprev))
 		if err != nil {
 			return nil, err
 		}
@@ -193,7 +293,7 @@ func LoadTemplateFromRevision(capName string, capType types.CapType, apprev *v1b
 		if !ok {
 			return nil, errors.Errorf("TraitDefinition [%s] not found in app revision %s", capName, apprev.Name)
 		}
-		tmpl, err := newTemplateOfTraitDefinition(td.DeepCopy())
+		tmpl, err := newTemplateOfTraitDefinition(context.Background(), td.DeepCopy(), revisionTraitFetcher(apprev))
 		if err != nil {
 			return nil, err
 		}
@@ -218,9 +318,78 @@ func LoadTemplateFromRevision(capName string, capType types.CapType, apprev *v1b
 			return nil, err
 		}
 		return tmpl, nil
+	case types.TypeSource:
+		s, ok := apprev.Spec.SourceDefinitions[capName]
+		if !ok {
+			return nil, errors.Errorf("SourceDefinition [%s] not found in app revision %s", capName, apprev.Name)
+		}
+		tmpl, err := newTemplateOfSourceDefinition(s.DeepCopy())
+		if err != nil {
+			return nil, err
+		}
+		return tmpl, nil
 	default:
 		return nil, fmt.Errorf("kind(%s) of %s not supported", capType, capName)
 	}
+}
+
+func resolveRevisionCapabilityName(capName string, capType types.CapType, apprev *v1beta1.ApplicationRevision) (string, error) {
+	capName = verifyRevisionName(capName, capType, apprev)
+	// The revision records what rendered: an unpinned type that a recorded
+	// definition replaces rendered that one, as it resolves on the cluster.
+	if key, ok, err := revisionReplacing(capName, capType, apprev); err != nil || ok {
+		return key, err
+	}
+	if revisionCapabilityExists(capName, capType, apprev) {
+		return capName, nil
+	}
+	form, crateName, apiVersion, shortName, err := parseTypeRef(capName)
+	if err != nil {
+		return "", err
+	}
+	if form == 3 {
+		resolved := naming.DefinitionName(crateName, apiVersion, shortName)
+		if revisionCapabilityExists(resolved, capType, apprev) {
+			return resolved, nil
+		}
+	}
+	return capName, nil
+}
+
+// revisionPolicyDefinition returns the policy definition an application
+// revision snapshotted for policyType, by its name or its crate reference.
+func revisionPolicyDefinition(apprev *v1beta1.ApplicationRevision, policyType string) (v1beta1.PolicyDefinition, bool) {
+	name, err := resolveRevisionCapabilityName(policyType, types.TypePolicy, apprev)
+	if err != nil {
+		return v1beta1.PolicyDefinition{}, false
+	}
+	def, ok := apprev.Spec.PolicyDefinitions[name]
+	return def, ok
+}
+
+func revisionCapabilityExists(capName string, capType types.CapType, apprev *v1beta1.ApplicationRevision) bool {
+	switch capType {
+	case types.TypeComponentDefinition, types.TypeWorkload:
+		if _, ok := apprev.Spec.ComponentDefinitions[capName]; ok {
+			return true
+		}
+		if _, ok := apprev.Spec.WorkloadDefinitions[capName]; ok {
+			return true
+		}
+	case types.TypeTrait:
+		_, ok := apprev.Spec.TraitDefinitions[capName]
+		return ok
+	case types.TypePolicy:
+		_, ok := apprev.Spec.PolicyDefinitions[capName]
+		return ok
+	case types.TypeWorkflowStep:
+		_, ok := apprev.Spec.WorkflowStepDefinitions[capName]
+		return ok
+	case types.TypeSource:
+		_, ok := apprev.Spec.SourceDefinitions[capName]
+		return ok
+	}
+	return false
 }
 
 // IsNotFoundInAppRevision check if the error is `not found in app revision`
@@ -228,7 +397,13 @@ func IsNotFoundInAppRevision(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "not found in app revision")
 }
 
+// verifyRevisionName returns the key a revision holds capName's definition
+// under: the reference itself when the revision recorded it, or the bare
+// definition name for a revision written before references were recorded.
 func verifyRevisionName(capName string, capType types.CapType, apprev *v1beta1.ApplicationRevision) string {
+	if revisionCapabilityExists(capName, capType, apprev) {
+		return capName
+	}
 	if strings.Contains(capName, "@") {
 		splitName := capName[0:strings.LastIndex(capName, "@")]
 		ok := false
@@ -236,12 +411,19 @@ func verifyRevisionName(capName string, capType types.CapType, apprev *v1beta1.A
 		switch capType {
 		case types.TypeComponentDefinition:
 			_, ok = apprev.Spec.ComponentDefinitions[splitName]
+			if !ok {
+				_, ok = apprev.Spec.WorkloadDefinitions[splitName]
+			}
+		case types.TypeWorkload:
+			_, ok = apprev.Spec.WorkloadDefinitions[splitName]
 		case types.TypeTrait:
 			_, ok = apprev.Spec.TraitDefinitions[splitName]
 		case types.TypePolicy:
 			_, ok = apprev.Spec.PolicyDefinitions[splitName]
 		case types.TypeWorkflowStep:
 			_, ok = apprev.Spec.WorkflowStepDefinitions[splitName]
+		case types.TypeSource:
+			_, ok = apprev.Spec.SourceDefinitions[splitName]
 		default:
 			return capName
 		}
@@ -267,7 +449,7 @@ func DryRunTemplateLoader(defs []*unstructured.Unstructured) TemplateLoaderFn {
 				if err := runtime.DefaultUnstructuredConverter.FromUnstructured(def.Object, compDef); err != nil {
 					return nil, errors.Wrap(err, "invalid component definition")
 				}
-				tmpl, err := newTemplateOfCompDefinition(compDef)
+				tmpl, err := newTemplateOfCompDefinition(ctx, compDef, localComponentFetcher(defs, r, compDef.Namespace, annotations))
 				if err != nil {
 					return nil, errors.WithMessagef(err, "cannot load template of component definition %q", capName)
 				}
@@ -279,9 +461,21 @@ func DryRunTemplateLoader(defs []*unstructured.Unstructured) TemplateLoaderFn {
 				if err := runtime.DefaultUnstructuredConverter.FromUnstructured(def.Object, traitDef); err != nil {
 					return nil, errors.Wrap(err, "invalid trait definition")
 				}
-				tmpl, err := newTemplateOfTraitDefinition(traitDef)
+				tmpl, err := newTemplateOfTraitDefinition(ctx, traitDef, localTraitFetcher(defs, r, traitDef.Namespace, annotations))
 				if err != nil {
 					return nil, errors.WithMessagef(err, "cannot load template of trait definition %q", capName)
+				}
+				return tmpl, nil
+			}
+			if def.GetKind() == v1beta1.PolicyDefinitionKind &&
+				capType == types.TypePolicy && def.GetName() == capName {
+				policyDef := &v1beta1.PolicyDefinition{}
+				if err := runtime.DefaultUnstructuredConverter.FromUnstructured(def.Object, policyDef); err != nil {
+					return nil, errors.Wrap(err, "invalid policy definition")
+				}
+				tmpl, err := newTemplateOfPolicyDefinition(policyDef)
+				if err != nil {
+					return nil, errors.WithMessagef(err, "cannot load template of policy definition %q", capName)
 				}
 				return tmpl, nil
 			}
@@ -296,7 +490,7 @@ func DryRunTemplateLoader(defs []*unstructured.Unstructured) TemplateLoaderFn {
 	}
 }
 
-func newTemplateOfCompDefinition(compDef *v1beta1.ComponentDefinition) (*Template, error) {
+func newTemplateOfCompDefinition(ctx context.Context, compDef *v1beta1.ComponentDefinition, fetch componentFetcher) (*Template, error) {
 	tmpl := &Template{
 		Reference:           compDef.Spec.Workload,
 		ComponentDefinition: compDef,
@@ -304,18 +498,24 @@ func newTemplateOfCompDefinition(compDef *v1beta1.ComponentDefinition) (*Templat
 	if err := loadSchematicToTemplate(tmpl, compDef.Spec.Status, compDef.Spec.Schematic, compDef.Spec.Extension); err != nil {
 		return nil, errors.WithMessage(err, "cannot load template")
 	}
+	if err := resolveComponentChain(ctx, tmpl, compDef, fetch); err != nil {
+		return nil, err
+	}
 	if compDef.Annotations["type"] == string(types.TerraformCategory) {
 		tmpl.CapabilityCategory = types.TerraformCategory
 	}
 	return tmpl, nil
 }
 
-func newTemplateOfTraitDefinition(traitDef *v1beta1.TraitDefinition) (*Template, error) {
+func newTemplateOfTraitDefinition(ctx context.Context, traitDef *v1beta1.TraitDefinition, fetch traitFetcher) (*Template, error) {
 	tmpl := &Template{
 		TraitDefinition: traitDef,
 	}
 	if err := loadSchematicToTemplate(tmpl, traitDef.Spec.Status, traitDef.Spec.Schematic, traitDef.Spec.Extension); err != nil {
 		return nil, errors.WithMessage(err, "cannot load template")
+	}
+	if err := resolveTraitChain(ctx, tmpl, traitDef, fetch); err != nil {
+		return nil, err
 	}
 	return tmpl, nil
 }
@@ -344,6 +544,16 @@ func newTemplateOfPolicyDefinition(def *v1beta1.PolicyDefinition) (*Template, er
 func newTemplateOfWorkflowStepDefinition(def *v1beta1.WorkflowStepDefinition) (*Template, error) {
 	tmpl := &Template{
 		WorkflowStepDefinition: def,
+	}
+	if err := loadSchematicToTemplate(tmpl, nil, def.Spec.Schematic, nil); err != nil {
+		return nil, errors.WithMessage(err, "cannot load template")
+	}
+	return tmpl, nil
+}
+
+func newTemplateOfSourceDefinition(def *v1beta1.SourceDefinition) (*Template, error) {
+	tmpl := &Template{
+		SourceDefinition: def,
 	}
 	if err := loadSchematicToTemplate(tmpl, nil, def.Spec.Schematic, nil); err != nil {
 		return nil, errors.WithMessage(err, "cannot load template")
@@ -431,5 +641,24 @@ func (t *Template) AsStatusRequest(parameter map[string]interface{}) *health.Sta
 		Custom:    customCUE,
 		Details:   detailsCUE,
 		Parameter: parameter,
+		Ancestors: upgradedAncestors(t.AncestorStatus, kind),
 	}
+}
+
+// upgradedAncestors puts what a definition inherits through the same CUE
+// compatibility pass as its own. A parent was written against whatever CUE
+// shipped when it was authored, and extending it must not mean inheriting a
+// syntax error.
+func upgradedAncestors(ancestors []health.Snippets, kind upgrade.DefinitionKind) []health.Snippets {
+	if len(ancestors) == 0 {
+		return nil
+	}
+	out := make([]health.Snippets, 0, len(ancestors))
+	for _, a := range ancestors {
+		h, _ := upgrade.EnsureCueVersionCompatibility(a.Health, "health", kind, upgrade.TemplateAreaHealth)
+		c, _ := upgrade.EnsureCueVersionCompatibility(a.Custom, "customStatus", kind, upgrade.TemplateAreaCustomStatus)
+		d, _ := upgrade.EnsureCueVersionCompatibility(a.Details, "statusDetails", kind, upgrade.TemplateAreaStatusDetail)
+		out = append(out, health.Snippets{Health: h, Custom: c, Details: d})
+	}
+	return out
 }
