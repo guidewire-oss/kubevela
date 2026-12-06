@@ -12,6 +12,8 @@ metadata:
 ---
 # The gateway's Secret namespace (--secret-namespace) is the release namespace. It reads the
 # cluster Secrets and the credential provider registration Secrets there through an informer.
+# It updates cluster Secrets of any name (the health subresource) and its own serving cert
+# Secret, which the chart creates empty, so it never needs create.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -22,14 +24,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["get", "list", "watch"]
-  {{- if include "kubevela.clusterGatewayRuntimeCerts" . }}
-  # Its serving cert. The chart creates the Secret empty, so the gateway never needs create.
-  - apiGroups: [""]
-    resources: ["secrets"]
-    resourceNames: ["{{ include "kubevela.fullname" . }}-cluster-gateway-tls-v2"]
-    verbs: ["get", "update"]
-  {{- end }}
+    verbs: ["get", "list", "watch", "update"]
   {{- if .Values.multicluster.clusterGateway.credentialProviders.enabled }}
   # A token of its own ServiceAccount, with an audience that names the provider it calls.
   - apiGroups: [""]

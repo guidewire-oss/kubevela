@@ -86,13 +86,10 @@ var _ = Describe("cluster-gateway", func() {
 		}
 	})
 
-	It("reads Secrets in its secret namespace and writes only its own serving cert there", func() {
+	It("reads and updates Secrets in its secret namespace, and may not create, patch or delete them", func() {
 		objs := objects("kubevela")
 		role := get(objs, "Role", ns, "kubevela-vela-core:cluster-gateway")
-		Expect(rules(role)).To(ConsistOf(
-			rule{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch"}},
-			rule{APIGroups: []string{""}, Resources: []string{"secrets"}, ResourceNames: []string{"kubevela-vela-core-cluster-gateway-tls-v2"}, Verbs: []string{"get", "update"}},
-		))
+		Expect(rules(role)).To(ConsistOf(rule{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch", "update"}}))
 		binding := get(objs, "RoleBinding", ns, "kubevela-vela-core:cluster-gateway")
 		Expect(roleRef(binding)).To(Equal("kubevela-vela-core:cluster-gateway"))
 		Expect(subjects(binding)).To(ConsistOf(subject{Kind: "ServiceAccount", Name: gatewaySA, Namespace: ns}))

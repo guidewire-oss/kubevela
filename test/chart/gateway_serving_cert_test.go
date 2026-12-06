@@ -31,7 +31,8 @@ const (
 	certManagerOn     = "multicluster.clusterGateway.secureTLS.certManager.enabled=true"
 )
 
-var readSecrets = rule{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch"}}
+// The health subresource updates cluster Secrets of any name, so update cannot be limited by name.
+var gatewaySecrets = rule{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch", "update"}}
 
 var _ = Describe("cluster-gateway serving cert", func() {
 	It("is managed by cluster-gateway itself by default, in a certificate directory on an emptyDir", func() {
@@ -51,12 +52,9 @@ var _ = Describe("cluster-gateway serving cert", func() {
 		}
 	})
 
-	It("may get and update only its own TLS Secret and its APIService, and may not create Secrets", func() {
+	It("may update Secrets in its namespace and its own APIService, and may not create Secrets", func() {
 		objs := objects("kubevela")
-		Expect(rulesFor(get(objs, "Role", ns, gatewayRole), "secrets")).To(ConsistOf(
-			readSecrets,
-			rule{APIGroups: []string{""}, Resources: []string{"secrets"}, ResourceNames: []string{gatewayTLSSecret}, Verbs: []string{"get", "update"}},
-		))
+		Expect(rulesFor(get(objs, "Role", ns, gatewayRole), "secrets")).To(ConsistOf(gatewaySecrets))
 		Expect(rulesFor(get(objs, "ClusterRole", "", gatewayRole), "apiservices")).To(ConsistOf(
 			rule{APIGroups: []string{"apiregistration.k8s.io"}, Resources: []string{"apiservices"}, ResourceNames: []string{gatewayAPIService}, Verbs: []string{"get", "update"}},
 		))
@@ -76,7 +74,7 @@ var _ = Describe("cluster-gateway serving cert", func() {
 		Expect(hasArgPrefix(args, "--cluster-gateway-cert-dir")).To(BeFalse(), "%v", args)
 		Expect(args).To(ContainElement("--tls-cert-file=/etc/k8s-cluster-gateway-certs/tls.crt"))
 		Expect(find(objs, "Secret", ns, gatewayTLSSecret)).To(BeNil())
-		Expect(rulesFor(get(objs, "Role", ns, gatewayRole), "secrets")).To(ConsistOf(readSecrets))
+		Expect(rulesFor(get(objs, "Role", ns, gatewayRole), "secrets")).To(ConsistOf(gatewaySecrets))
 		Expect(rulesFor(get(objs, "ClusterRole", "", gatewayRole), "apiservices")).To(BeEmpty())
 	})
 
@@ -86,7 +84,39 @@ var _ = Describe("cluster-gateway serving cert", func() {
 		Expect(hasArgPrefix(spec.Containers[0].Args, "--cluster-gateway-tls-secret")).To(BeFalse())
 		Expect(hasArgPrefix(spec.Containers[0].Args, "--cluster-gateway-cert-dir")).To(BeFalse())
 		Expect(find(objs, "Secret", ns, gatewayTLSSecret)).To(BeNil())
-		Expect(rulesFor(get(objs, "Role", ns, gatewayRole), "secrets")).To(ConsistOf(readSecrets))
+		Expect(rulesFor(get(objs, "Role", ns, gatewayRole), "secrets")).To(ConsistOf(gatewaySecrets))
 		Expect(rulesFor(get(objs, "ClusterRole", "", gatewayRole), "apiservices")).To(BeEmpty())
+	})
+	It("renders the APIService without a caBundle and without skipping TLS verification", func() {
+		svc := get(objects("kubevela"), "APIService", "", gatewayAPIService)
+		Expect(svc["spec"]).To(HaveKeyWithValue("insecureSkipTLSVerify", false))
+		Expect(svc["spec"]).NotTo(HaveKey("caBundle"))
+	})
+
+	It("is Ready only once it serves /readyz over HTTPS", func() {
+		for _, sets := range [][]string{nil, {certManagerOn}} {
+			var d struct {
+				Spec struct {
+					Template struct {
+						Spec struct {
+							Containers []struct {
+								ReadinessProbe struct {
+									HTTPGet struct {
+										Path   string      `json:"path"`
+										Port   interface{} `json:"port"`
+										Scheme string      `json:"scheme"`
+									} `json:"httpGet"`
+								} `json:"readinessProbe"`
+							} `json:"containers"`
+						} `json:"spec"`
+					} `json:"template"`
+				} `json:"spec"`
+			}
+			convert(get(objects("kubevela", sets...), "Deployment", ns, gatewayDeploy), &d)
+			probe := d.Spec.Template.Spec.Containers[0].ReadinessProbe.HTTPGet
+			Expect(probe.Path).To(Equal("/readyz"), "%v", sets)
+			Expect(probe.Scheme).To(Equal("HTTPS"), "%v", sets)
+			Expect(probe.Port).To(BeNumerically("==", 9443), "%v", sets)
+		}
 	})
 })
