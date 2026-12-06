@@ -149,6 +149,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 // failure keep the last known good clusterInfo instead of blanking it.
 func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeCluster) (ctrl.Result, error) {
 	status := sc.Status.DeepCopy()
+	forgetClusterIDOnSpecChange(sc, status)
 	status.ObservedGeneration = sc.Generation
 
 	// Re-check Phase 1 admission rules even when the validating webhook is Ignore
@@ -313,29 +314,7 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 	// into the same histogram makes a quantile meaningless.
 	observeProbeLatency(sc, latency)
 
-	info, discoverErr := r.discoverSpoke(ctx, sc, materialized, latency)
-	if discoverErr != nil {
-		// Inventory is not connectivity: a spoke that answers /apis but refuses a node
-		// list is still connected, so this never fails the pass.
-		setCondition(status, v1beta1.SpokeClusterConditionInfoSynced, metav1.ConditionFalse, reasonDiscoveryFailed, discoverErr.Error())
-		// Discovery runs authenticated API reads. A 401 here means the credential was
-		// rejected after the probe succeeded (or the probe path was somehow still
-		// anonymous). Drop the cache so the next pass re-reads the source; leave 403
-		// alone, because a re-read cannot fix missing get/list RBAC on nodes or version.
-		if apierrors.IsUnauthorized(discoverErr) {
-			r.credentials.Invalidate(client.ObjectKeyFromObject(sc))
-		}
-	} else {
-		// Stamped only here, on success. A skipped pass (probe failed) or a failed discovery
-		// leaves the previous value in place, so the gap between this and now is exactly how
-		// stale the reported inventory is.
-		syncedAt := metav1.Now()
-		info.LastSyncedTime = &syncedAt
-		setCondition(status, v1beta1.SpokeClusterConditionInfoSynced, metav1.ConditionTrue, reasonDiscoveryOK,
-			"cluster inventory refreshed")
-		status.ClusterInfo = info
-		observeInventory(sc, info)
-	}
+	r.syncInventory(ctx, sc, status, materialized, latency)
 
 	return r.finish(ctx, sc, status, nextRequeue(sc, materialized), nil)
 }
@@ -419,20 +398,9 @@ func (r *Reconciler) reconcileProviderConnect(ctx context.Context, sc *v1beta1.S
 	status.Connection = v1beta1.ConnectionStateConnected
 	observeProbeLatency(sc, latency)
 
-	// nil Materialized: the endpoint and the region are not known in this process.
-	// discover takes the endpoint from the ClusterGateway object and the region from the
-	// node labels instead.
-	info, discoverErr := r.discoverSpoke(ctx, sc, nil, latency)
-	if discoverErr != nil {
-		setCondition(status, v1beta1.SpokeClusterConditionInfoSynced, metav1.ConditionFalse, reasonDiscoveryFailed, discoverErr.Error())
-	} else {
-		syncedAt := metav1.Now()
-		info.LastSyncedTime = &syncedAt
-		setCondition(status, v1beta1.SpokeClusterConditionInfoSynced, metav1.ConditionTrue, reasonDiscoveryOK,
-			"cluster inventory refreshed")
-		status.ClusterInfo = info
-		observeInventory(sc, info)
-	}
+	// nil Materialized: the endpoint is not known in this process. discover takes it from
+	// the ClusterGateway object instead.
+	r.syncInventory(ctx, sc, status, nil, latency)
 
 	return r.finish(ctx, sc, status, probeInterval(sc), nil)
 }
@@ -525,8 +493,9 @@ func (r *Reconciler) updateStatus(ctx context.Context, sc *v1beta1.SpokeCluster,
 }
 
 // statusNeedsWrite reports whether next differs from prev in any operator-facing
-// field. latencyMillis and lastSyncedTime still move on every healthy pass and
-// are stripped from the compare so they do not force a write alone. lastProbeTime
+// field. latencyMillis still moves on every healthy pass and is stripped from the
+// compare so it does not force a write alone. lastSyncedTime moves once per
+// inventory interval and is written, because it is what spaces inventory reads. lastProbeTime
 // is written on the first probe and then at most once per probeHeartbeatInterval
 // while Connected stays True, so LAST PROBE stays recent without ~2 etcd writes
 // per spoke per interval. Connection flips always write. Repeated probe failures
@@ -560,7 +529,6 @@ func statusForCompare(in v1beta1.SpokeClusterStatus) *v1beta1.SpokeClusterStatus
 	out := in.DeepCopy()
 	out.LastProbeTime = nil
 	if out.ClusterInfo != nil {
-		out.ClusterInfo.LastSyncedTime = nil
 		out.ClusterInfo.LatencyMillis = 0
 	}
 	return out
@@ -678,9 +646,9 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 //
 // This runs in the separate vela-cluster-core manager (cmd/cluster-core), never in
 // vela-core; see the note on pkg/controller/core.oam.dev/v1beta1.Setup.
-// credentialCacheTTL is passed separately from args rather than added to oamctrl.Args,
-// which is shared with the vela-core controllers that have no credential cache.
-func Setup(mgr ctrl.Manager, args oamctrl.Args, credentialCacheTTL time.Duration) error {
+// credentialCacheTTL and inventoryInterval are passed separately from args rather than added
+// to oamctrl.Args, which is shared with the vela-core controllers that have neither.
+func Setup(mgr ctrl.Manager, args oamctrl.Args, credentialCacheTTL, inventoryInterval time.Duration) error {
 	if !utilfeature.DefaultMutableFeatureGate.Enabled(features.EnableClusterInfrastructure) {
 		klog.InfoS("SpokeCluster controller disabled because its feature gate is off",
 			"gate", features.EnableClusterInfrastructure)
@@ -720,6 +688,7 @@ func Setup(mgr ctrl.Manager, args oamctrl.Args, credentialCacheTTL time.Duration
 		Config:               mgr.GetConfig(),
 		Providers:            credential.DefaultRegistry(),
 		concurrentReconciles: args.ConcurrentReconciles,
+		inventoryInterval:    inventoryInterval,
 		// Background rather than a manager context: the cache's sweeper goroutine should
 		// live exactly as long as the process, and Setup runs before the manager exposes
 		// a context of its own. A non-positive TTL yields a nil cache, which disables

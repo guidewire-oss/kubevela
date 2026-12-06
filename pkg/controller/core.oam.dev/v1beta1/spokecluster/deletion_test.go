@@ -166,7 +166,7 @@ var _ = It("ReconcileDeleteForgetsMetrics", func() {
 			r := newTestReconciler(t, objects...)
 
 			observeConnection(sc, &v1beta1.SpokeClusterStatus{Connection: v1beta1.ConnectionStateConnected})
-			observeInventory(sc, &v1beta1.SpokeClusterInfo{NodeCount: 2})
+			observeInventory(sc, &v1beta1.SpokeClusterInfo{Nodes: &v1beta1.SpokeNodesInfo{Total: 2}})
 			Expect(testutil.CollectAndCount(spokeConnected)).To(Equal(1))
 
 			if _, err := r.reconcileDelete(context.Background(), sc); err != nil {

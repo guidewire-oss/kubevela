@@ -108,7 +108,7 @@ func connectableSpoke(name string) *v1beta1.SpokeCluster {
 }
 
 // connectedReconciler wires a spoke that materializes, registers, probes and discovers
-// cleanly. The probe and discovery seams keep the test off any live spoke or rest.Config.
+// cleanly, with the default inventory interval. The probe and discovery seams keep the test off any live spoke or rest.Config.
 func connectedReconciler(t GinkgoTInterface, sc *v1beta1.SpokeCluster) *Reconciler {
 	t.Helper()
 	r := newTestReconciler(t, sc)
@@ -116,8 +116,10 @@ func connectedReconciler(t GinkgoTInterface, sc *v1beta1.SpokeCluster) *Reconcil
 	r.probeFn = func(_ context.Context, _ *v1beta1.SpokeCluster) (time.Duration, error) {
 		return 7 * time.Millisecond, nil
 	}
+	r.inventoryInterval = 5 * time.Minute
 	r.discoverFn = func(_ context.Context, _ *v1beta1.SpokeCluster, _ *credential.Materialized, latency time.Duration) (*v1beta1.SpokeClusterInfo, error) {
 		return &v1beta1.SpokeClusterInfo{
+			ClusterID:         testClusterID,
 			KubernetesVersion: "v1.31.5+k3s1",
 			LatencyMillis:     latency.Milliseconds(),
 		}, nil
@@ -479,7 +481,7 @@ var _ = It("ReconcileRegisterFailure", func() {
 var _ = It("ReconcileDiscoveryFailurePreservesClusterInfo", func() {
 	t := GinkgoT()
 	sc := connectableSpoke("spoke-stale-info")
-	sc.Status.ClusterInfo = &v1beta1.SpokeClusterInfo{KubernetesVersion: "v1.30.0", NodeCount: 3}
+	sc.Status.ClusterInfo = &v1beta1.SpokeClusterInfo{KubernetesVersion: "v1.30.0", Nodes: &v1beta1.SpokeNodesInfo{Total: 3}}
 	r := connectedReconciler(t, sc)
 	r.discoverFn = func(_ context.Context, _ *v1beta1.SpokeCluster, _ *credential.Materialized, _ time.Duration) (*v1beta1.SpokeClusterInfo, error) {
 		return nil, errors.New("nodes is forbidden")
@@ -495,7 +497,7 @@ var _ = It("ReconcileDiscoveryFailurePreservesClusterInfo", func() {
 	if latest.Status.ClusterInfo == nil {
 		t.Fatal("status.clusterInfo was cleared by a discovery failure, want the previous value preserved")
 	}
-	if latest.Status.ClusterInfo.KubernetesVersion != "v1.30.0" || latest.Status.ClusterInfo.NodeCount != 3 {
+	if latest.Status.ClusterInfo.KubernetesVersion != "v1.30.0" || latest.Status.ClusterInfo.Nodes.Total != 3 {
 		t.Errorf("status.clusterInfo = %+v, want the previous value preserved", latest.Status.ClusterInfo)
 	}
 })
@@ -892,7 +894,7 @@ var _ = It("StatusNeedsWriteIgnoresHeartbeatFields", func() {
 		LastProbeTime:      &metav1.Time{Time: time.Unix(100, 0)},
 		ClusterInfo: &v1beta1.SpokeClusterInfo{
 			KubernetesVersion: "v1.31.5+k3s1",
-			NodeCount:         1,
+			Nodes:             &v1beta1.SpokeNodesInfo{Total: 1},
 			LatencyMillis:     4,
 			LastSyncedTime:    &metav1.Time{Time: time.Unix(100, 0)},
 		},
@@ -900,9 +902,16 @@ var _ = It("StatusNeedsWriteIgnoresHeartbeatFields", func() {
 	heartbeat := base.DeepCopy()
 	heartbeat.LastProbeTime = &metav1.Time{Time: time.Unix(130, 0)}
 	heartbeat.ClusterInfo.LatencyMillis = 9
-	heartbeat.ClusterInfo.LastSyncedTime = &metav1.Time{Time: time.Unix(130, 0)}
 	if statusNeedsWrite(base, *heartbeat) {
 		t.Fatal("sub-heartbeat status change should not write")
+	}
+
+	// lastSyncedTime spaces the inventory reads, so an inventory pass is written even when
+	// the inventory itself did not change.
+	inventoryPass := base.DeepCopy()
+	inventoryPass.ClusterInfo.LastSyncedTime = &metav1.Time{Time: time.Unix(400, 0)}
+	if !statusNeedsWrite(base, *inventoryPass) {
+		t.Fatal("an inventory pass must write lastSyncedTime")
 	}
 
 	staleProbe := base.DeepCopy()

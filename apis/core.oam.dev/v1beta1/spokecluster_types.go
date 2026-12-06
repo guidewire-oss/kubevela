@@ -346,8 +346,15 @@ type SpokeClusterHealth struct {
 	LastPulledAt *metav1.Time `json:"lastPulledAt,omitempty"`
 }
 
-// SpokeClusterInfo is the discovered inventory of a managed cluster.
+// SpokeClusterInfo is the discovered inventory of a managed cluster. Every field
+// except apiServerEndpoint is read from the spoke API server through the
+// cluster-gateway proxy.
 type SpokeClusterInfo struct {
+	// ClusterID is the UID of the spoke's kube-system namespace. A change for the
+	// same SpokeCluster means the endpoint now reaches a different cluster.
+	// +optional
+	ClusterID string `json:"clusterID,omitempty"`
+
 	// KubernetesVersion is the spoke API server version.
 	// +optional
 	KubernetesVersion string `json:"kubernetesVersion,omitempty"`
@@ -360,17 +367,21 @@ type SpokeClusterInfo struct {
 	// +optional
 	Region string `json:"region,omitempty"`
 
-	// NodeCount is the number of nodes in the spoke.
+	// Nodes summarizes the spoke's nodes.
 	// +optional
-	NodeCount int `json:"nodeCount,omitempty"`
+	Nodes *SpokeNodesInfo `json:"nodes,omitempty"`
 
-	// TotalCPU is the aggregate allocatable CPU across nodes.
+	// CPU is the spoke's CPU, summed over its nodes.
 	// +optional
-	TotalCPU string `json:"totalCPU,omitempty"`
+	CPU *SpokeResourceInfo `json:"cpu,omitempty"`
 
-	// TotalMemory is the aggregate allocatable memory across nodes.
+	// Memory is the spoke's memory, summed over its nodes.
 	// +optional
-	TotalMemory string `json:"totalMemory,omitempty"`
+	Memory *SpokeResourceInfo `json:"memory,omitempty"`
+
+	// Pods counts the spoke's running pods and pod slots.
+	// +optional
+	Pods *SpokePodsInfo `json:"pods,omitempty"`
 
 	// APIServerEndpoint is the spoke API server endpoint.
 	// +optional
@@ -391,19 +402,77 @@ type SpokeClusterInfo struct {
 	LastSyncedTime *metav1.Time `json:"lastSyncedTime,omitempty"`
 }
 
+// SpokeNodesInfo summarizes the nodes of a spoke. The maps count nodes per value.
+type SpokeNodesInfo struct {
+	// Total is the number of nodes.
+	Total int `json:"total"`
+
+	// Ready is the number of nodes whose Ready condition is True.
+	Ready int `json:"ready"`
+
+	// ByZone counts nodes per topology.kubernetes.io/zone label. Nodes without
+	// the label are not counted.
+	// +optional
+	ByZone map[string]int `json:"byZone,omitempty"`
+
+	// ByOSArch counts nodes per operating system and architecture, as os/arch.
+	// +optional
+	ByOSArch map[string]int `json:"byOSArch,omitempty"`
+
+	// KubeletVersions counts nodes per kubelet version.
+	// +optional
+	KubeletVersions map[string]int `json:"kubeletVersions,omitempty"`
+
+	// ContainerRuntimes counts nodes per container runtime version.
+	// +optional
+	ContainerRuntimes map[string]int `json:"containerRuntimes,omitempty"`
+}
+
+// SpokeResourceInfo is one resource summed over a spoke's nodes.
+type SpokeResourceInfo struct {
+	// Capacity is the sum of the nodes' status.capacity.
+	// +optional
+	Capacity string `json:"capacity,omitempty"`
+
+	// Allocatable is the sum of the nodes' status.allocatable.
+	// +optional
+	Allocatable string `json:"allocatable,omitempty"`
+
+	// Usage is the sum of the nodes' usage from metrics.k8s.io. Empty when the
+	// metrics API is not available on the spoke.
+	// +optional
+	Usage string `json:"usage,omitempty"`
+
+	// UsagePercent is usage divided by allocatable, in percent, rounded down.
+	// +optional
+	UsagePercent *int `json:"usagePercent,omitempty"`
+}
+
+// SpokePodsInfo counts pods on a spoke.
+type SpokePodsInfo struct {
+	// Running is the number of pods in phase Running.
+	Running int `json:"running"`
+
+	// Allocatable is the sum of the nodes' allocatable pod slots.
+	Allocatable int `json:"allocatable"`
+}
+
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:categories={oam},shortName=spc
 // +kubebuilder:printcolumn:name="MODE",type=string,JSONPath=`.spec.mode`
 // +kubebuilder:printcolumn:name="VERSION",type=string,JSONPath=`.status.clusterInfo.kubernetesVersion`
-// +kubebuilder:printcolumn:name="NODES",type=integer,JSONPath=`.status.clusterInfo.nodeCount`
+// +kubebuilder:printcolumn:name="READY",type=integer,JSONPath=`.status.clusterInfo.nodes.ready`
+// +kubebuilder:printcolumn:name="NODES",type=integer,JSONPath=`.status.clusterInfo.nodes.total`
+// +kubebuilder:printcolumn:name="CPU%",type=integer,JSONPath=`.status.clusterInfo.cpu.usagePercent`
+// +kubebuilder:printcolumn:name="MEM%",type=integer,JSONPath=`.status.clusterInfo.memory.usagePercent`
 // +kubebuilder:printcolumn:name="PLATFORM",type=string,JSONPath=`.status.clusterInfo.platform`
 // +kubebuilder:printcolumn:name="STATUS",type=string,JSONPath=`.status.connection`
 // +kubebuilder:printcolumn:name="AGE",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:printcolumn:name="REGION",type=string,JSONPath=`.status.clusterInfo.region`,priority=1
 // +kubebuilder:printcolumn:name="ENDPOINT",type=string,JSONPath=`.status.clusterInfo.apiServerEndpoint`,priority=1
-// +kubebuilder:printcolumn:name="CPU",type=string,JSONPath=`.status.clusterInfo.totalCPU`,priority=1
-// +kubebuilder:printcolumn:name="MEMORY",type=string,JSONPath=`.status.clusterInfo.totalMemory`,priority=1
+// +kubebuilder:printcolumn:name="CPU",type=string,JSONPath=`.status.clusterInfo.cpu.allocatable`,priority=1
+// +kubebuilder:printcolumn:name="MEMORY",type=string,JSONPath=`.status.clusterInfo.memory.allocatable`,priority=1
 // +kubebuilder:printcolumn:name="LATENCY",type=integer,JSONPath=`.status.clusterInfo.latencyMillis`,priority=1
 // +kubebuilder:printcolumn:name="SYNCED",type=date,JSONPath=`.status.clusterInfo.lastSyncedTime`,priority=1
 // +kubebuilder:printcolumn:name="AUTH",type=string,JSONPath=`.spec.credential.type`,priority=1

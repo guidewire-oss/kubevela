@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -33,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -205,8 +207,13 @@ var _ = Describe("vela cluster spokes list", func() {
 	newPopulated := func() *v1beta1.SpokeCluster {
 		sc := newSpokeCluster("beta", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
 		sc.Status = v1beta1.SpokeClusterStatus{
-			Connection:  v1beta1.ConnectionStateConnected,
-			ClusterInfo: &v1beta1.SpokeClusterInfo{KubernetesVersion: "v1.29.0", Platform: "eks", NodeCount: 3},
+			Connection: v1beta1.ConnectionStateConnected,
+			ClusterInfo: &v1beta1.SpokeClusterInfo{
+				KubernetesVersion: "v1.29.0", Platform: "eks",
+				Nodes:  &v1beta1.SpokeNodesInfo{Total: 3, Ready: 2},
+				CPU:    &v1beta1.SpokeResourceInfo{Allocatable: "5790m", UsagePercent: ptr.To(7)},
+				Memory: &v1beta1.SpokeResourceInfo{Allocatable: "21Gi", UsagePercent: ptr.To(15)},
+			},
 		}
 		return sc
 	}
@@ -218,9 +225,9 @@ var _ = Describe("vela cluster spokes list", func() {
 		Expect(runSpokeClusterList(ctx, fakeClientWith(newPopulated(), unpopulated), "", true, &buf, "table")).To(Succeed())
 		out := buf.String()
 
-		for _, header := range []string{"NAME", "NAMESPACE", "MODE", "AUTH", "VERSION", "NODES", "PLATFORM", "STATUS"} {
-			Expect(out).To(ContainSubstring(header))
-		}
+		Expect(strings.Fields(strings.SplitN(out, "\n", 2)[0])).To(Equal([]string{
+			"NAME", "NAMESPACE", "MODE", "AUTH", "VERSION", "READY", "NODES", "CPU%", "MEM%", "PLATFORM", "STATUS"}))
+		Expect(out).To(MatchRegexp(`beta\s+vela-system\s+connect\s+\S+\s+v1\.29\.0\s+2\s+3\s+7\s+15\s+eks\s+Connected`))
 		Expect(out).To(ContainSubstring("v1.29.0"))
 		Expect(out).To(ContainSubstring("eks"))
 		Expect(out).To(ContainSubstring("Connected"))
@@ -230,14 +237,22 @@ var _ = Describe("vela cluster spokes list", func() {
 		Expect(bytes.Index(buf.Bytes(), []byte("alpha"))).To(BeNumerically("<", bytes.Index(buf.Bytes(), []byte("beta"))))
 	})
 
-	It("renders a zero node count as dash, not 0", func() {
-		zeroNodes := newSpokeCluster("zero", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
-		zeroNodes.Status = v1beta1.SpokeClusterStatus{
-			ClusterInfo: &v1beta1.SpokeClusterInfo{KubernetesVersion: "v1.30.0", NodeCount: 0},
+	It("renders node counts and usage as dash until they are discovered, and a discovered zero as 0", func() {
+		undiscovered := newSpokeCluster("undiscovered", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
+		undiscovered.Status = v1beta1.SpokeClusterStatus{
+			ClusterInfo: &v1beta1.SpokeClusterInfo{KubernetesVersion: "v1.30.0"},
 		}
 		var buf bytes.Buffer
-		Expect(runSpokeClusterList(ctx, fakeClientWith(zeroNodes), "vela-system", false, &buf, "table")).To(Succeed())
+		Expect(runSpokeClusterList(ctx, fakeClientWith(undiscovered), "vela-system", false, &buf, "table")).To(Succeed())
 		Expect(buf.String()).ToNot(ContainSubstring(" 0 "))
+
+		noneReady := newSpokeCluster("none-ready", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
+		noneReady.Status = v1beta1.SpokeClusterStatus{
+			ClusterInfo: &v1beta1.SpokeClusterInfo{KubernetesVersion: "v1.30.0", Nodes: &v1beta1.SpokeNodesInfo{Total: 2}},
+		}
+		buf.Reset()
+		Expect(runSpokeClusterList(ctx, fakeClientWith(noneReady), "vela-system", false, &buf, "table")).To(Succeed())
+		Expect(buf.String()).To(MatchRegexp(`v1\.30\.0\s+0\s+2\s+-\s+-`))
 	})
 
 	It("restricts results when a namespace is given", func() {
@@ -325,8 +340,19 @@ var _ = Describe("vela cluster spokes show", func() {
 	It("prints the Cluster Info block only when clusterInfo is populated", func() {
 		withInfo := newSpokeCluster("withinfo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
 		withInfo.Status.ClusterInfo = &v1beta1.SpokeClusterInfo{
+			ClusterID:         "4f6c0d1e",
 			KubernetesVersion: "v1.29.0", Platform: "eks", Region: "us-west-2",
-			NodeCount: 5, TotalCPU: "16", TotalMemory: "64Gi", APIServerEndpoint: "https://api.example",
+			Nodes: &v1beta1.SpokeNodesInfo{
+				Total: 5, Ready: 4,
+				ByZone:            map[string]int{"us-west-2b": 2, "us-west-2a": 3},
+				ByOSArch:          map[string]int{"linux/amd64": 5},
+				KubeletVersions:   map[string]int{"v1.29.0": 5},
+				ContainerRuntimes: map[string]int{"containerd://2.1.4": 5},
+			},
+			CPU:               &v1beta1.SpokeResourceInfo{Capacity: "16", Allocatable: "15800m", Usage: "1200m", UsagePercent: ptr.To(7)},
+			Memory:            &v1beta1.SpokeResourceInfo{Capacity: "64Gi", Allocatable: "60Gi"},
+			Pods:              &v1beta1.SpokePodsInfo{Running: 41, Allocatable: 550},
+			APIServerEndpoint: "https://api.example",
 		}
 		var withBuf bytes.Buffer
 		Expect(runSpokeClusterShow(ctx, fakeClientWith(withInfo), "vela-system", "withinfo", &withBuf, "table")).To(Succeed())
@@ -334,8 +360,16 @@ var _ = Describe("vela cluster spokes show", func() {
 		Expect(out).To(ContainSubstring("Cluster Info"))
 		Expect(out).To(ContainSubstring("v1.29.0"))
 		Expect(out).To(ContainSubstring("us-west-2"))
-		Expect(out).To(ContainSubstring("64Gi"))
 		Expect(out).To(ContainSubstring("https://api.example"))
+		Expect(out).To(ContainSubstring("Cluster ID:         4f6c0d1e"))
+		Expect(out).To(ContainSubstring("Nodes:              4/5 ready"))
+		Expect(out).To(ContainSubstring("Zones:              us-west-2a=3, us-west-2b=2"))
+		Expect(out).To(ContainSubstring("OS/Arch:            linux/amd64=5"))
+		Expect(out).To(ContainSubstring("Kubelet:            v1.29.0=5"))
+		Expect(out).To(ContainSubstring("Runtime:            containerd://2.1.4=5"))
+		Expect(out).To(ContainSubstring("CPU:                15800m allocatable of 16, usage 1200m (7%)"))
+		Expect(out).To(ContainSubstring("Memory:             60Gi allocatable of 64Gi, usage -"))
+		Expect(out).To(ContainSubstring("Pods:               41 running, 550 allocatable"))
 
 		noInfo := newSpokeCluster("noinfo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
 		var noBuf bytes.Buffer
@@ -412,7 +446,11 @@ var _ = Describe("vela cluster spokes output formats", func() {
 		var cli client.Client
 		BeforeEach(func() {
 			a := newSpokeCluster("alpha", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
-			a.Status.ClusterInfo = &v1beta1.SpokeClusterInfo{Region: "us-west-2", APIServerEndpoint: "https://a", TotalCPU: "8", TotalMemory: "32Gi", LatencyMillis: 12}
+			a.Status.ClusterInfo = &v1beta1.SpokeClusterInfo{
+				Region: "us-west-2", APIServerEndpoint: "https://a", LatencyMillis: 12,
+				CPU:    &v1beta1.SpokeResourceInfo{Allocatable: "7900m"},
+				Memory: &v1beta1.SpokeResourceInfo{Allocatable: "30Gi"},
+			}
 			b := newSpokeCluster("beta", "default", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeKubeconfig)
 			cli = fakeClientWith(a, b)
 		})
@@ -439,6 +477,7 @@ var _ = Describe("vela cluster spokes output formats", func() {
 				Expect(buf.String()).To(ContainSubstring(header))
 			}
 			Expect(buf.String()).To(ContainSubstring("us-west-2"))
+			Expect(buf.String()).To(MatchRegexp(`https://a\s+7900m\s+30Gi\s+12ms`))
 		})
 
 		It("name prints spokecluster/<name> per row without a header", func() {

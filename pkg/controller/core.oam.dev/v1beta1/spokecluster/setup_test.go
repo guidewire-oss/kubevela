@@ -18,6 +18,7 @@ package spokecluster
 
 import (
 	"net/http"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -40,7 +41,7 @@ var _ = Describe("Setup", func() {
 		featuregatetesting.SetFeatureGateDuringTest(GinkgoT(), utilfeature.DefaultFeatureGate,
 			features.EnableClusterInfrastructure, false)
 		// A nil manager panics on first use, so success proves Setup touched nothing.
-		Expect(Setup(nil, oamctrl.Args{}, DefaultCredentialCacheTTL)).To(Succeed())
+		Expect(Setup(nil, oamctrl.Args{}, DefaultCredentialCacheTTL, 5*time.Minute)).To(Succeed())
 	})
 
 	It("registers the controller when EnableClusterInfrastructure is on", func() {
@@ -60,10 +61,10 @@ var _ = Describe("Setup", func() {
 			},
 		})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(Setup(mgr, oamctrl.Args{ConcurrentReconciles: 1}, DefaultCredentialCacheTTL)).To(Succeed())
+		Expect(Setup(mgr, oamctrl.Args{ConcurrentReconciles: 1}, DefaultCredentialCacheTTL, 5*time.Minute)).To(Succeed())
 		// The manager refuses to register the same field index twice, which shows
 		// the first call registered with it.
-		Expect(Setup(mgr, oamctrl.Args{ConcurrentReconciles: 1}, DefaultCredentialCacheTTL)).
+		Expect(Setup(mgr, oamctrl.Args{ConcurrentReconciles: 1}, DefaultCredentialCacheTTL, 5*time.Minute)).
 			To(MatchError(ContainSubstring("indexer conflict")))
 	})
 })

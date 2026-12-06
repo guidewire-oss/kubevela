@@ -82,23 +82,55 @@ var _ = It("SpokeClusterCRD PrinterColumns", func() {
 	}
 	r.NotNil(version)
 
-	defaultCols := map[string]bool{}
+	var defaultCols []string
 	wideCols := map[string]bool{}
+	paths := map[string]string{}
 	for _, c := range version.AdditionalPrinterColumns {
+		paths[c.Name] = c.JSONPath
 		if c.Priority == 0 {
-			defaultCols[c.Name] = true
+			defaultCols = append(defaultCols, c.Name)
 		} else {
 			wideCols[c.Name] = true
 		}
 	}
 
-	// NAME and AGE: NAME is implicit; AGE is an explicit column here.
-	for _, name := range []string{"MODE", "VERSION", "NODES", "PLATFORM", "STATUS", "AGE"} {
-		r.Truef(defaultCols[name], "expected default column %q", name)
-	}
+	// NAME is implicit; AGE is an explicit column here.
+	r.Equal([]string{"MODE", "VERSION", "READY", "NODES", "CPU%", "MEM%", "PLATFORM", "STATUS", "AGE"}, defaultCols)
 	for _, name := range []string{"REGION", "ENDPOINT", "CPU", "MEMORY", "LATENCY", "AUTH", "LAST PROBE"} {
 		r.Truef(wideCols[name], "expected wide (priority>0) column %q", name)
 	}
+	r.Equal(".status.clusterInfo.nodes.ready", paths["READY"])
+	r.Equal(".status.clusterInfo.nodes.total", paths["NODES"])
+	r.Equal(".status.clusterInfo.cpu.usagePercent", paths["CPU%"])
+	r.Equal(".status.clusterInfo.memory.usagePercent", paths["MEM%"])
+	r.Equal(".status.clusterInfo.cpu.allocatable", paths["CPU"])
+	r.Equal(".status.clusterInfo.memory.allocatable", paths["MEMORY"])
+})
+
+// The inventory is read from the spoke: cluster ID, nodes, CPU, memory and pods.
+// totalCPU and totalMemory are gone.
+var _ = It("SpokeClusterCRD ClusterInfo", func() {
+	t := GinkgoT()
+	r := require.New(t)
+	info := v1beta1Schema(t, loadSpokeClusterCRD(t)).Properties["status"].Properties["clusterInfo"]
+
+	for _, field := range []string{"clusterID", "nodes", "cpu", "memory", "pods", "apiServerEndpoint", "lastSyncedTime"} {
+		r.Containsf(info.Properties, field, "clusterInfo.%s", field)
+	}
+	for _, field := range []string{"nodeCount", "totalCPU", "totalMemory"} {
+		r.NotContainsf(info.Properties, field, "clusterInfo.%s must be removed", field)
+	}
+	nodes := info.Properties["nodes"]
+	for _, field := range []string{"total", "ready", "byZone", "byOSArch", "kubeletVersions", "containerRuntimes"} {
+		r.Containsf(nodes.Properties, field, "clusterInfo.nodes.%s", field)
+	}
+	for _, res := range []string{"cpu", "memory"} {
+		for _, field := range []string{"capacity", "allocatable", "usage", "usagePercent"} {
+			r.Containsf(info.Properties[res].Properties, field, "clusterInfo.%s.%s", res, field)
+		}
+	}
+	r.Contains(info.Properties["pods"].Properties, "running")
+	r.Contains(info.Properties["pods"].Properties, "allocatable")
 })
 
 // TestSpokeClusterCRD_Enums asserts the closed value sets are enforced at the

@@ -212,6 +212,10 @@ type Reconciler struct {
 
 	concurrentReconciles int
 
+	// inventoryInterval is how often a connected spoke's inventory is read. Zero reads it on
+	// every probe pass.
+	inventoryInterval time.Duration
+
 	// credentials holds the last materialized credential per spoke, so a pass whose
 	// credential is still well short of its refresh deadline can skip Materialize. Only
 	// kubeconfig credentials are held; a provider spoke's credential is resolved by

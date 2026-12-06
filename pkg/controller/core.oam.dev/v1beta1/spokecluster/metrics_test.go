@@ -121,7 +121,7 @@ var _ = It("ObserveInventoryAndLatency", func() {
 	resetSpokeMetrics()
 	sc := metricSpoke("vela-system", "spoke-inventory")
 
-	observeInventory(sc, &v1beta1.SpokeClusterInfo{NodeCount: 3})
+	observeInventory(sc, &v1beta1.SpokeClusterInfo{Nodes: &v1beta1.SpokeNodesInfo{Total: 3}})
 	Expect(testutil.ToFloat64(spokeNodeCount.With(spokeMetricLabels(sc)))).To(Equal(3.0))
 
 	By("keeping the last known node count when discovery fails", func() {
@@ -175,7 +175,7 @@ var _ = It("ForgetSpokeMetrics", func() {
 
 	for _, spoke := range []*v1beta1.SpokeCluster{sc, survivor} {
 		observeConnection(spoke, &v1beta1.SpokeClusterStatus{Connection: v1beta1.ConnectionStateConnected})
-		observeInventory(spoke, &v1beta1.SpokeClusterInfo{NodeCount: 1})
+		observeInventory(spoke, &v1beta1.SpokeClusterInfo{Nodes: &v1beta1.SpokeNodesInfo{Total: 1}})
 		observeProbeLatency(spoke, time.Second)
 		observeCredentialRefresh(spoke, nil)
 		spokeConnectionTransitions.WithLabelValues(spoke.Namespace, spoke.Name,

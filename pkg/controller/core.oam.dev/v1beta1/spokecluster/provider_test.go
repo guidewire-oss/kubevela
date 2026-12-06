@@ -37,8 +37,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
-	"github.com/oam-dev/kubevela/apis/types"
-	"github.com/oam-dev/kubevela/pkg/multicluster"
 	"github.com/oam-dev/kubevela/pkg/spokecluster/credential"
 )
 
@@ -412,23 +410,19 @@ var _ = It("ProbeReadsCauseFromGatewayResponse", func() {
 
 var _ = It("DiscoverProviderSpokeTakesEndpointFromGateway", func() {
 	t := GinkgoT()
-	oldVersion, oldInfo, oldEndpoint := getVersionInfoFromCluster, getClusterInfo, getGatewayEndpoint
-	defer func() {
-		getVersionInfoFromCluster, getClusterInfo, getGatewayEndpoint = oldVersion, oldInfo, oldEndpoint
-	}()
-	getVersionInfoFromCluster = func(context.Context, string, *rest.Config) (types.ClusterVersion, error) {
-		return types.ClusterVersion{GitVersion: "v1.31.5-eks"}, nil
-	}
-	getClusterInfo = func(context.Context, client.Client, string) (*multicluster.ClusterInfo, error) {
-		return &multicluster.ClusterInfo{Nodes: nodeList(corev1.Node{ObjectMeta: objectMeta("ip-10-0-0-1", map[string]string{
-			"eks.amazonaws.com/nodegroup": "workers",
-			corev1.LabelTopologyRegion:    "us-west-2",
-		})})}, nil
-	}
+	oldEndpoint := getGatewayEndpoint
+	defer func() { getGatewayEndpoint = oldEndpoint }()
+	stubVersion(t, "v1.31.5-eks")
+	stubRunningPods(0, nil)
 
 	sc := providerSpoke("spoke-b")
 	r := newTestReconciler(t, sc)
 	r.Config = &rest.Config{Host: "https://hub.invalid"}
+	r.SpokeReader = spokeWith(t, kubeSystem(testClusterID),
+		&corev1.Node{ObjectMeta: objectMeta("ip-10-0-0-1", map[string]string{
+			"eks.amazonaws.com/nodegroup": "workers",
+			corev1.LabelTopologyRegion:    "us-west-2",
+		})})
 
 	getGatewayEndpoint = func(_ context.Context, name string, _ *rest.Config) (string, error) {
 		if name != sc.Name {
@@ -502,16 +496,10 @@ var _ = It("RegisterStaticAfterProviderDropsEndpointTypeLabel", func() {
 // one and must not be reported for the new one when cluster-gateway has none to show.
 var _ = It("DiscoverProviderSpokeDropsEndpointOfPreviousCredential", func() {
 	t := GinkgoT()
-	oldVersion, oldInfo, oldEndpoint := getVersionInfoFromCluster, getClusterInfo, getGatewayEndpoint
-	defer func() {
-		getVersionInfoFromCluster, getClusterInfo, getGatewayEndpoint = oldVersion, oldInfo, oldEndpoint
-	}()
-	getVersionInfoFromCluster = func(context.Context, string, *rest.Config) (types.ClusterVersion, error) {
-		return types.ClusterVersion{GitVersion: "v1.31.5-eks"}, nil
-	}
-	getClusterInfo = func(context.Context, client.Client, string) (*multicluster.ClusterInfo, error) {
-		return &multicluster.ClusterInfo{Nodes: nodeList()}, nil
-	}
+	oldEndpoint := getGatewayEndpoint
+	defer func() { getGatewayEndpoint = oldEndpoint }()
+	stubVersion(t, "v1.31.5-eks")
+	stubRunningPods(0, nil)
 	getGatewayEndpoint = func(context.Context, string, *rest.Config) (string, error) { return "", nil }
 
 	// Status as the kubeconfig path left it at generation 1; the credential was then

@@ -24,6 +24,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -174,29 +175,33 @@ func runSpokeClusterList(ctx context.Context, k8sClient client.Client, namespace
 
 // renderSpokeClusterTable prints the default (and, when wide, extended) table.
 func renderSpokeClusterTable(list *v1beta1.SpokeClusterList, out io.Writer, wide bool) {
-	headers := []any{"NAME", "NAMESPACE", "MODE", "AUTH", "VERSION", "NODES", "PLATFORM", "STATUS"}
+	headers := []any{"NAME", "NAMESPACE", "MODE", "AUTH", "VERSION", "READY", "NODES", "CPU%", "MEM%", "PLATFORM", "STATUS"}
 	if wide {
 		headers = append(headers, "REGION", "ENDPOINT", "CPU", "MEMORY", "LATENCY", "LAST PROBE")
 	}
 	table := newUITable().AddRow(headers...)
 	for i := range list.Items {
 		sc := &list.Items[i]
+		ci := clusterInfo(sc)
 		row := []any{
 			sc.Name,
 			sc.Namespace,
 			string(sc.Spec.Mode),
 			authField(sc.Spec.Credential),
-			clusterInfoField(sc, func(ci *v1beta1.SpokeClusterInfo) string { return ci.KubernetesVersion }),
-			nodesField(sc),
-			clusterInfoField(sc, func(ci *v1beta1.SpokeClusterInfo) string { return ci.Platform }),
+			orDash(ci.KubernetesVersion),
+			nodeCount(ci.Nodes, func(n *v1beta1.SpokeNodesInfo) int { return n.Ready }),
+			nodeCount(ci.Nodes, func(n *v1beta1.SpokeNodesInfo) int { return n.Total }),
+			usagePercent(ci.CPU),
+			usagePercent(ci.Memory),
+			orDash(ci.Platform),
 			connectionString(sc),
 		}
 		if wide {
 			row = append(row,
-				clusterInfoField(sc, func(ci *v1beta1.SpokeClusterInfo) string { return ci.Region }),
-				clusterInfoField(sc, func(ci *v1beta1.SpokeClusterInfo) string { return ci.APIServerEndpoint }),
-				clusterInfoField(sc, func(ci *v1beta1.SpokeClusterInfo) string { return ci.TotalCPU }),
-				clusterInfoField(sc, func(ci *v1beta1.SpokeClusterInfo) string { return ci.TotalMemory }),
+				orDash(ci.Region),
+				orDash(ci.APIServerEndpoint),
+				allocatable(ci.CPU),
+				allocatable(ci.Memory),
 				latencyField(sc),
 				lastProbeAge(sc),
 			)
@@ -325,24 +330,62 @@ func connectionString(sc *v1beta1.SpokeCluster) string {
 	return string(sc.Status.Connection)
 }
 
-// clusterInfoField renders a string field from status.clusterInfo, or "-" when the
-// info block is absent or the field is empty.
-func clusterInfoField(sc *v1beta1.SpokeCluster, get func(*v1beta1.SpokeClusterInfo) string) string {
+// clusterInfo is status.clusterInfo, or an empty one before discovery, so every field
+// renders as "-".
+func clusterInfo(sc *v1beta1.SpokeCluster) *v1beta1.SpokeClusterInfo {
 	if sc.Status.ClusterInfo == nil {
-		return dash
+		return &v1beta1.SpokeClusterInfo{}
 	}
-	if v := get(sc.Status.ClusterInfo); v != "" {
-		return v
-	}
-	return dash
+	return sc.Status.ClusterInfo
 }
 
-// nodesField renders the node count, treating zero as not-yet-discovered ("-").
-func nodesField(sc *v1beta1.SpokeCluster) string {
-	if sc.Status.ClusterInfo == nil || sc.Status.ClusterInfo.NodeCount == 0 {
+// nodeCount renders a node count, "-" until the nodes are discovered. A discovered zero,
+// such as no ready node, is shown as 0.
+func nodeCount(nodes *v1beta1.SpokeNodesInfo, get func(*v1beta1.SpokeNodesInfo) int) string {
+	if nodes == nil {
 		return dash
 	}
-	return fmt.Sprintf("%d", sc.Status.ClusterInfo.NodeCount)
+	return strconv.Itoa(get(nodes))
+}
+
+// usagePercent renders a resource's usage percent, "-" when no usage is known.
+func usagePercent(r *v1beta1.SpokeResourceInfo) string {
+	if r == nil || r.UsagePercent == nil {
+		return dash
+	}
+	return strconv.Itoa(*r.UsagePercent)
+}
+
+func allocatable(r *v1beta1.SpokeResourceInfo) string {
+	if r == nil {
+		return dash
+	}
+	return orDash(r.Allocatable)
+}
+
+// resourceSummary renders allocatable, capacity and usage in one line.
+func resourceSummary(r *v1beta1.SpokeResourceInfo) string {
+	if r == nil {
+		return dash
+	}
+	usage := dash
+	if r.Usage != "" {
+		usage = r.Usage + " (" + usagePercent(r) + "%)"
+	}
+	return fmt.Sprintf("%s allocatable of %s, usage %s", orDash(r.Allocatable), orDash(r.Capacity), usage)
+}
+
+// counts renders a count map as key=count pairs sorted by key.
+func counts(m map[string]int) string {
+	if len(m) == 0 {
+		return dash
+	}
+	pairs := make([]string, 0, len(m))
+	for k, v := range m {
+		pairs = append(pairs, fmt.Sprintf("%s=%d", k, v))
+	}
+	sort.Strings(pairs)
+	return strings.Join(pairs, ", ")
 }
 
 // newSpokeClusterShowCommand shows the detail of a single SpokeCluster resource.
@@ -405,12 +448,28 @@ func printSpokeCluster(sc *v1beta1.SpokeCluster, out io.Writer) {
 
 	if ci := sc.Status.ClusterInfo; ci != nil {
 		fmt.Fprintln(out, "\nCluster Info:")
+		fmt.Fprintf(out, "  Cluster ID:         %s\n", orDash(ci.ClusterID))
 		fmt.Fprintf(out, "  Kubernetes Version: %s\n", orDash(ci.KubernetesVersion))
 		fmt.Fprintf(out, "  Platform:           %s\n", orDash(ci.Platform))
 		fmt.Fprintf(out, "  Region:             %s\n", orDash(ci.Region))
-		fmt.Fprintf(out, "  Nodes:              %s\n", nodesField(sc))
-		fmt.Fprintf(out, "  CPU:                %s\n", orDash(ci.TotalCPU))
-		fmt.Fprintf(out, "  Memory:             %s\n", orDash(ci.TotalMemory))
+		nodes := ci.Nodes
+		if nodes == nil {
+			nodes = &v1beta1.SpokeNodesInfo{}
+			fmt.Fprintf(out, "  Nodes:              %s\n", dash)
+		} else {
+			fmt.Fprintf(out, "  Nodes:              %d/%d ready\n", nodes.Ready, nodes.Total)
+		}
+		fmt.Fprintf(out, "  Zones:              %s\n", counts(nodes.ByZone))
+		fmt.Fprintf(out, "  OS/Arch:            %s\n", counts(nodes.ByOSArch))
+		fmt.Fprintf(out, "  Kubelet:            %s\n", counts(nodes.KubeletVersions))
+		fmt.Fprintf(out, "  Runtime:            %s\n", counts(nodes.ContainerRuntimes))
+		fmt.Fprintf(out, "  CPU:                %s\n", resourceSummary(ci.CPU))
+		fmt.Fprintf(out, "  Memory:             %s\n", resourceSummary(ci.Memory))
+		if ci.Pods == nil {
+			fmt.Fprintf(out, "  Pods:               %s\n", dash)
+		} else {
+			fmt.Fprintf(out, "  Pods:               %d running, %d allocatable\n", ci.Pods.Running, ci.Pods.Allocatable)
+		}
 		fmt.Fprintf(out, "  Endpoint:           %s\n", orDash(ci.APIServerEndpoint))
 		fmt.Fprintf(out, "  Latency:            %s\n", latencyField(sc))
 	}

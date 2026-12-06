@@ -25,8 +25,17 @@ spec:
     - jsonPath: .status.clusterInfo.kubernetesVersion
       name: VERSION
       type: string
-    - jsonPath: .status.clusterInfo.nodeCount
+    - jsonPath: .status.clusterInfo.nodes.ready
+      name: READY
+      type: integer
+    - jsonPath: .status.clusterInfo.nodes.total
       name: NODES
+      type: integer
+    - jsonPath: .status.clusterInfo.cpu.usagePercent
+      name: CPU%
+      type: integer
+    - jsonPath: .status.clusterInfo.memory.usagePercent
+      name: MEM%
       type: integer
     - jsonPath: .status.clusterInfo.platform
       name: PLATFORM
@@ -45,11 +54,11 @@ spec:
       name: ENDPOINT
       priority: 1
       type: string
-    - jsonPath: .status.clusterInfo.totalCPU
+    - jsonPath: .status.clusterInfo.cpu.allocatable
       name: CPU
       priority: 1
       type: string
-    - jsonPath: .status.clusterInfo.totalMemory
+    - jsonPath: .status.clusterInfo.memory.allocatable
       name: MEMORY
       priority: 1
       type: string
@@ -324,6 +333,30 @@ spec:
                   apiServerEndpoint:
                     description: APIServerEndpoint is the spoke API server endpoint.
                     type: string
+                  clusterID:
+                    description: |-
+                      ClusterID is the UID of the spoke's kube-system namespace. A change for the
+                      same SpokeCluster means the endpoint now reaches a different cluster.
+                    type: string
+                  cpu:
+                    description: CPU is the spoke's CPU, summed over its nodes.
+                    properties:
+                      allocatable:
+                        description: Allocatable is the sum of the nodes' status.allocatable.
+                        type: string
+                      capacity:
+                        description: Capacity is the sum of the nodes' status.capacity.
+                        type: string
+                      usage:
+                        description: |-
+                          Usage is the sum of the nodes' usage from metrics.k8s.io. Empty when the
+                          metrics API is not available on the spoke.
+                        type: string
+                      usagePercent:
+                        description: UsagePercent is usage divided by allocatable,
+                          in percent, rounded down.
+                        type: integer
+                    type: object
                   kubernetesVersion:
                     description: KubernetesVersion is the spoke API server version.
                     type: string
@@ -343,23 +376,83 @@ spec:
                       latency.
                     format: int64
                     type: integer
-                  nodeCount:
-                    description: NodeCount is the number of nodes in the spoke.
-                    type: integer
+                  memory:
+                    description: Memory is the spoke's memory, summed over its nodes.
+                    properties:
+                      allocatable:
+                        description: Allocatable is the sum of the nodes' status.allocatable.
+                        type: string
+                      capacity:
+                        description: Capacity is the sum of the nodes' status.capacity.
+                        type: string
+                      usage:
+                        description: |-
+                          Usage is the sum of the nodes' usage from metrics.k8s.io. Empty when the
+                          metrics API is not available on the spoke.
+                        type: string
+                      usagePercent:
+                        description: UsagePercent is usage divided by allocatable,
+                          in percent, rounded down.
+                        type: integer
+                    type: object
+                  nodes:
+                    description: Nodes summarizes the spoke's nodes.
+                    properties:
+                      byOSArch:
+                        additionalProperties:
+                          type: integer
+                        description: ByOSArch counts nodes per operating system and
+                          architecture, as os/arch.
+                        type: object
+                      byZone:
+                        additionalProperties:
+                          type: integer
+                        description: |-
+                          ByZone counts nodes per topology.kubernetes.io/zone label. Nodes without
+                          the label are not counted.
+                        type: object
+                      containerRuntimes:
+                        additionalProperties:
+                          type: integer
+                        description: ContainerRuntimes counts nodes per container
+                          runtime version.
+                        type: object
+                      kubeletVersions:
+                        additionalProperties:
+                          type: integer
+                        description: KubeletVersions counts nodes per kubelet version.
+                        type: object
+                      ready:
+                        description: Ready is the number of nodes whose Ready condition
+                          is True.
+                        type: integer
+                      total:
+                        description: Total is the number of nodes.
+                        type: integer
+                    required:
+                    - ready
+                    - total
+                    type: object
                   platform:
                     description: Platform is the discovered cluster flavour (eks,
                       gke, aks, kind, k3s).
                     type: string
+                  pods:
+                    description: Pods counts the spoke's running pods and pod slots.
+                    properties:
+                      allocatable:
+                        description: Allocatable is the sum of the nodes' allocatable
+                          pod slots.
+                        type: integer
+                      running:
+                        description: Running is the number of pods in phase Running.
+                        type: integer
+                    required:
+                    - allocatable
+                    - running
+                    type: object
                   region:
                     description: Region is the cloud region the spoke runs in.
-                    type: string
-                  totalCPU:
-                    description: TotalCPU is the aggregate allocatable CPU across
-                      nodes.
-                    type: string
-                  totalMemory:
-                    description: TotalMemory is the aggregate allocatable memory across
-                      nodes.
                     type: string
                 type: object
               conditions:

@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 )
 
 // sampleProviderSpokeCluster returns a fully-populated credentialProvider SpokeCluster.
@@ -53,7 +54,15 @@ func sampleProviderSpokeCluster() *SpokeCluster {
 				KubernetesVersion: "v1.30.0",
 				Platform:          "eks",
 				Region:            "us-east-1",
-				NodeCount:         3,
+				ClusterID:         "4f6c0d1e-0000-0000-0000-000000000000",
+				Nodes: &SpokeNodesInfo{
+					Total:           3,
+					Ready:           2,
+					ByZone:          map[string]int{"us-east-1a": 3},
+					KubeletVersions: map[string]int{"v1.30.0": 3},
+				},
+				CPU:  &SpokeResourceInfo{Capacity: "6", Allocatable: "5790m", Usage: "412m", UsagePercent: ptr.To(7)},
+				Pods: &SpokePodsInfo{Running: 41, Allocatable: 87},
 			},
 		},
 	}

@@ -51,6 +51,7 @@ var _ = It("DefaultOptions", func() {
 	assert.Equal(t, 5, o.concurrentReconciles)
 	assert.False(t, o.autoUpgradeSecret)
 	assert.Equal(t, 15*time.Minute, o.credentialCacheTTL)
+	assert.Equal(t, 5*time.Minute, o.inventoryInterval)
 	assert.Equal(t, "", o.gatewaySecretNS)
 })
 
@@ -74,6 +75,7 @@ var _ = It("AddFlags", func() {
 		"concurrent-reconciles",
 		"auto-upgrade-cluster-secret",
 		"credential-cache-ttl",
+		"inventory-interval",
 		"cluster-gateway-secret-namespace",
 		"spoke-endpoint-deny-private",
 		"feature-gates",
@@ -98,6 +100,16 @@ var _ = It("AddFlagsBindsLeaderElectionDurations", func() {
 	assert.Equal(t, 45*time.Second, o.leaseDuration)
 	assert.Equal(t, 30*time.Second, o.renewDeadline)
 	assert.Equal(t, 7*time.Second, o.retryPeriod)
+})
+
+var _ = It("AddFlagsBindsInventoryInterval", func() {
+	t := GinkgoT()
+	o := defaultOptions()
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	addFlags(fs, o)
+
+	require.NoError(t, fs.Parse([]string{"--inventory-interval=1m"}))
+	assert.Equal(t, time.Minute, o.inventoryInterval)
 })
 
 var _ = It("ConfigureSpokeClusterWebhooksRequiresBothGates", func() {

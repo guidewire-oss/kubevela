@@ -18,15 +18,23 @@ package spokecluster
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/oam-dev/cluster-gateway/pkg/generated/clientset/versioned"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
+	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/pkg/multicluster"
@@ -38,11 +46,22 @@ import (
 // and an explicit N/A distinguishes "asked, there is none" from a field nobody populated.
 const regionUnknown = "N/A"
 
+// Reasons the inventory reports. MetricsUnavailable and InventoryForbidden are set on
+// InfoSynced; ClusterIDChanged on Connected.
+const (
+	reasonMetricsUnavailable = "MetricsUnavailable"
+	reasonInventoryForbidden = "InventoryForbidden"
+	reasonClusterIDChanged   = "ClusterIDChanged"
+)
+
+// podListPageSize is how many pods one page of the running-pod count holds.
+const podListPageSize = "500"
+
 // These package variables keep the gateway reads replaceable in unit tests. Production
 // uses the multicluster implementations by default.
 var (
 	getVersionInfoFromCluster = multicluster.GetVersionInfoFromCluster
-	getClusterInfo            = multicluster.GetClusterInfo
+	countRunningPods          = runningPodCount
 	getGatewayEndpoint        = gatewayEndpoint
 )
 
@@ -80,11 +99,14 @@ func lastKnownEndpoint(sc *v1beta1.SpokeCluster) string {
 }
 
 // discover collects the spoke's inventory for status.clusterInfo. It runs only after a
-// successful probe, so both reads use the cluster-gateway path that was just verified.
+// successful probe, so every read uses the cluster-gateway path that was just verified, with
+// the same hub identity.
 //
-// Because inventory is not connectivity, a failure here is reported through InfoSynced and
-// never fails the pass, and the caller keeps the previous clusterInfo rather than blanking
-// it.
+// Every field but the endpoint is read from the spoke API server; no cloud API takes part.
+// A failed read returns no info, so the caller keeps the previous clusterInfo rather than
+// blanking it. The one exception is node metrics: without them the info is still returned,
+// with an inventoryError that reports MetricsUnavailable, because metrics-server missing on
+// a spoke must not hide its nodes.
 func (r *Reconciler) discover(ctx context.Context, sc *v1beta1.SpokeCluster, m *credential.Materialized, latency time.Duration) (*v1beta1.SpokeClusterInfo, error) {
 	info := &v1beta1.SpokeClusterInfo{
 		LatencyMillis: latency.Milliseconds(),
@@ -115,28 +137,259 @@ func (r *Reconciler) discover(ctx context.Context, sc *v1beta1.SpokeCluster, m *
 
 	version, err := getVersionInfoFromCluster(ctx, sc.Name, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read the version of spoke %q: %w", sc.Name, err)
+		return nil, inventoryReadFailed(sc, "/version", err)
 	}
 	info.KubernetesVersion = version.GitVersion
 
 	// SpokeReader, not Client: see the field comment. Reading through the hub's cached
-	// client returns the hub's own nodes under a spoke's name.
-	clusterInfo, err := getClusterInfo(ctx, r.SpokeReader, sc.Name)
+	// client returns the hub's own objects under a spoke's name.
+	spokeCtx := multicluster.ContextWithClusterName(ctx, sc.Name)
+	kubeSystem := &corev1.Namespace{}
+	if err := r.SpokeReader.Get(spokeCtx, client.ObjectKey{Name: metav1.NamespaceSystem}, kubeSystem); err != nil {
+		return nil, inventoryReadFailed(sc, "namespace kube-system", err)
+	}
+	info.ClusterID = string(kubeSystem.UID)
+
+	nodes := &corev1.NodeList{}
+	if err := r.SpokeReader.List(spokeCtx, nodes); err != nil {
+		return nil, inventoryReadFailed(sc, "nodes", err)
+	}
+	running, err := countRunningPods(ctx, sc.Name, rest.CopyConfig(r.Config))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read the inventory of spoke %q: %w", sc.Name, err)
+		return nil, inventoryReadFailed(sc, "pods", err)
 	}
-	info.NodeCount = clusterInfo.WorkerNumber + clusterInfo.MasterNumber
-	info.TotalCPU = clusterInfo.CPUCapacity.String()
-	info.TotalMemory = utils.HumanizeMemory(clusterInfo.MemoryCapacity)
-	info.Platform = inferPlatform(clusterInfo.Nodes)
-	if info.Region == "" {
-		info.Region = inferRegion(clusterInfo.Nodes)
-	}
+
+	info.Platform = inferPlatform(nodes)
+	info.Region = inferRegion(nodes)
 	if info.Region == "" {
 		info.Region = regionUnknown
 	}
+	cpuAllocatable, memoryAllocatable := summarizeNodes(info, nodes.Items)
+	info.Pods.Running = running
+
+	usage := &metricsv1beta1.NodeMetricsList{}
+	if err := r.SpokeReader.List(spokeCtx, usage); err != nil {
+		return info, &inventoryError{reason: reasonMetricsUnavailable, err: fmt.Errorf(
+			"CPU and memory usage of spoke %q are not reported: metrics.k8s.io did not answer, and metrics-server is required on every spoke: %w",
+			sc.Name, err)}
+	}
+	var cpuUsage, memoryUsage resource.Quantity
+	for i := range usage.Items {
+		cpuUsage.Add(*usage.Items[i].Usage.Cpu())
+		memoryUsage.Add(*usage.Items[i].Usage.Memory())
+	}
+	info.CPU.Usage = resource.NewMilliQuantity(cpuUsage.MilliValue(), resource.DecimalSI).String()
+	info.CPU.UsagePercent = percentOf(cpuUsage.MilliValue(), cpuAllocatable.MilliValue())
+	info.Memory.Usage = utils.HumanizeMemory(memoryUsage)
+	info.Memory.UsagePercent = percentOf(memoryUsage.Value(), memoryAllocatable.Value())
 
 	return info, nil
+}
+
+// summarizeNodes fills the node, CPU, memory and pod-slot parts of info from the node list,
+// and returns the allocatable CPU and memory that usage is measured against.
+func summarizeNodes(info *v1beta1.SpokeClusterInfo, nodes []corev1.Node) (cpuAllocatable, memoryAllocatable resource.Quantity) {
+	summary := &v1beta1.SpokeNodesInfo{Total: len(nodes)}
+	var cpuCapacity, memoryCapacity, podAllocatable resource.Quantity
+	for i := range nodes {
+		node := &nodes[i]
+		for _, cond := range node.Status.Conditions {
+			if cond.Type == corev1.NodeReady && cond.Status == corev1.ConditionTrue {
+				summary.Ready++
+			}
+		}
+		if zone := node.Labels[corev1.LabelTopologyZone]; zone != "" {
+			summary.ByZone = countInto(summary.ByZone, zone)
+		}
+		nodeInfo := node.Status.NodeInfo
+		summary.ByOSArch = countInto(summary.ByOSArch, nodeInfo.OperatingSystem+"/"+nodeInfo.Architecture)
+		summary.KubeletVersions = countInto(summary.KubeletVersions, nodeInfo.KubeletVersion)
+		summary.ContainerRuntimes = countInto(summary.ContainerRuntimes, nodeInfo.ContainerRuntimeVersion)
+		cpuCapacity.Add(*node.Status.Capacity.Cpu())
+		memoryCapacity.Add(*node.Status.Capacity.Memory())
+		cpuAllocatable.Add(*node.Status.Allocatable.Cpu())
+		memoryAllocatable.Add(*node.Status.Allocatable.Memory())
+		podAllocatable.Add(*node.Status.Allocatable.Pods())
+	}
+	info.Nodes = summary
+	info.CPU = &v1beta1.SpokeResourceInfo{Capacity: cpuCapacity.String(), Allocatable: cpuAllocatable.String()}
+	info.Memory = &v1beta1.SpokeResourceInfo{
+		Capacity:    utils.HumanizeMemory(memoryCapacity),
+		Allocatable: utils.HumanizeMemory(memoryAllocatable),
+	}
+	info.Pods = &v1beta1.SpokePodsInfo{Allocatable: int(podAllocatable.Value())}
+	return cpuAllocatable, memoryAllocatable
+}
+
+func countInto(counts map[string]int, key string) map[string]int {
+	if counts == nil {
+		counts = map[string]int{}
+	}
+	counts[key]++
+	return counts
+}
+
+// percentOf is usage as a whole percentage of allocatable, or nil when nothing is
+// allocatable and the ratio means nothing.
+func percentOf(usage, allocatable int64) *int {
+	if allocatable <= 0 {
+		return nil
+	}
+	return ptr.To(int(usage * 100 / allocatable))
+}
+
+// runningPodCount counts the spoke's pods in phase Running through the cluster-gateway
+// proxy. It lists them as metadata only and in pages: on a large spoke this is the most
+// expensive read of the inventory, and it runs once per inventory interval.
+func runningPodCount(ctx context.Context, clusterName string, cfg *rest.Config) (int, error) {
+	clientset, err := versioned.NewForConfig(cfg)
+	if err != nil {
+		return 0, err
+	}
+	running, next := 0, ""
+	for {
+		req := clientset.ClusterV1alpha1().ClusterGateways().RESTClient(clusterName).Get().
+			AbsPath("/api/v1/pods").
+			Param("fieldSelector", "status.phase=Running").
+			Param("limit", podListPageSize).
+			SetHeader("Accept", "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1")
+		if next != "" {
+			req = req.Param("continue", next)
+		}
+		// Error before Raw, as in requestThroughGateway: only Error decodes a Status body, which
+		// is what lets a 403 be reported as InventoryForbidden.
+		result := req.Do(ctx)
+		if err := result.Error(); err != nil {
+			return 0, err
+		}
+		raw, err := result.Raw()
+		if err != nil {
+			return 0, err
+		}
+		page := &metav1.PartialObjectMetadataList{}
+		if err := json.Unmarshal(raw, page); err != nil {
+			return 0, fmt.Errorf("failed to decode the pod list: %w", err)
+		}
+		running += len(page.Items)
+		if page.Continue == "" {
+			return running, nil
+		}
+		next = page.Continue
+	}
+}
+
+// inventoryError is a discovery failure with its own InfoSynced reason. Any other error
+// reports DiscoveryFailed.
+type inventoryError struct {
+	reason string
+	err    error
+}
+
+func (e *inventoryError) Error() string { return e.err.Error() }
+
+func (e *inventoryError) Unwrap() error { return e.err }
+
+// inventoryReadFailed names the spoke and what could not be read. A read the spoke refused
+// reports InventoryForbidden: the hub identity lacks RBAC on the spoke, which a retry does
+// not fix.
+func inventoryReadFailed(sc *v1beta1.SpokeCluster, what string, err error) error {
+	err = fmt.Errorf("failed to read %s on spoke %q: %w", what, sc.Name, err)
+	if apierrors.IsForbidden(err) {
+		return &inventoryError{reason: reasonInventoryForbidden, err: err}
+	}
+	return err
+}
+
+// syncInventory refreshes status.clusterInfo after a successful probe, at most once per
+// inventory interval. It never fails the pass: inventory is not connectivity, so a spoke
+// that answers the probe but refuses a node list is still connected.
+//
+// lastSyncedTime is what spaces the passes, so it is written with the rest of status each
+// time the inventory is read. A failed read does not stamp it and is retried on the next
+// probe pass.
+func (r *Reconciler) syncInventory(ctx context.Context, sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus, m *credential.Materialized, latency time.Duration) {
+	if !r.inventoryDue(sc, status) {
+		if status.ClusterInfo != nil {
+			status.ClusterInfo.LatencyMillis = latency.Milliseconds()
+		}
+		return
+	}
+	info, err := r.discoverSpoke(ctx, sc, m, latency)
+	if info != nil {
+		if prev := status.ClusterInfo; prev != nil && prev.ClusterID != "" && info.ClusterID != prev.ClusterID {
+			markClusterIDChanged(sc, status, prev.ClusterID, info.ClusterID)
+			return
+		}
+		syncedAt := metav1.Now()
+		info.LastSyncedTime = &syncedAt
+		status.ClusterInfo = info
+		observeInventory(sc, info)
+	}
+	if err != nil {
+		reason := reasonDiscoveryFailed
+		var invErr *inventoryError
+		if errors.As(err, &invErr) {
+			reason = invErr.reason
+		}
+		setCondition(status, v1beta1.SpokeClusterConditionInfoSynced, metav1.ConditionFalse, reason, err.Error())
+		// A 401 here means the credential was rejected after the probe succeeded. Drop the
+		// cache so the next pass re-reads the source; leave 403 alone, because a re-read
+		// cannot fix missing RBAC on the spoke.
+		if apierrors.IsUnauthorized(err) {
+			r.credentials.Invalidate(client.ObjectKeyFromObject(sc))
+		}
+		return
+	}
+	setCondition(status, v1beta1.SpokeClusterConditionInfoSynced, metav1.ConditionTrue, reasonDiscoveryOK,
+		"cluster inventory refreshed")
+}
+
+// inventoryDue reports whether this pass reads the inventory: when there is none yet, when
+// it has no cluster ID to compare against, when the interval has passed since the last
+// read, and on every pass while the cluster ID is reported changed, so that a successful
+// probe does not clear ClusterIDChanged.
+func (r *Reconciler) inventoryDue(sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus) bool {
+	info := status.ClusterInfo
+	if info == nil || info.ClusterID == "" || info.LastSyncedTime == nil {
+		return true
+	}
+	if cond := meta.FindStatusCondition(sc.Status.Conditions, v1beta1.SpokeClusterConditionConnected); cond != nil && cond.Reason == reasonClusterIDChanged {
+		return true
+	}
+	return time.Since(info.LastSyncedTime.Time) >= r.inventoryInterval
+}
+
+// markClusterIDChanged reports that the endpoint now reaches a different cluster. The
+// previous clusterInfo, and so the expected cluster ID, is kept: the report stays until the
+// spec changes (see forgetClusterIDOnSpecChange) or the spoke answers as the old cluster
+// again. The transition time of an existing report is kept too, so the pass that re-reports
+// it each probe interval is not a status write.
+func markClusterIDChanged(sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus, want, got string) {
+	cond := metav1.Condition{
+		Type:   v1beta1.SpokeClusterConditionConnected,
+		Status: metav1.ConditionFalse,
+		Reason: reasonClusterIDChanged,
+		Message: fmt.Sprintf("spoke %q answered as cluster %s, not %s: its endpoint now reaches a different cluster. "+
+			"Change the SpokeCluster spec to accept the new cluster", sc.Name, got, want),
+	}
+	if prev := meta.FindStatusCondition(sc.Status.Conditions, v1beta1.SpokeClusterConditionConnected); prev != nil &&
+		prev.Status == metav1.ConditionFalse && prev.Reason == reasonClusterIDChanged {
+		cond.LastTransitionTime = prev.LastTransitionTime
+	}
+	meta.SetStatusCondition(&status.Conditions, cond)
+	status.Connection = v1beta1.ConnectionStateDisconnected
+	klog.InfoS("Spoke cluster ID changed", "spokecluster", klog.KObj(sc), "previous", want, "current", got)
+}
+
+// forgetClusterIDOnSpecChange drops the recorded cluster ID when the spec changed since
+// status was written. A changed spec, such as a new credential, may point at another
+// cluster on purpose, so the next inventory is taken as the new reference rather than
+// reported as ClusterIDChanged. It runs on every pass, before anything can write status,
+// because a pass that fails before discovery still records the new observedGeneration.
+func forgetClusterIDOnSpecChange(sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus) {
+	if status.ClusterInfo != nil && sc.Status.ObservedGeneration != sc.Generation {
+		status.ClusterInfo.ClusterID = ""
+	}
 }
 
 // inferPlatform checks nodes in order and returns the first platform signal. Provider

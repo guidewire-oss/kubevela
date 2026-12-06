@@ -62,6 +62,7 @@ type options struct {
 	concurrentReconciles int
 	autoUpgradeSecret    bool
 	credentialCacheTTL   time.Duration
+	inventoryInterval    time.Duration
 	gatewaySecretNS      string
 	denyPrivateEndpoints bool
 }
@@ -82,6 +83,7 @@ func defaultOptions() *options {
 		concurrentReconciles: 5,
 		autoUpgradeSecret:    false,
 		credentialCacheTTL:   spokecluster.DefaultCredentialCacheTTL,
+		inventoryInterval:    5 * time.Minute,
 	}
 }
 
@@ -117,6 +119,9 @@ func addFlags(fs *pflag.FlagSet, o *options) {
 			"bound rather than the usual lifetime. Only kubeconfig credentials are cached; a provider "+
 			"spoke's credential is resolved by cluster-gateway. Set to 0 to disable caching and re-read "+
 			"the source kubeconfig Secret on every reconcile.")
+	fs.DurationVar(&o.inventoryInterval, "inventory-interval", o.inventoryInterval,
+		"How often the inventory of a connected spoke (status.clusterInfo: nodes, CPU, memory, pods) is "+
+			"read from the spoke. Set to 0 to read it on every probe.")
 	fs.StringVar(&o.gatewaySecretNS, "cluster-gateway-secret-namespace", o.gatewaySecretNS,
 		"Namespace of cluster-gateway Secrets. Must match the Role that grants secrets list/watch. "+
 			"The chart sets this to the release namespace. When set, it wins over both the package "+
@@ -266,7 +271,7 @@ func run(o *options) error {
 	// Setup does its own feature-gate check and registers nothing when the gate is off, but
 	// the error still has to be returned: swallowing it would start a manager that looks
 	// healthy and silently reconciles nothing.
-	if err := spokecluster.Setup(mgr, oamcontroller.Args{ConcurrentReconciles: o.concurrentReconciles}, o.credentialCacheTTL); err != nil {
+	if err := spokecluster.Setup(mgr, oamcontroller.Args{ConcurrentReconciles: o.concurrentReconciles}, o.credentialCacheTTL, o.inventoryInterval); err != nil {
 		klog.ErrorS(err, "Unable to register the SpokeCluster controller")
 		return err
 	}

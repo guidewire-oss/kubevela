@@ -127,10 +127,10 @@ func observeConnection(sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterSta
 // zeroed: that mirrors status, where the last known clusterInfo is kept and marked stale
 // through InfoSynced. Zeroing would read as "the spoke lost its nodes".
 func observeInventory(sc *v1beta1.SpokeCluster, info *v1beta1.SpokeClusterInfo) {
-	if info == nil {
+	if info == nil || info.Nodes == nil {
 		return
 	}
-	spokeNodeCount.With(spokeMetricLabels(sc)).Set(float64(info.NodeCount))
+	spokeNodeCount.With(spokeMetricLabels(sc)).Set(float64(info.Nodes.Total))
 }
 
 // observeProbeLatency records one successful probe's round trip in seconds, following the

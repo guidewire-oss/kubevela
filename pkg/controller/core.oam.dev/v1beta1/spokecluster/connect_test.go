@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	apitypes "k8s.io/apimachinery/pkg/types"
+	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -52,6 +53,9 @@ func testScheme(t GinkgoTInterface) *runtime.Scheme {
 	if err := v1beta1.AddToScheme(scheme); err != nil {
 		t.Fatalf("failed to add v1beta1 to scheme: %v", err)
 	}
+	if err := metricsv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add metrics v1beta1 to scheme: %v", err)
+	}
 	return scheme
 }
 
@@ -70,8 +74,17 @@ func newTestReconciler(t GinkgoTInterface, objs ...client.Object) *Reconciler {
 	// Deliberately a second, distinct client. Spoke reads must go through SpokeReader, so
 	// any code that reaches for the hub client instead fails identity checks rather than
 	// quietly passing because both names point at the same object.
-	spokeReader := fake.NewClientBuilder().WithScheme(scheme).Build()
+	// It holds a kube-system namespace, as every spoke does, so discovery finds a cluster ID.
+	spokeReader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(kubeSystem(testClusterID)).Build()
 	return &Reconciler{Client: cli, SpokeReader: spokeReader, Scheme: scheme}
+}
+
+// testClusterID is the cluster ID of the spoke newTestReconciler's SpokeReader stands for.
+const testClusterID = "spoke-cluster-id"
+
+// kubeSystem is a spoke's kube-system namespace; its UID is the spoke's cluster ID.
+func kubeSystem(uid string) *corev1.Namespace {
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: metav1.NamespaceSystem, UID: apitypes.UID(uid)}}
 }
 
 // spoke builds a SpokeCluster in the gateway namespace, where a detach ownerRef on the
