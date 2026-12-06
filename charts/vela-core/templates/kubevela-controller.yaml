@@ -47,7 +47,7 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: ["apiregistration.k8s.io"]
     resources: ["apiservices"]
-    verbs: ["get", "list", "watch", "update"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["*"]
@@ -541,6 +541,11 @@ spec:
           secret:
             defaultMode: 420
             secretName: {{ template "kubevela.fullname" . }}-cluster-gateway-tls-v2
+            # Only the CA: the Secret also holds the gateway's private keys.
+            {{- $caKey := ternary "ca.crt" "ca" .Values.multicluster.clusterGateway.secureTLS.certManager.enabled }}
+            items:
+              - key: {{ $caKey }}
+                path: {{ $caKey }}
         {{ end }}
       {{ end }}
       {{- with .Values.nodeSelector }}
