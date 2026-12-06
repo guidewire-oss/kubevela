@@ -1,5 +1,6 @@
 {{- if .Values.featureGates.enableClusterInfrastructure }}
-{{- if .Values.serviceAccount.create }}
+# Created whatever serviceAccount.create says: without it the pod would run as the
+# vela-core ServiceAccount, which holds far more than this controller needs.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -7,7 +8,6 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "kubevela.labels" . | nindent 4 }}
-{{- end }}
 {{- if .Values.rbac.create }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -30,10 +30,11 @@ rules:
   - apiGroups: ["core.oam.dev"]
     resources: ["spokeclusters/finalizers"]
     verbs: ["update"]
-  # Direct Get of a same-namespace or allowlisted kubeconfig Secret (source credential).
+  # Direct Get of a Secret in a SpokeCluster's namespace: the kubeconfig source credential
+  # (reconcile and the admission webhook's kubeconfig check) and a configFrom secretRef.
   # list/watch stay off the ClusterRole so the manager never starts a
   # cluster-wide Secret informer; gateway-ns informer verbs live on the Role
-  # below, and source Gets use the uncached API reader.
+  # below, and these Gets use the uncached API reader.
   # ID-01: when clusterCore.kubeconfigSecretNamespaces is non-empty, omit this
   # cluster-wide get and grant secrets get only via Roles in those namespaces
   # (plus the release namespace). Empty (default) keeps cluster-wide get so
@@ -43,6 +44,11 @@ rules:
     resources: ["secrets"]
     verbs: ["get"]
   {{- end }}
+  # configFrom configMapRef: a metadata-only watch on ConfigMaps requeues the SpokeClusters
+  # that refer to a changed one, and the reconcile reads the referenced ConfigMap.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
   # multicluster.Initialize reads the cluster-gateway APIService by name to discover the
   # gateway service and Secret namespace.
   - apiGroups: ["apiregistration.k8s.io"]
@@ -96,21 +102,15 @@ metadata:
     {{- include "kubevela.labels" . | nindent 4 }}
 rules:
   # Gateway Secret informer (get/list/watch) plus upsert/delete on register/detach and
-  # the optional legacy-secret upgrade pass. Confined to the release namespace. The
+  # the optional legacy-secret upgrade pass. The same get/list/watch covers the provider
+  # registration Secrets (label cluster.core.oam.dev/cluster-credential-provider), which
+  # live in this namespace too. Confined to the release namespace. The
   # controller is started with --cluster-gateway-secret-namespace set to that same
   # namespace so a failed cluster-gateway Initialize cannot point the informer at
   # vela-system while this Role lives elsewhere.
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Provider registrations: ConfigMaps labelled cluster.core.oam.dev/cluster-credential-provider
-  # in the cluster-gateway Secret namespace. The SpokeCluster admission webhook reads the
-  # CUE schema from one to check a provider spoke's config. It lists them by label through
-  # the uncached API reader, so list is the only verb needed: no get, and no watch because
-  # there is no informer.
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["list"]
   # Leader election: LeaderElectionID vela-cluster-core, default lease lock, pod namespace.
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]

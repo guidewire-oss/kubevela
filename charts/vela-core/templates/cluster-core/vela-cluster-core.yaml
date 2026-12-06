@@ -32,7 +32,7 @@ spec:
       imagePullSecrets:
       {{- toYaml . | nindent 8 }}
       {{- end }}
-      serviceAccountName: {{ include "kubevela.clusterCoreServiceAccountName" . }}
+      serviceAccountName: {{ include "kubevela.fullname" . }}-cluster-core
       securityContext:
       {{- if .Values.clusterCore.podSecurityContext }}
       {{- toYaml .Values.clusterCore.podSecurityContext | nindent 8 }}
