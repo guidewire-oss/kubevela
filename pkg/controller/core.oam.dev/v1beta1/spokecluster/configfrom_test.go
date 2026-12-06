@@ -1,0 +1,130 @@
+/*
+Copyright 2026 The KubeVela Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package spokecluster
+
+import (
+	"context"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+
+	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
+)
+
+// configFromSpoke is a provider spoke that takes region and roleArn from a ConfigMap and
+// only clusterName inline.
+func configFromSpoke(name, configMap string) *v1beta1.SpokeCluster {
+	sc := providerSpoke(name)
+	sc.Spec.Credential.CredentialProvider.Config = &runtime.RawExtension{Raw: []byte(`{"clusterName":"` + name + `"}`)}
+	sc.Spec.Credential.CredentialProvider.ConfigFrom = []v1beta1.ConfigSource{
+		{ConfigMapRef: &v1beta1.ConfigKeyRef{Name: configMap, Key: "config"}},
+	}
+	return sc
+}
+
+func accountConfigMap(namespace, region string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "account", Namespace: namespace},
+		Data:       map[string]string{"config": "region: " + region + "\nroleArn: arn:aws:iam::1:role/r\n"},
+	}
+}
+
+var _ = It("ReconcileProviderSpokeMergesConfigFrom", func() {
+	t := GinkgoT()
+	sc := configFromSpoke("spoke-cf", "account")
+	cm := accountConfigMap(sc.Namespace, "us-east-1")
+	r := providerReconciler(t, sc, nil, cm)
+
+	if _, err := reconcileOnce(t, r, sc); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	want := `{"clusterName":"spoke-cf","region":"us-east-1","roleArn":"arn:aws:iam::1:role/r"}`
+	if got := string(readGatewaySecret(t, r.Client, sc.Name).Data["provider-config"]); got != want {
+		t.Fatalf("provider-config = %s, want %s", got, want)
+	}
+	wantCondition(t, readSpoke(t, r, sc), v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionTrue, reasonProviderResolved)
+
+	// A change to the ConfigMap is merged again on the next pass.
+	cm.Data["config"] = "region: eu-west-1\nroleArn: arn:aws:iam::1:role/r\n"
+	if err := r.Update(context.Background(), cm); err != nil {
+		t.Fatalf("update configmap: %v", err)
+	}
+	if _, err := reconcileOnce(t, r, sc); err != nil {
+		t.Fatalf("second reconcile failed: %v", err)
+	}
+	want = `{"clusterName":"spoke-cf","region":"eu-west-1","roleArn":"arn:aws:iam::1:role/r"}`
+	if got := string(readGatewaySecret(t, r.Client, sc.Name).Data["provider-config"]); got != want {
+		t.Fatalf("provider-config after change = %s, want %s", got, want)
+	}
+})
+
+var _ = It("ReconcileProviderSpokeWithMissingConfigRef", func() {
+	t := GinkgoT()
+	sc := configFromSpoke("spoke-missing", "absent")
+	r := providerReconciler(t, sc, nil)
+	r.probeFn = func(_ context.Context, _ *v1beta1.SpokeCluster) (time.Duration, error) {
+		t.Errorf("a spoke whose config cannot be built must not be probed")
+		return 0, nil
+	}
+
+	res, err := reconcileOnce(t, r, sc)
+	if err != nil {
+		t.Fatalf("a missing reference is state to report, not an error: %v", err)
+	}
+	if res.RequeueAfter != 30*time.Second {
+		t.Errorf("requeue = %s, want the probe interval", res.RequeueAfter)
+	}
+	latest := readSpoke(t, r, sc)
+	wantCondition(t, latest, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonConfigRefNotFound)
+	cond := meta.FindStatusCondition(latest.Status.Conditions, v1beta1.SpokeClusterConditionCredentialValid)
+	if want := "ConfigMap " + sc.Namespace + "/absent not found"; cond.Message != want {
+		t.Errorf("message = %q, want %q", cond.Message, want)
+	}
+	if secretExists(t, r.Client, sc.Name) {
+		t.Errorf("no gateway secret may be written without the full config")
+	}
+})
+
+var _ = It("MapConfigMapEnqueuesReferringSpokes", func() {
+	t := GinkgoT()
+	a := configFromSpoke("cf-a", "account")
+	b := configFromSpoke("cf-b", "account")
+	other := configFromSpoke("cf-other", "different")
+	r := newTestReconciler(t, a, b, other, connectableSpoke("kubeconfig-spoke"))
+
+	reqs := r.mapConfigMap(context.Background(), &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{Name: "account", Namespace: a.Namespace},
+	})
+	got := map[string]bool{}
+	for _, req := range reqs {
+		got[req.Name] = true
+	}
+	if len(reqs) != 2 || !got["cf-a"] || !got["cf-b"] {
+		t.Fatalf("requests = %v, want cf-a and cf-b", reqs)
+	}
+
+	// A ConfigMap of the same name in another namespace is not referenced.
+	if reqs := r.mapConfigMap(context.Background(), &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{Name: "account", Namespace: "elsewhere"},
+	}); len(reqs) != 0 {
+		t.Fatalf("requests = %v, want none for another namespace", reqs)
+	}
+})

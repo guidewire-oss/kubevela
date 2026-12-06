@@ -18,6 +18,7 @@ package spokecluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -172,12 +173,6 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 	// A credentialProvider spoke has nothing to materialize: the gateway Secret names the
 	// provider and cluster-gateway resolves the credential on request.
 	if sc.Spec.Credential.Type == v1beta1.CredentialTypeCredentialProvider {
-		if p := sc.Spec.Credential.CredentialProvider; p != nil && len(p.ConfigFrom) > 0 {
-			msg := "configFrom is not supported yet"
-			setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonConfigRefNotFound, msg)
-			markConnectionUnobserved(status, reasonConfigRefNotFound, msg)
-			return r.finish(ctx, sc, status, probeInterval(sc), nil)
-		}
 		ref, err := credential.ProviderRefFor(sc.Spec.Credential)
 		if err != nil {
 			// Validate above already refuses everything ProviderRefFor does, so this is
@@ -185,6 +180,20 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 			setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonSpecInvalid, err.Error())
 			markConnectionUnobserved(status, reasonSpecInvalid, err.Error())
 			return r.finish(ctx, sc, status, probeInterval(sc), nil)
+		}
+		if len(sc.Spec.Credential.CredentialProvider.ConfigFrom) > 0 {
+			// Nothing is written until the whole config can be built; an existing gateway
+			// Secret keeps its last config. A missing object or key waits for the ConfigMap
+			// watch or the next pass; a failed read or a bad value is retried with backoff.
+			if ref.Config, err = credential.MergedConfig(ctx, r.secretReader(), sc); err != nil {
+				setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonConfigRefNotFound, err.Error())
+				markConnectionUnobserved(status, reasonConfigRefNotFound, err.Error())
+				var notFound *credential.ConfigRefNotFoundError
+				if errors.As(err, &notFound) {
+					err = nil
+				}
+				return r.finish(ctx, sc, status, probeInterval(sc), err)
+			}
 		}
 		return r.reconcileProviderConnect(ctx, sc, status, ref)
 	}
@@ -646,6 +655,9 @@ var ignoreOwnStatusWrites = predicate.Funcs{
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.record = recorder.NewAPIRecorder(mgr.GetEventRecorderFor(controllerName)).
 		WithAnnotations("controller", controllerName)
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1beta1.SpokeCluster{}, configMapRefIndex, configMapRefIndexKeys); err != nil {
+		return fmt.Errorf("unable to index SpokeClusters by configFrom ConfigMap: %w", err)
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: r.concurrentReconciles,
@@ -657,6 +669,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// rotations still wait for the next probe (APIReader re-reads them).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapKubeconfigSecret),
 			builder.WithPredicates(sourceKubeconfigSecretPredicate)).
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.mapConfigMap), builder.OnlyMetadata).
 		Complete(r)
 }
 

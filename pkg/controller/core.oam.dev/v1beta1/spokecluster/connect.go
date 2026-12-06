@@ -202,9 +202,10 @@ type Reconciler struct {
 	// spoke's. Discovery must therefore go through this client, never through Client.
 	SpokeReader client.Client
 
-	// SecretReader is an uncached hub reader for source kubeconfig Secrets. The
-	// manager caches Secrets only in the gateway namespace (RBAC-01); tenant-ns
-	// Gets must bypass that cache so we never start a cluster-wide Secret informer.
+	// SecretReader is an uncached hub reader for source kubeconfig Secrets and for the
+	// ConfigMaps and Secrets a configFrom refers to. The manager caches Secrets only in
+	// the gateway namespace (RBAC-01) and ConfigMaps only as metadata; tenant-ns Gets
+	// must bypass the cache so we never start a cluster-wide informer holding their data.
 	SecretReader client.Reader
 
 	record recorder.Recorder
