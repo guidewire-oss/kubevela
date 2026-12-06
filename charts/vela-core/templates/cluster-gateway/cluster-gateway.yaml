@@ -25,7 +25,7 @@ spec:
       imagePullSecrets:
       {{- toYaml . | nindent 8 }}
       {{- end }}
-      serviceAccountName: {{ include "kubevela.serviceAccountName" . }}
+      serviceAccountName: kubevela-cluster-gateway
       securityContext:
       {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -205,44 +205,4 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "kubevela.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
-{{- if .Values.multicluster.clusterGateway.credentialProviders.enabled }}
----
-# What cluster-gateway needs for the Provider credential type, on top of what it has:
-# read the provider registrations (ConfigMaps in its Secret namespace), and ask for a
-# token of the ServiceAccount it runs as, with an audience that names the provider it
-# calls. That ServiceAccount is vela-core's, which is cluster-admin unless
-# authentication.enabled is set, so this Role only matters in that case. It is written
-# out either way so the permission is visible and does not depend on cluster-admin.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: {{ include "kubevela.fullname" . }}:cluster-gateway:credential-providers
-  namespace: {{ .Release.Namespace }}
-  labels:
-  {{- include "kubevela.labels" . | nindent 4 }}
-rules:
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: [""]
-    resources: ["serviceaccounts/token"]
-    resourceNames: ["{{ include "kubevela.serviceAccountName" . | trim }}"]
-    verbs: ["create"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: {{ include "kubevela.fullname" . }}:cluster-gateway:credential-providers
-  namespace: {{ .Release.Namespace }}
-  labels:
-  {{- include "kubevela.labels" . | nindent 4 }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: {{ include "kubevela.fullname" . }}:cluster-gateway:credential-providers
-subjects:
-  - kind: ServiceAccount
-    name: {{ include "kubevela.serviceAccountName" . }}
-    namespace: {{ .Release.Namespace }}
-{{- end }}
 {{ end }}
