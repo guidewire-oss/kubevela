@@ -128,3 +128,43 @@ var _ = It("MapConfigMapEnqueuesReferringSpokes", func() {
 		t.Fatalf("requests = %v, want none for another namespace", reqs)
 	}
 })
+
+var _ = It("ArmSwitchWithMissingConfigRefRevokesStaticSecret", func() {
+	t := GinkgoT()
+	sc := configFromSpoke("spoke-switch", "absent")
+	// What the kubeconfig arm left behind one generation ago: a token in the hub.
+	old := gatewaySecretOwnedBy(sc.Name, sc.Namespace)
+	r := providerReconciler(t, sc, nil, old)
+
+	if _, err := reconcileOnce(t, r, sc); err != nil {
+		t.Fatalf("a missing reference is state to report, not an error: %v", err)
+	}
+	if secretExists(t, r.Client, sc.Name) {
+		t.Fatalf("the previous credential's gateway secret must not outlive an arm switch whose config cannot be built")
+	}
+	latest := readSpoke(t, r, sc)
+	wantCondition(t, latest, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonConfigRefNotFound)
+	wantCondition(t, latest, v1beta1.SpokeClusterConditionRegistered, metav1.ConditionFalse, reasonConfigRefNotFound)
+})
+
+var _ = It("MissingConfigRefKeepsLastProviderSecret", func() {
+	t := GinkgoT()
+	sc := configFromSpoke("spoke-keep", "absent")
+	last := gatewaySecretOwnedBy(sc.Name, sc.Namespace)
+	last.Labels = map[string]string{credentialTypeLabel: "Provider"}
+	last.Data = map[string][]byte{"provider": []byte("aws"), "provider-config": []byte(`{"region":"us-east-1"}`)}
+	setCondition(&sc.Status, v1beta1.SpokeClusterConditionRegistered, metav1.ConditionTrue, reasonSecretMaterialized, "gateway secret is up to date")
+	r := providerReconciler(t, sc, nil, last)
+
+	if _, err := reconcileOnce(t, r, sc); err != nil {
+		t.Fatalf("a missing reference is state to report, not an error: %v", err)
+	}
+	if got := string(readGatewaySecret(t, r.Client, sc.Name).Data["provider-config"]); got != `{"region":"us-east-1"}` {
+		t.Fatalf("provider-config = %s, want the last good config", got)
+	}
+	latest := readSpoke(t, r, sc)
+	cond := meta.FindStatusCondition(latest.Status.Conditions, v1beta1.SpokeClusterConditionRegistered)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Message == "gateway secret is up to date" {
+		t.Fatalf("Registered = %+v, must not claim the secret is up to date", cond)
+	}
+})

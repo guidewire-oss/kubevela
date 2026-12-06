@@ -24,6 +24,7 @@ import (
 
 	recorder "github.com/crossplane/crossplane-runtime/pkg/event"
 	pkgmulticluster "github.com/kubevela/pkg/multicluster"
+	clustercommon "github.com/oam-dev/cluster-gateway/pkg/common"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -183,15 +184,19 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 			return r.finish(ctx, sc, status, probeInterval(sc), nil)
 		}
 		if len(sc.Spec.Credential.CredentialProvider.ConfigFrom) > 0 {
-			// Nothing is written until the whole config can be built; an existing gateway
-			// Secret keeps its last config. A missing object or key waits for the ConfigMap
-			// watch or the next pass; a failed read or a bad value is retried with backoff.
+			// Nothing is written until the whole config can be built; an existing provider
+			// gateway Secret keeps its last config. A missing object or key waits for the
+			// ConfigMap watch or the next pass; a failed read or a bad value is retried with
+			// backoff.
 			if ref.Config, err = credential.MergedConfig(ctx, r.secretReader(), sc); err != nil {
 				setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonConfigRefNotFound, err.Error())
 				markConnectionUnobserved(status, reasonConfigRefNotFound, err.Error())
 				var notFound *credential.ConfigRefNotFoundError
 				if errors.As(err, &notFound) {
 					err = nil
+				}
+				if holdErr := r.holdGatewaySecret(ctx, sc, status); holdErr != nil {
+					return r.finish(ctx, sc, status, 0, holdErr)
 				}
 				return r.finish(ctx, sc, status, probeInterval(sc), err)
 			}
@@ -403,6 +408,31 @@ func (r *Reconciler) reconcileProviderConnect(ctx context.Context, sc *v1beta1.S
 	r.syncInventory(ctx, sc, status, nil, latency)
 
 	return r.finish(ctx, sc, status, probeInterval(sc), nil)
+}
+
+// holdGatewaySecret decides what happens to the gateway Secret while a provider spoke's
+// config cannot be built. A provider Secret keeps its last good config. Any other Secret
+// this SpokeCluster owns was written by the kubeconfig arm and still holds that
+// credential, so it is deleted: an arm switch with a mistyped reference must not leave a
+// token on the hub that cluster-gateway keeps serving.
+func (r *Reconciler) holdGatewaySecret(ctx context.Context, sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus) error {
+	secret := &corev1.Secret{}
+	err := r.Get(ctx, gatewaySecretKey(sc), secret)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to read gateway secret %s: %w", gatewaySecretKey(sc), err)
+	}
+	if err == nil && verifyAdoptable(sc, secret) == nil &&
+		secret.Labels[clustercommon.LabelKeyClusterCredentialType] == credential.GatewayCredentialTypeProvider {
+		setCondition(status, v1beta1.SpokeClusterConditionRegistered, metav1.ConditionTrue, reasonSecretMaterialized,
+			"gateway secret keeps the last config that could be built; configFrom cannot be resolved")
+		return nil
+	}
+	if err := r.deleteGatewaySecret(ctx, sc); err != nil {
+		return fmt.Errorf("failed to revoke the gateway secret of the previous credential: %w", err)
+	}
+	setCondition(status, v1beta1.SpokeClusterConditionRegistered, metav1.ConditionFalse, reasonConfigRefNotFound,
+		"no gateway secret until configFrom can be resolved")
+	return nil
 }
 
 // isProviderCredentialReason reports whether a CredentialValid reason was set by the
