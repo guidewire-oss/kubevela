@@ -410,7 +410,7 @@ builtinDefinitions:
 ## @param multicluster.clusterGateway.replicaCount ClusterGateway replica count
 ## @param multicluster.clusterGateway.port ClusterGateway port
 ## @param multicluster.clusterGateway.image.repository ClusterGateway image repository
-## @param multicluster.clusterGateway.image.tag ClusterGateway image tag, optionally with an @sha256 digest to pin the image
+## @param multicluster.clusterGateway.image.tag ClusterGateway image tag, optionally with an @sha256 digest to pin the image. With secure TLS on and cert-manager off, the chart starts cluster-gateway with --cluster-gateway-tls-secret, which needs a cluster-gateway release that manages its own serving cert; the default tag predates it and must be moved when that release exists
 ## @param multicluster.clusterGateway.image.pullPolicy ClusterGateway image pull policy
 ## @param multicluster.clusterGateway.resources.requests.cpu ClusterGateway cpu request
 ## @param multicluster.clusterGateway.resources.requests.memory ClusterGateway memory request
@@ -435,6 +435,11 @@ multicluster:
     port: 9443
     image:
       repository: oamdev/cluster-gateway
+      # This chart starts cluster-gateway with --cluster-gateway-tls-secret and
+      # --cluster-gateway-cert-dir (secure TLS on, cert-manager off), so cluster-gateway
+      # manages its own serving cert. This tag predates that: move it to the first
+      # cluster-gateway release with self-managed serving certs once it exists. Until
+      # then, set a tag built with it, or the gateway exits on an unknown flag.
       tag: v1.10.0-alpha.1@sha256:a5c092758b77aead90e05142e465796e4a65ec38d66b1a3cbc12f8593bb9063b
       pullPolicy: IfNotPresent
     resources:

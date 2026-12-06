@@ -154,6 +154,8 @@ helm install vela-core charts/vela-core -n vela-system --create-namespace \
   --set featureGates.enableClusterInfrastructure=true
 ```
 
+cluster-gateway manages its own serving certificate: the chart starts it with `--cluster-gateway-tls-secret` unless `multicluster.clusterGateway.secureTLS.certManager.enabled=true`. That flag needs a cluster-gateway release with self-managed serving certificates. The chart's default `multicluster.clusterGateway.image.tag` predates it and moves once that release exists; until then, set the tag to an image built with it, or cluster-gateway exits on an unknown flag and vela-core never becomes ready.
+
 For production, prefer cert-manager so the validating webhook can use `failurePolicy: Fail` from the first apply (by default vela-cluster-core generates its own webhook certificate at startup and keeps `Ignore` until its webhook server serves, then sets the CA and policy itself):
 
 ```
