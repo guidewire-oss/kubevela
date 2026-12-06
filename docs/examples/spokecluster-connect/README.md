@@ -86,8 +86,26 @@ credentialProvider:
 - vela-cluster-core merges the `configFrom` items in order, then the inline `config`. Objects merge key by key; lists and scalars are replaced. The value under each key is a YAML or JSON object.
 - The schema check and `provider-config` use the merged result. cluster-gateway reads only the gateway Secret and never follows a reference.
 - References stay in the SpokeCluster's namespace. A missing object or key gives `CredentialValid=False` with reason `ConfigRefNotFound`; the webhook admits the SpokeCluster with a warning.
-- A changed ConfigMap is picked up at once for every SpokeCluster that refers to it. A changed Secret is picked up at the next periodic reconcile, within five minutes, because vela-cluster-core does not watch Secrets outside the cluster-gateway namespace.
+- A changed ConfigMap is picked up at once for every SpokeCluster that refers to it. A changed Secret is picked up at the next probe (every `probeIntervalSeconds`, 30 s by default), because vela-cluster-core does not watch Secrets outside the cluster-gateway namespace and re-reads a referenced Secret on every pass.
 - A `secretRef` is for teams that keep shared settings in Secrets. Its values still end up in `provider-config`, so the merged config must not hold a credential.
+
+## Inventory
+
+After a successful probe, vela-cluster-core reads the spoke's inventory into `status.clusterInfo`: cluster ID (the UID of `kube-system`), Kubernetes version, nodes (total, ready, by zone, OS/arch, kubelet and runtime versions), CPU and memory capacity, allocatable and usage, allocatable pod slots and running pods. Every value comes from the spoke's API server through cluster-gateway; no cloud API is called. The read runs at most once per `--inventory-interval` (chart value `clusterCore.inventoryInterval`, default `5m`; `0s` reads on every probe), and every read has the spoke's probe timeout as its deadline.
+
+What the hub identity needs on the spoke is in `09-spoke-least-privilege-rbac.yaml`: `get` on `/version`, `get` on namespace `kube-system`, `list` on nodes and pods, and `list` on `nodes` in `metrics.k8s.io`. Usage comes from `metrics.k8s.io`, so **metrics-server is required on every spoke**.
+
+Three reasons are specific to the inventory:
+
+| Reason | Condition | Meaning |
+|---|---|---|
+| `MetricsUnavailable` | `InfoSynced=False` | `metrics.k8s.io` did not answer. Nodes and capacity are still reported; usage is not. Install metrics-server on the spoke |
+| `InventoryForbidden` | `InfoSynced=False` | The spoke refused one of the reads above. Bind the rules from `09-spoke-least-privilege-rbac.yaml`. The spoke stays `Connected` |
+| `ClusterIDChanged` | `Connected=False` | The spoke answered with a different `kube-system` UID than before: its endpoint now reaches another cluster. The previous `clusterInfo` is kept |
+
+`ClusterIDChanged` clears in one of two ways. Any change to the SpokeCluster `spec` (for example a new `secretRef`, or a bump of `probeIntervalSeconds` if the new cluster is the one you want) makes the next inventory the new reference. Or the old cluster answers again, which is seen at the next inventory read. A kubeconfig spoke whose source Secret was re-pointed at a new cluster on purpose therefore needs a spec change too, because editing the Secret alone does not change the spec. While `ClusterIDChanged` or `InventoryForbidden` stands, the inventory is still read only once per inventory interval.
+
+On a large spoke the pod count is the most expensive read: pods are listed as metadata only, in pages of 500, up to a bounded number of pages per read.
 
 ## What the kubeconfig must look like
 
@@ -120,7 +138,7 @@ vela-cluster-core is stricter than `kubectl`. The admission webhook and the cont
 | `06-spokecluster-orphan.yaml` | `deletionPolicy: orphan` |
 | `07-spokecluster-phase2-stubs.yaml` | `blueprintRef` / `rolloutStrategyRef` accepted and ignored; `infraProvisioning` is denied (see 08) |
 | `08-invalid-examples.yaml` | Cases that should be rejected, with the expected error |
-| `09-spoke-least-privilege-rbac.yaml` | Spoke-side ServiceAccount, ClusterRole, and binding for connect probes (not cluster-admin) |
+| `09-spoke-least-privilege-rbac.yaml` | Spoke-side ServiceAccount, ClusterRole, and binding for the probe and the inventory (not cluster-admin) |
 | `10-networkpolicy.yaml` | Hub NetworkPolicy example for cluster-core (webhook, metrics, egress via cluster-gateway). The chart renders the same policy with `clusterCore.networkPolicy.enabled=true` (off by default); keep this file as a hand-apply reference |
 | `99-gateway-secret-reference.yaml` | What the controller produces, for reading only |
 

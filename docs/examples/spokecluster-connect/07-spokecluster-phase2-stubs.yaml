@@ -34,7 +34,7 @@ spec:
 #   spec.patches[]           deferred until ClusterBlueprint exists
 #   spec.maintenance         deferred until ClusterPlane exists
 #   spec.managementScope     named in the epic, never implemented
-#   status.workerNodes       folded into status.clusterInfo.nodeCount
-#   status.controlPlaneNodes folded into status.clusterInfo.nodeCount
-#   status.podCapacity       not carried
+#   status.workerNodes       folded into status.clusterInfo.nodes.total
+#   status.controlPlaneNodes folded into status.clusterInfo.nodes.total
+#   status.podCapacity       status.clusterInfo.pods.allocatable
 #   status.connectionStatus  the real field is status.connection
