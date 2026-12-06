@@ -543,3 +543,31 @@ var _ = It("DiscoverProviderSpokeDropsEndpointOfPreviousCredential", func() {
 		}
 	}
 })
+
+// configFrom is in the API but not acted on yet: the spoke reports ConfigRefNotFound and
+// no gateway Secret is written.
+var _ = It("ReconcileProviderSpokeWithConfigFromIsNotSupportedYet", func() {
+	t := GinkgoT()
+	sc := providerSpoke("spoke-cf")
+	sc.Spec.Credential.CredentialProvider.ConfigFrom = []v1beta1.ConfigSource{
+		{ConfigMapRef: &v1beta1.ConfigKeyRef{Name: "shared", Key: "config"}},
+	}
+	r := providerReconciler(t, sc, nil)
+	r.probeFn = func(_ context.Context, _ *v1beta1.SpokeCluster) (time.Duration, error) {
+		t.Errorf("a configFrom spoke must not be probed")
+		return 0, nil
+	}
+
+	if _, err := reconcileOnce(t, r, sc); err != nil {
+		t.Fatalf("an unsupported field is state to report: %v", err)
+	}
+	latest := readSpoke(t, r, sc)
+	wantCondition(t, latest, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonConfigRefNotFound)
+	cond := meta.FindStatusCondition(latest.Status.Conditions, v1beta1.SpokeClusterConditionCredentialValid)
+	if cond.Message != "configFrom is not supported yet" {
+		t.Errorf("message = %q", cond.Message)
+	}
+	if secretExists(t, r.Client, sc.Name) {
+		t.Errorf("no gateway secret may be written for a configFrom spoke")
+	}
+})

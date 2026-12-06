@@ -265,6 +265,18 @@ var _ = Describe("ValidatingHandler", func() {
 			}
 		})
 
+		It("admits a configFrom spoke with a warning and no schema check", func() {
+			sc := validProviderSpoke()
+			sc.Spec.Credential.CredentialProvider.Config = &runtime.RawExtension{Raw: []byte(`{"roleArn":"not-an-arn"}`)}
+			sc.Spec.Credential.CredentialProvider.ConfigFrom = []v1beta1.ConfigSource{
+				{ConfigMapRef: &v1beta1.ConfigKeyRef{Name: "shared", Key: "config"}},
+			}
+			resp := handle(handlerWith(registration("cluster-credential-provider-aws", "aws", awsProviderTemplate)), sc)
+			gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
+			gomega.Expect(resp.Warnings).To(gomega.HaveLen(1))
+			gomega.Expect(resp.Warnings[0]).To(gomega.ContainSubstring("checked at reconcile"))
+		})
+
 		It("does not look up a registration for a kubeconfig spoke", func() {
 			resp := handle(handlerWith(), validKubeconfigSpoke())
 			gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)

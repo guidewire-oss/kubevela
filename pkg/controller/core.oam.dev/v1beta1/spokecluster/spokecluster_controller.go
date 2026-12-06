@@ -102,6 +102,9 @@ const (
 	reasonConfigInvalid         = "ConfigInvalid"
 )
 
+// reasonConfigRefNotFound reports a credentialProvider config source that cannot be read.
+const reasonConfigRefNotFound = "ConfigRefNotFound"
+
 // Reconcile brings one SpokeCluster's status in line with the spoke's live state.
 //
 // The order is fixed: fetch, deletion dispatch, finalizer, then connect. The finalizer is
@@ -164,6 +167,12 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 	// A credentialProvider spoke has nothing to materialize: the gateway Secret names the
 	// provider and cluster-gateway resolves the credential on request.
 	if sc.Spec.Credential.Type == v1beta1.CredentialTypeCredentialProvider {
+		if p := sc.Spec.Credential.CredentialProvider; p != nil && len(p.ConfigFrom) > 0 {
+			msg := "configFrom is not supported yet"
+			setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonConfigRefNotFound, msg)
+			markConnectionUnobserved(status, reasonConfigRefNotFound, msg)
+			return r.finish(ctx, sc, status, probeInterval(sc), nil)
+		}
 		ref, err := credential.ProviderRefFor(sc.Spec.Credential)
 		if err != nil {
 			// Validate above already refuses everything ProviderRefFor does, so this is

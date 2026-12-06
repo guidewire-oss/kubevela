@@ -93,6 +93,9 @@ func (h *ValidatingHandler) validateProviderConfig(ctx context.Context, sc *v1be
 	if ref == nil || h.Client == nil || h.GatewayNamespace == "" {
 		return nil, nil
 	}
+	if len(sc.Spec.Credential.CredentialProvider.ConfigFrom) > 0 {
+		return []string{fmt.Sprintf("provider %q takes config from configFrom; the provider config is checked at reconcile, not at admission", ref.Name)}, nil
+	}
 	list := &corev1.ConfigMapList{}
 	if err := h.Client.List(ctx, list, client.InNamespace(h.GatewayNamespace),
 		client.MatchingLabels{credential.LabelKeyProviderRegistration: ref.Name}); err != nil {
