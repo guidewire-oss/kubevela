@@ -66,6 +66,15 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 		if err := h.Decoder.Decode(req, sc); err != nil {
 			return admission.Errored(http.StatusBadRequest, err)
 		}
+		// An update that leaves spec alone, such as the controller releasing its
+		// finalizer or writing status, cannot make the object any worse. It is
+		// admitted before Validate, so a stored object that no longer validates
+		// (one written with the removed aws arm, say) can still be deleted.
+		old := &v1beta1.SpokeCluster{}
+		isUpdate := req.Operation == admissionv1.Update && h.Decoder.DecodeRaw(req.OldObject, old) == nil
+		if isUpdate && apiequality.Semantic.DeepEqual(old.Spec, sc.Spec) {
+			return admission.ValidationResponse(true, "")
+		}
 		if errs := Validate(sc); len(errs) > 0 {
 			return admission.Denied(errs.ToAggregate().Error())
 		}
@@ -73,15 +82,10 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 			return admission.Denied(errs.ToAggregate().Error())
 		}
 		// The credential checks read objects that can change after admission.
-		// An update that leaves the credential alone, such as the controller
-		// releasing its finalizer, must not fail on them; reconcile reports
-		// such a change instead.
-		if req.Operation == admissionv1.Update {
-			old := &v1beta1.SpokeCluster{}
-			if err := h.Decoder.DecodeRaw(req.OldObject, old); err == nil &&
-				apiequality.Semantic.DeepEqual(old.Spec.Credential, sc.Spec.Credential) {
-				return admission.ValidationResponse(true, "")
-			}
+		// An update that leaves the credential alone must not fail on them;
+		// reconcile reports such a change instead.
+		if isUpdate && apiequality.Semantic.DeepEqual(old.Spec.Credential, sc.Spec.Credential) {
+			return admission.ValidationResponse(true, "")
 		}
 		validateArm := h.validateProviderConfig
 		if sc.Spec.Credential.Type == v1beta1.CredentialTypeKubeconfig {

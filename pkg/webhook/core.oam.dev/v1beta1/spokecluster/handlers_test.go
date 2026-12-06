@@ -429,6 +429,30 @@ var _ = Describe("ValidatingHandler kubeconfig credential", func() {
 			gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
 		})
 
+		// What an object stored with the removed aws arm reads back as once the CRD is
+		// replaced: the arm is pruned, type aws is kept.
+		storedAWSSpoke := func() *v1beta1.SpokeCluster {
+			sc := validKubeconfigSpoke()
+			sc.Spec.Credential = v1beta1.CredentialSpec{Type: v1beta1.CredentialType("aws")}
+			sc.Finalizers = []string{"spokecluster.core.oam.dev/finalizer"}
+			return sc
+		}
+
+		It("admits a metadata-only update of a stored object that no longer validates", func() {
+			sc := storedAWSSpoke()
+			sc.Finalizers = nil
+			resp := update(storedAWSSpoke(), sc)
+			gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
+		})
+
+		It("still validates a stored object that no longer validates when its spec changes", func() {
+			sc := storedAWSSpoke()
+			sc.Spec.ProbeIntervalSeconds = 60
+			resp := update(storedAWSSpoke(), sc)
+			gomega.Expect(resp.Allowed).To(gomega.BeFalse())
+			gomega.Expect(resp.Result.Message).To(gomega.ContainSubstring("spec.credential.type"))
+		})
+
 		It("checks when the credential changes", func() {
 			old := validKubeconfigSpoke()
 			old.Spec.Credential.Kubeconfig.SecretRef.Name = "previous"

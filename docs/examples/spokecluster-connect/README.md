@@ -194,3 +194,28 @@ To convert a joined cluster:
 2. `vela cluster spokes create <name> --kubeconfig ./spoke.kubeconfig`
 
 Or keep the join registration and create a SpokeCluster under a different name. Existing join clusters keep working without any change.
+
+## Migrating from the `aws` arm
+
+Earlier versions had a typed `aws` arm (`type: aws` with `authMode`, `clusterName`, `region`, `roleArn`, `externalId`). It is gone. A SpokeCluster stored with it reads back after the CRD upgrade with the `aws` block pruned and `type: aws` kept. Such an object:
+
+- reports `CredentialValid=False` with reason `SpecInvalid`, and the controller stops touching its gateway Secret. The token in that Secret was minted by the old controller and expires within 15 minutes; nothing renews it.
+- can still be deleted. The webhook admits an update that leaves `spec` unchanged, so the controller can release its finalizer.
+- cannot be edited in any other way until its spec is valid again.
+
+Move it to the `credentialProvider` arm, keeping the name, before or right after the upgrade:
+
+```yaml
+spec:
+  credential:
+    type: credentialProvider
+    credentialProvider:
+      name: aws
+      config:                        # the old aws fields, minus authMode
+        clusterName: atmos-spoke-b
+        region: us-west-2
+        roleArn: arn:aws:iam::222222222222:role/vela-spoke-b
+        externalId: us-west-2/111111111111/hub1/vela-system/credential-provider-aws
+```
+
+Apply it over the old object (`kubectl apply`, or `kubectl edit`), or delete the SpokeCluster and create it again. Install the `aws` provider first and bind the AWS identity to the provider's ServiceAccount: the role's trust policy has to trust that identity now, not vela-cluster-core's, and the external ID has to match what the provider's allowlist expects (see `spokecluster-provider-aws.yaml`).
