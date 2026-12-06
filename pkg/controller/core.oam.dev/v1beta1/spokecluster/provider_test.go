@@ -320,18 +320,26 @@ var _ = It("ProviderFailureCause", func() {
 		t.Errorf("message fallback = %q", message)
 	}
 
-	// Flattened into text by a hop that dropped the Status.
-	if got, _, ok := providerFailureCause(errors.New(`an error on the server ("ProviderNotRegistered: provider \"aws\" is not registered") has prevented the request from succeeding`)); !ok || got != reasonProviderNotRegistered {
-		t.Errorf("text fallback: got (%q, %v)", got, ok)
+	// CAMismatch is a cause too, though not a credential one: the caller reports it on
+	// Connected.
+	if got, _, ok := providerFailureCause(gatewayCause(503, reasonCAMismatch, "x509: unknown authority")); !ok || got != reasonCAMismatch {
+		t.Errorf("CAMismatch: got (%q, %v)", got, ok)
 	}
 
+	// Only details.causes[0] is the gateway's answer.
+	second := gatewayCause(503, reasonAccessDenied, "no").(*apierrors.StatusError)
+	second.ErrStatus.Details.Causes = append([]metav1.StatusCause{{Type: metav1.CauseTypeUnexpectedServerResponse, Message: "x"}},
+		second.ErrStatus.Details.Causes...)
+
 	for name, err := range map[string]error{
-		"nil":                nil,
-		"timeout":            context.DeadlineExceeded,
-		"spoke 401":          apierrors.NewUnauthorized("token rejected"),
-		"spoke 403":          apierrors.NewForbidden(v1beta1.SpokeClusterGVR.GroupResource(), "x", errors.New("rbac")),
-		"unrelated cause":    &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Details: &metav1.StatusDetails{Causes: []metav1.StatusCause{{Type: metav1.CauseTypeUnexpectedServerResponse, Message: "x"}}}}},
-		"word inside a word": errors.New("MyAccessDeniedHandler failed"),
+		"nil":                    nil,
+		"timeout":                context.DeadlineExceeded,
+		"spoke 401":              apierrors.NewUnauthorized("token rejected"),
+		"spoke 403":              apierrors.NewForbidden(v1beta1.SpokeClusterGVR.GroupResource(), "x", errors.New("rbac")),
+		"unrelated cause":        &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Details: &metav1.StatusDetails{Causes: []metav1.StatusCause{{Type: metav1.CauseTypeUnexpectedServerResponse, Message: "x"}}}}},
+		"known reason not first": second,
+		// A reason in flattened text is not read: the gateway's answer is the Status.
+		"reason only in text": errors.New(`an error on the server ("ProviderNotRegistered: provider \"aws\" is not registered") has prevented the request from succeeding`),
 	} {
 		if reason, _, ok := providerFailureCause(err); ok {
 			t.Errorf("%s: must not be read as a provider cause, got %q", name, reason)
@@ -341,56 +349,64 @@ var _ = It("ProviderFailureCause", func() {
 
 // The cause has to survive the real client path, not just a hand-built StatusError: the
 // probe goes through client-go, which decides whether to retry and how to decode the body.
+// One fake gateway answer per reason, in the shape cluster-gateway sends.
 var _ = It("ProbeReadsCauseFromGatewayResponse", func() {
 	t := GinkgoT()
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		calls.Add(1)
-		if !strings.HasSuffix(req.URL.Path, "/clustergateways/spoke-b/proxy/apis") {
-			t.Errorf("unexpected probe path %s", req.URL.Path)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		// What makes client-go retry a 5xx. The probe must not.
-		w.Header().Set("Retry-After", "1")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_ = json.NewEncoder(w).Encode(metav1.Status{
-			TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
-			Status:   metav1.StatusFailure,
-			Code:     http.StatusServiceUnavailable,
-			Reason:   metav1.StatusReasonServiceUnavailable,
-			Message:  "credential provider is unavailable",
-			Details: &metav1.StatusDetails{
-				RetryAfterSeconds: 1,
-				Causes: []metav1.StatusCause{{
-					Type:    metav1.CauseType(reasonProviderUnavailable),
-					Message: `provider "aws": dial tcp 10.0.0.9:8443: connect: connection refused`,
-				}},
-			},
+	for _, reason := range append(append([]string{}, providerFailureReasons...), reasonCAMismatch) {
+		By(reason, func() {
+			code := http.StatusServiceUnavailable
+			if reason == reasonAccessDenied {
+				code = http.StatusForbidden
+			}
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				calls.Add(1)
+				if !strings.HasSuffix(req.URL.Path, "/clustergateways/spoke-b/proxy/apis") {
+					t.Errorf("unexpected probe path %s", req.URL.Path)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				// What makes client-go retry a 5xx. The probe must not.
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(code)
+				_ = json.NewEncoder(w).Encode(metav1.Status{
+					TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+					Status:   metav1.StatusFailure,
+					Code:     int32(code),
+					Message:  "cluster-gateway could not get a credential",
+					Details: &metav1.StatusDetails{
+						RetryAfterSeconds: 1,
+						Causes: []metav1.StatusCause{{
+							Type:    metav1.CauseType(reason),
+							Message: `provider "aws": detail for ` + reason,
+						}},
+					},
+				})
+			}))
+			defer server.Close()
+
+			sc := providerSpoke("spoke-b")
+			r := newTestReconciler(t, sc)
+			r.Config = &rest.Config{Host: server.URL}
+
+			start := time.Now()
+			_, err := r.probe(context.Background(), sc)
+			if err == nil {
+				t.Fatalf("probe must fail on a %d", code)
+			}
+			got, message, ok := providerFailureCause(err)
+			if !ok || got != reason {
+				t.Fatalf("cause = (%q, %v), want %s; err: %v", got, ok, reason, err)
+			}
+			if !strings.Contains(message, "detail for "+reason) {
+				t.Errorf("message must carry the provider's words, got %q", message)
+			}
+			if n := calls.Load(); n != 1 {
+				t.Errorf("probe made %d requests, want 1: a retried 503 loses the cause to the probe timeout", n)
+			}
+			if elapsed := time.Since(start); elapsed > 900*time.Millisecond {
+				t.Errorf("probe took %s; it must not sleep on Retry-After", elapsed)
+			}
 		})
-	}))
-	defer server.Close()
-
-	sc := providerSpoke("spoke-b")
-	r := newTestReconciler(t, sc)
-	r.Config = &rest.Config{Host: server.URL}
-
-	start := time.Now()
-	_, err := r.probe(context.Background(), sc)
-	if err == nil {
-		t.Fatalf("probe must fail on a 503")
-	}
-	reason, message, ok := providerFailureCause(err)
-	if !ok || reason != reasonProviderUnavailable {
-		t.Fatalf("cause = (%q, %v), want ProviderUnavailable; err: %v", reason, ok, err)
-	}
-	if !strings.Contains(message, "connection refused") {
-		t.Errorf("message must carry the provider's words, got %q", message)
-	}
-	if got := calls.Load(); got != 1 {
-		t.Errorf("probe made %d requests, want 1: a retried 503 loses the cause to the probe timeout", got)
-	}
-	if elapsed := time.Since(start); elapsed > 900*time.Millisecond {
-		t.Errorf("probe took %s; it must not sleep on Retry-After", elapsed)
 	}
 })
 
@@ -542,6 +558,52 @@ var _ = It("DiscoverProviderSpokeDropsEndpointOfPreviousCredential", func() {
 			t.Errorf("provider pass %d: endpoint = %+v, want empty", pass, after.Status.ClusterInfo)
 		}
 	}
+})
+
+// A spoke whose serving certificate does not verify against the CA the provider returned
+// is not a credential failure: Connected=False with CAMismatch, and CredentialValid keeps
+// what it said.
+var _ = It("ReconcileProviderSpokeReportsCAMismatchOnConnected", func() {
+	t := GinkgoT()
+	sc := providerSpoke("spoke-b")
+	r := providerReconciler(t, sc, nil)
+	if _, err := reconcileOnce(t, r, sc); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	r.probeFn = func(_ context.Context, _ *v1beta1.SpokeCluster) (time.Duration, error) {
+		return 0, gatewayCause(503, reasonCAMismatch, "x509: certificate signed by unknown authority")
+	}
+	if _, err := reconcileOnce(t, r, sc); err != nil {
+		t.Fatalf("a CA mismatch is state to report, not a reconcile error: %v", err)
+	}
+	latest := readSpoke(t, r, sc)
+	wantCondition(t, latest, v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonCAMismatch)
+	wantCondition(t, latest, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionTrue, reasonProviderResolved)
+	cond := meta.FindStatusCondition(latest.Status.Conditions, v1beta1.SpokeClusterConditionConnected)
+	if !strings.Contains(cond.Message, `provider "aws"`) || !strings.Contains(cond.Message, "unknown authority") {
+		t.Errorf("message must name the provider and carry the gateway's message, got %q", cond.Message)
+	}
+	if latest.Status.Connection != v1beta1.ConnectionStateDisconnected {
+		t.Errorf("connection = %s, want Disconnected", latest.Status.Connection)
+	}
+
+	// After a credential refusal, a CA mismatch does not keep the refusal.
+	r.probeFn = func(_ context.Context, _ *v1beta1.SpokeCluster) (time.Duration, error) {
+		return 0, gatewayCause(403, reasonAccessDenied, "not on the allowlist")
+	}
+	if _, err := reconcileOnce(t, r, sc); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	r.probeFn = func(_ context.Context, _ *v1beta1.SpokeCluster) (time.Duration, error) {
+		return 0, gatewayCause(503, reasonCAMismatch, "x509: certificate signed by unknown authority")
+	}
+	if _, err := reconcileOnce(t, r, sc); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	latest = readSpoke(t, r, sc)
+	wantCondition(t, latest, v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonCAMismatch)
+	wantCondition(t, latest, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionUnknown, reasonProviderPending)
 })
 
 // configFrom is in the API but not acted on yet: the spoke reports ConfigRefNotFound and

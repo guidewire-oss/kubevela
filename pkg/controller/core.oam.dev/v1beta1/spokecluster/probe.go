@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
@@ -102,9 +101,6 @@ var providerFailureReasons = []string{
 	reasonConfigInvalid,
 }
 
-// providerFailureWord matches one of the reasons as a whole word in free text.
-var providerFailureWord = regexp.MustCompile(`\b(` + strings.Join(providerFailureReasons, "|") + `)\b`)
-
 func isProviderFailureReason(reason string) bool {
 	for _, known := range providerFailureReasons {
 		if reason == known {
@@ -114,40 +110,33 @@ func isProviderFailureReason(reason string) bool {
 	return false
 }
 
-// providerFailureCause reads why cluster-gateway could not get a credential out of a
-// probe error. ok is false when the error names no such cause, which is every failure
-// that is not about the provider: an unreachable spoke, a rejected token, a timeout.
+// providerFailureCause reads the cause cluster-gateway named for a refused proxy request:
+// one of the provider failure reasons, or CAMismatch. ok is false for every other failure:
+// an unreachable spoke, a rejected token, a timeout.
 //
-// The cause is carried as details.causes on the Status that cluster-gateway returns, with
-// the reason in the cause's reason field and the provider's own words in its message.
-// client-go turns that body back into an APIStatus error, so the structured form is read
-// first. The text match after it is a fallback for a proxy hop that flattened the Status
-// into a string; it only ever picks out one of the six known words.
+// The cause is details.causes[0] on the Status cluster-gateway returns, with the reason in
+// the cause's reason field and the provider's own words in its message. client-go turns
+// that body back into an APIStatus error. Nothing else is read: a reason that appears only
+// in free text is not the gateway's answer.
 func providerFailureCause(err error) (reason, message string, ok bool) {
-	if err == nil {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
 		return "", "", false
 	}
-	var status apierrors.APIStatus
-	if errors.As(err, &status) {
-		st := status.Status()
-		if st.Details != nil {
-			for _, cause := range st.Details.Causes {
-				if !isProviderFailureReason(string(cause.Type)) {
-					continue
-				}
-				message = cause.Message
-				if message == "" {
-					message = st.Message
-				}
-				return string(cause.Type), message, true
-			}
-		}
+	st := status.Status()
+	if st.Details == nil || len(st.Details.Causes) == 0 {
+		return "", "", false
 	}
-	text := err.Error()
-	if word := providerFailureWord.FindString(text); word != "" {
-		return word, text, true
+	cause := st.Details.Causes[0]
+	reason = string(cause.Type)
+	if !isProviderFailureReason(reason) && reason != reasonCAMismatch {
+		return "", "", false
 	}
-	return "", "", false
+	message = cause.Message
+	if message == "" {
+		message = st.Message
+	}
+	return reason, message, true
 }
 
 // describeProbeFailure renders a probe error for status.conditions.

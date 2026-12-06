@@ -105,6 +105,11 @@ const (
 // reasonConfigRefNotFound reports a credentialProvider config source that cannot be read.
 const reasonConfigRefNotFound = "ConfigRefNotFound"
 
+// reasonCAMismatch is the cause cluster-gateway names when the spoke's serving certificate
+// does not verify against the CA the provider returned. It goes on Connected, not on
+// CredentialValid: the credential was resolved, the spoke's identity was not.
+const reasonCAMismatch = "CAMismatch"
+
 // Reconcile brings one SpokeCluster's status in line with the spoke's live state.
 //
 // The order is fixed: fetch, deletion dispatch, finalizer, then connect. The finalizer is
@@ -337,9 +342,10 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 //   - the probe went through: True, ProviderResolved.
 //   - cluster-gateway refused to proxy and named a cause: False, with that cause as the
 //     reason (one of the six provider reasons) and the provider's message.
-//   - the probe failed for any other reason: the credential was not what failed, or
-//     nothing says so. A previous True is left alone; a previous provider failure is not
-//     kept, because it describes a refusal that did not just happen.
+//   - the probe failed for any other reason, CAMismatch included (reported on Connected):
+//     the credential was not what failed, or nothing says so. A previous True is left
+//     alone; a previous provider failure is not kept, because it describes a refusal that
+//     did not just happen.
 func (r *Reconciler) reconcileProviderConnect(ctx context.Context, sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus, ref *credential.ProviderRef) (ctrl.Result, error) {
 	// A spoke that was a kubeconfig spoke a moment ago may still have a credential cached
 	// under the same key. It must not outlive the switch.
@@ -365,7 +371,8 @@ func (r *Reconciler) reconcileProviderConnect(ctx context.Context, sc *v1beta1.S
 	status.LastProbeTime = &probedAt
 	if probeErr != nil {
 		status.Connection = v1beta1.ConnectionStateDisconnected
-		if reason, message, ok := providerFailureCause(probeErr); ok {
+		reason, message, ok := providerFailureCause(probeErr)
+		if ok && reason != reasonCAMismatch {
 			// Not describeProbeFailure: it would read the 503 or 403 that carries the cause
 			// as an unreachable spoke or as missing RBAC on the spoke, and neither is true.
 			// The request never left cluster-gateway.
@@ -377,8 +384,14 @@ func (r *Reconciler) reconcileProviderConnect(ctx context.Context, sc *v1beta1.S
 			klog.InfoS("Provider could not resolve a credential for the spoke", "spokecluster", klog.KObj(sc),
 				"provider", ref.Name, "reason", reason, "message", message)
 		} else {
-			setCondition(status, v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonProbeFailed,
-				describeProbeFailure(sc, endpointHint, probeErr))
+			if ok {
+				setCondition(status, v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonCAMismatch,
+					fmt.Sprintf("spoke %q: its serving certificate does not verify against the CA provider %q returned: %s",
+						sc.Name, ref.Name, message))
+			} else {
+				setCondition(status, v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonProbeFailed,
+					describeProbeFailure(sc, endpointHint, probeErr))
+			}
 			if cond := meta.FindStatusCondition(status.Conditions, v1beta1.SpokeClusterConditionCredentialValid); cond != nil && cond.Status == metav1.ConditionFalse {
 				setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionUnknown, reasonProviderPending,
 					fmt.Sprintf("provider %q: the last probe failed without a credential cause; see the Connected condition", ref.Name))
@@ -522,7 +535,7 @@ func statusNeedsWrite(prev, next v1beta1.SpokeClusterStatus) bool {
 
 func probeFailedLastProbeAdvanced(prev, next v1beta1.SpokeClusterStatus) bool {
 	cond := meta.FindStatusCondition(next.Conditions, v1beta1.SpokeClusterConditionConnected)
-	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != reasonProbeFailed {
+	if cond == nil || cond.Status != metav1.ConditionFalse || (cond.Reason != reasonProbeFailed && cond.Reason != reasonCAMismatch) {
 		return false
 	}
 	if next.LastProbeTime == nil {
