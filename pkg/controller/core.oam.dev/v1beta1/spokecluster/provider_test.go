@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/pkg/spokecluster/credential"
@@ -634,5 +635,72 @@ var _ = It("ProviderRegistrationSecretIsNeverTouched", func() {
 	wantCondition(t, readSpoke(t, r, sc), v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonSpecInvalid)
 	if _, ok := latest().Data["schema.json"]; !ok {
 		t.Fatalf("a provider registration was rewritten by reconcile")
+	}
+})
+
+// The registration guard holds on every path that deletes a gateway Secret: reconcileDelete,
+// the janitor once the owner is gone, and holdGatewaySecret.
+var _ = It("ProviderRegistrationSecretSurvivesEveryDeletePath", func() {
+	t := GinkgoT()
+	registration := func(sc *v1beta1.SpokeCluster) *corev1.Secret {
+		s := gatewaySecretOwnedBy(sc.Name, sc.Namespace)
+		s.Labels[credential.LabelKeyProviderRegistration] = "aws"
+		s.Data = map[string][]byte{"schema.json": []byte(`{}`)}
+		return s
+	}
+
+	By("reconcileDelete", func() {
+		sc := deletingSpoke("cluster-credential-provider-aws", v1beta1.SpokeDeletionPolicyDetach)
+		r := newTestReconciler(t, sc, registration(sc))
+		if _, err := r.reconcileDelete(context.Background(), sc); err != nil {
+			t.Fatalf("reconcileDelete: %v", err)
+		}
+		if !secretExists(t, r.Client, sc.Name) {
+			t.Fatalf("reconcileDelete deleted a provider registration")
+		}
+	})
+
+	By("the janitor, with the owner gone", func() {
+		sc := providerSpoke("cluster-credential-provider-aws")
+		secret := registration(sc)
+		r := newTestReconciler(t, secret)
+		if err := r.reapGatewaySecretIfOwnerGone(context.Background(), readGatewaySecret(t, r.Client, sc.Name)); err != nil {
+			t.Fatalf("janitor: %v", err)
+		}
+		if !secretExists(t, r.Client, sc.Name) {
+			t.Fatalf("the janitor deleted a provider registration")
+		}
+	})
+
+	By("holdGatewaySecret", func() {
+		sc := configFromSpoke("cluster-credential-provider-aws", "absent")
+		r := providerReconciler(t, sc, nil, registration(sc))
+		status := sc.Status.DeepCopy()
+		if err := r.holdGatewaySecret(context.Background(), sc, status); err != nil {
+			t.Fatalf("holdGatewaySecret: %v", err)
+		}
+		if !secretExists(t, r.Client, sc.Name) {
+			t.Fatalf("holdGatewaySecret deleted a provider registration")
+		}
+	})
+})
+
+// deleteGatewaySecret deletes exactly the Secret it checked: UID and resourceVersion.
+var _ = It("DeleteGatewaySecretUsesPreconditions", func() {
+	t := GinkgoT()
+	sc := spoke("spoke-pre", v1beta1.SpokeDeletionPolicyDetach)
+	r := newTestReconciler(t, sc, gatewaySecret(sc.Name))
+	var pre *metav1.Preconditions
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			pre = (&client.DeleteOptions{}).ApplyOptions(opts).Preconditions
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+	if err := r.deleteGatewaySecret(context.Background(), sc); err != nil {
+		t.Fatalf("deleteGatewaySecret: %v", err)
+	}
+	if pre == nil || pre.UID == nil || pre.ResourceVersion == nil || *pre.ResourceVersion == "" {
+		t.Fatalf("preconditions = %+v, want UID and resourceVersion", pre)
 	}
 })
