@@ -273,10 +273,14 @@ clusterCore:
   ## @param clusterCore.kubeconfigSecretNamespaces Namespaces where cluster-core may Get Secrets a SpokeCluster refers to (kubeconfig source Secrets, for reconcile and the admission webhook, and configFrom secretRef) when set. Empty (default) keeps cluster-wide secrets get on the ClusterRole so any tenant-ns SpokeCluster works. Non-empty drops that ClusterRole verb and installs Role/RoleBinding gets only in the listed namespaces (the release namespace already has secrets get via the gateway Role). ID-01 hardening for multi-tenant hubs.
   kubeconfigSecretNamespaces: []
   ## @param clusterCore.webhook.enabled Serve the SpokeCluster admission webhooks from vela-cluster-core. Defaults to true so turning on featureGates.enableClusterInfrastructure also enables admission; set false only to opt out. Templates still require the feature gate, so this flag alone does not deploy webhook resources. Certs are provisioned the same way as the main admission webhook: with admissionWebhooks.patch.enabled on and cert-manager off (the default), vela-cluster-core is started with --webhook-tls-secret and creates the serving cert in the Secret <fullname>-cluster-core-admission at startup, sets the caBundle of its webhook configurations, and raises failurePolicy from Ignore to admissionWebhooks.failurePolicy once its webhook server serves; with admissionWebhooks.certManager.enabled, cert-manager issues it and failurePolicy is admissionWebhooks.failurePolicy from the first apply; with patch.enabled false and cert-manager off, supply that Secret and the caBundle yourself. When false, CRD CEL plus the controller's SpecInvalid re-check are the admission backstops.
+  ## @param clusterCore.webhook.port Port the SpokeCluster admission webhook server listens on
   webhook:
     enabled: true
     port: 9445
-  ## @param clusterCore.resources Resource requests/limits for the vela-cluster-core container
+  ## @param clusterCore.resources.limits.cpu vela-cluster-core cpu limit
+  ## @param clusterCore.resources.limits.memory vela-cluster-core memory limit
+  ## @param clusterCore.resources.requests.cpu vela-cluster-core cpu request
+  ## @param clusterCore.resources.requests.memory vela-cluster-core memory request
   resources:
     limits:
       cpu: 500m
@@ -290,7 +294,8 @@ clusterCore:
   ## @param clusterCore.metricsPort Metrics port for vela-cluster-core
   metricsPort: 8080
   ## @param clusterCore.networkPolicy.enabled Create a NetworkPolicy that limits who can scrape cluster-core /metrics and constrains egress. Off by default, because the same object restricts egress as well as ingress and an egress allowlist has to name everything the controller talks to: an outbound proxy or a non-standard API server port needs rules the chart cannot infer. Getting it wrong fails closed. Turn it on once the egress rules match your environment, and see docs/examples/spokecluster-connect/10-networkpolicy.yaml for an equivalent to adapt.
-  ## @param clusterCore.networkPolicy.metricsScraperLabels Pod labels that may scrape :metricsPort. Default matches common Prometheus operator labels.
+  ## @skip clusterCore.networkPolicy.metricsScraperLabels
+  ## Pod labels that may scrape :metricsPort. Default matches common Prometheus operator labels.
   ## @param clusterCore.networkPolicy.extraIngress Extra ingress rules appended after health/webhook/metrics (for example node CIDR pins for kubelet).
   ## @param clusterCore.networkPolicy.extraEgress Extra egress rules appended after DNS/API/gateway.
   networkPolicy:
@@ -299,14 +304,16 @@ clusterCore:
       app.kubernetes.io/name: prometheus
     extraIngress: []
     extraEgress: []
-  ## @param clusterCore.podSecurityContext Pod-level security context for vela-cluster-core. Defaults match the Kubernetes restricted Pod Security Standard. Override BOTH clusterCore.podSecurityContext and clusterCore.securityContext to {} together when the runtime image cannot run as non-root. Clearing only one leaves the other restricted and the pod fails to start.
+  ## @skip clusterCore.podSecurityContext
+  ## Pod-level security context for vela-cluster-core. Defaults match the Kubernetes restricted Pod Security Standard. Override BOTH clusterCore.podSecurityContext and clusterCore.securityContext to {} together when the runtime image cannot run as non-root. Clearing only one leaves the other restricted and the pod fails to start.
   podSecurityContext:
     runAsNonRoot: true
     runAsUser: 65532
     runAsGroup: 65532
     seccompProfile:
       type: RuntimeDefault
-  ## @param clusterCore.securityContext Container security context for vela-cluster-core. Defaults match restricted PSS (drop ALL, no privilege escalation, read-only root). Must be cleared together with podSecurityContext (see above).
+  ## @skip clusterCore.securityContext
+  ## Container security context for vela-cluster-core. Defaults match restricted PSS (drop ALL, no privilege escalation, read-only root). Must be cleared together with podSecurityContext (see above).
   securityContext:
     allowPrivilegeEscalation: false
     capabilities:
