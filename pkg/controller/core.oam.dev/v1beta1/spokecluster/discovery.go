@@ -352,15 +352,29 @@ func inventoryReadFailed(sc *v1beta1.SpokeCluster, what string, err error) error
 // lastSyncedTime is what spaces the passes, so it is written with the rest of status each
 // time the inventory is read. A failed read does not stamp it and is retried on the next
 // probe pass.
+//
+// A ClusterIDChanged report outlives a pass that does not read the inventory and one whose
+// read fails: the probe that just succeeded says nothing about which cluster answered.
 func (r *Reconciler) syncInventory(ctx context.Context, sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus, m *credential.Materialized, latency time.Duration) {
+	changed := standingCondition(sc, v1beta1.SpokeClusterConditionConnected, reasonClusterIDChanged)
+	keepChanged := func() {
+		if changed != nil {
+			meta.SetStatusCondition(&status.Conditions, *changed)
+			status.Connection = v1beta1.ConnectionStateDisconnected
+		}
+	}
 	if !r.inventoryDue(sc, status) {
 		if status.ClusterInfo != nil {
 			status.ClusterInfo.LatencyMillis = latency.Milliseconds()
 		}
+		keepChanged()
 		return
 	}
+	r.inventoryReadAt.Store(client.ObjectKeyFromObject(sc), time.Now())
 	info, err := r.discoverSpoke(ctx, sc, m, latency)
-	if info != nil {
+	if info == nil {
+		keepChanged()
+	} else {
 		if prev := status.ClusterInfo; prev != nil && prev.ClusterID != "" && info.ClusterID != prev.ClusterID {
 			markClusterIDChanged(sc, status, prev.ClusterID, info.ClusterID)
 			return
@@ -389,19 +403,35 @@ func (r *Reconciler) syncInventory(ctx context.Context, sc *v1beta1.SpokeCluster
 		"cluster inventory refreshed")
 }
 
-// inventoryDue reports whether this pass reads the inventory: when there is none yet, when
-// it has no cluster ID to compare against, when the interval has passed since the last
-// read, and on every pass while the cluster ID is reported changed, so that a successful
-// probe does not clear ClusterIDChanged.
+// inventoryDue reports whether this pass reads the inventory. While ClusterIDChanged or
+// InventoryForbidden stands for the current spec, reads are spaced by the last attempt,
+// because lastSyncedTime does not move while they stand; neither clears on a retry sooner
+// than that. Otherwise the inventory is read when there is none yet, when it has no cluster
+// ID to compare against, and when the interval has passed since the last successful read.
 func (r *Reconciler) inventoryDue(sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus) bool {
+	if standingCondition(sc, v1beta1.SpokeClusterConditionConnected, reasonClusterIDChanged) != nil ||
+		standingCondition(sc, v1beta1.SpokeClusterConditionInfoSynced, reasonInventoryForbidden) != nil {
+		last, ok := r.inventoryReadAt.Load(client.ObjectKeyFromObject(sc))
+		return !ok || time.Since(last.(time.Time)) >= r.inventoryInterval
+	}
 	info := status.ClusterInfo
 	if info == nil || info.ClusterID == "" || info.LastSyncedTime == nil {
 		return true
 	}
-	if cond := meta.FindStatusCondition(sc.Status.Conditions, v1beta1.SpokeClusterConditionConnected); cond != nil && cond.Reason == reasonClusterIDChanged {
-		return true
-	}
 	return time.Since(info.LastSyncedTime.Time) >= r.inventoryInterval
+}
+
+// standingCondition is the condition of condType in the stored status when its reason is
+// reason and the spec has not changed since it was written, nil otherwise. A spec change
+// ends every such report.
+func standingCondition(sc *v1beta1.SpokeCluster, condType, reason string) *metav1.Condition {
+	if sc.Status.ObservedGeneration != sc.Generation {
+		return nil
+	}
+	if cond := meta.FindStatusCondition(sc.Status.Conditions, condType); cond != nil && cond.Reason == reason {
+		return cond
+	}
+	return nil
 }
 
 // markClusterIDChanged reports that the endpoint now reaches a different cluster. The

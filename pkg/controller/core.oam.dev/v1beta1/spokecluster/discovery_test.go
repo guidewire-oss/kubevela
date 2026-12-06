@@ -767,3 +767,103 @@ var _ = It("RunningPodCountStopsAtThePageBound", func() {
 		t.Errorf("requested %d pages, want %d", pages.Load(), maxInventoryPages)
 	}
 })
+
+// A standing InventoryForbidden is retried once per inventory interval, not on every probe.
+var _ = It("ReconcileRetriesForbiddenInventoryOncePerInterval", func() {
+	t := GinkgoT()
+	sc := connectableSpoke("spoke-forbidden")
+	r := connectedReconciler(t, sc)
+	reads := 0
+	r.discoverFn = func(context.Context, *v1beta1.SpokeCluster, *credential.Materialized, time.Duration) (*v1beta1.SpokeClusterInfo, error) {
+		reads++
+		return nil, &inventoryError{reason: reasonInventoryForbidden, err: errors.New("failed to read pods: forbidden")}
+	}
+
+	for pass := 1; pass <= 3; pass++ {
+		if _, err := reconcileOnce(t, r, sc); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+	}
+	if reads != 1 {
+		t.Errorf("forbidden inventory read %d times in three passes, want 1", reads)
+	}
+	wantCondition(t, readSpoke(t, r, sc), v1beta1.SpokeClusterConditionInfoSynced, metav1.ConditionFalse, reasonInventoryForbidden)
+
+	r.inventoryReadAt.Store(client.ObjectKeyFromObject(sc), time.Now().Add(-6*time.Minute))
+	if _, err := reconcileOnce(t, r, sc); err != nil {
+		t.Fatalf("pass after the interval: %v", err)
+	}
+	if reads != 2 {
+		t.Errorf("inventory read %d times, want a retry once the interval passed", reads)
+	}
+})
+
+// A standing ClusterIDChanged is re-checked once per inventory interval, and neither a pass
+// that does not read the inventory nor a read that fails clears it.
+var _ = It("ReconcileKeepsClusterIDChangedBetweenReads", func() {
+	t := GinkgoT()
+	sc := connectableSpoke("spoke-moved-quiet")
+	r := connectedReconciler(t, sc)
+	reads := 0
+	var discoverErr error
+	clusterID := "cluster-a"
+	r.discoverFn = func(context.Context, *v1beta1.SpokeCluster, *credential.Materialized, time.Duration) (*v1beta1.SpokeClusterInfo, error) {
+		reads++
+		if discoverErr != nil {
+			return nil, discoverErr
+		}
+		return &v1beta1.SpokeClusterInfo{ClusterID: clusterID}, nil
+	}
+	if _, err := reconcileOnce(t, r, sc); err != nil {
+		t.Fatalf("first pass: %v", err)
+	}
+	clusterID = "cluster-b"
+	r.inventoryReadAt.Store(client.ObjectKeyFromObject(sc), time.Now().Add(-6*time.Minute))
+	latest := readSpoke(t, r, sc)
+	latest.Status.ClusterInfo.LastSyncedTime = &metav1.Time{Time: time.Now().Add(-6 * time.Minute)}
+	if err := r.Status().Update(context.Background(), latest); err != nil {
+		t.Fatalf("age the inventory: %v", err)
+	}
+	if _, err := reconcileOnce(t, r, sc); err != nil {
+		t.Fatalf("pass that sees the change: %v", err)
+	}
+	wantCondition(t, readSpoke(t, r, sc), v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonClusterIDChanged)
+	reads = 0
+
+	By("not re-reading before the interval, and keeping the report", func() {
+		for pass := 1; pass <= 3; pass++ {
+			if _, err := reconcileOnce(t, r, sc); err != nil {
+				t.Fatalf("pass %d: %v", pass, err)
+			}
+			latest := readSpoke(t, r, sc)
+			wantCondition(t, latest, v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonClusterIDChanged)
+			if latest.Status.Connection != v1beta1.ConnectionStateDisconnected {
+				t.Errorf("pass %d: connection = %q, want Disconnected", pass, latest.Status.Connection)
+			}
+		}
+		if reads != 0 {
+			t.Errorf("inventory read %d times within the interval, want 0", reads)
+		}
+	})
+
+	By("keeping the report when the next read fails", func() {
+		discoverErr = errors.New("connection reset")
+		r.inventoryReadAt.Store(client.ObjectKeyFromObject(sc), time.Now().Add(-6*time.Minute))
+		if _, err := reconcileOnce(t, r, sc); err != nil {
+			t.Fatalf("pass: %v", err)
+		}
+		if reads != 1 {
+			t.Errorf("inventory read %d times, want 1 once the interval passed", reads)
+		}
+		wantCondition(t, readSpoke(t, r, sc), v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonClusterIDChanged)
+	})
+
+	By("clearing when the old cluster answers again", func() {
+		discoverErr, clusterID = nil, "cluster-a"
+		r.inventoryReadAt.Store(client.ObjectKeyFromObject(sc), time.Now().Add(-6*time.Minute))
+		if _, err := reconcileOnce(t, r, sc); err != nil {
+			t.Fatalf("pass: %v", err)
+		}
+		wantCondition(t, readSpoke(t, r, sc), v1beta1.SpokeClusterConditionConnected, metav1.ConditionTrue, reasonProbeSucceeded)
+	})
+})

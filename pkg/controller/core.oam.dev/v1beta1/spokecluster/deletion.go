@@ -50,6 +50,7 @@ func (r *Reconciler) reconcileDelete(ctx context.Context, sc *v1beta1.SpokeClust
 	// retried must not leave a live entry between attempts. The purge is an O(1) delete
 	// with no failure mode, so gating it on either would only create ways to skip it.
 	r.credentials.Invalidate(client.ObjectKeyFromObject(sc))
+	r.inventoryReadAt.Delete(client.ObjectKeyFromObject(sc))
 
 	if !controllerutil.ContainsFinalizer(sc, FinalizerName) {
 		return ctrl.Result{}, nil

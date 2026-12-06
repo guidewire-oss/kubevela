@@ -49,7 +49,8 @@ func (r *Reconciler) emit(obj runtime.Object, e event.Event) {
 //
 // Transition table:
 //   - Connection -> Connected: Normal ProbeSucceeded
-//   - Connection -> Disconnected: Warning ProbeFailed
+//   - Connection -> Disconnected: Warning with the Connected reason (ProbeFailed,
+//     CAMismatch or ClusterIDChanged)
 //   - CredentialValid False (new): Warning MaterializeFailed / NoProvider / SpecInvalid
 //   - Registered False (new): Warning RegisterFailed
 //   - InfoSynced False (new): Warning DiscoveryFailed
@@ -71,8 +72,14 @@ func (r *Reconciler) emitStatusEvents(sc *v1beta1.SpokeCluster, prev, next *v1be
 			r.emit(sc, event.Normal(reasonProbeSucceeded, conditionMessage(next, v1beta1.SpokeClusterConditionConnected)))
 			countConnectionTransition(sc, v1beta1.ConnectionStateConnected)
 		case v1beta1.ConnectionStateDisconnected:
+			// Under the condition's own reason: ClusterIDChanged and CAMismatch are not
+			// failed probes.
+			reason := reasonProbeFailed
+			if cond := meta.FindStatusCondition(next.Conditions, v1beta1.SpokeClusterConditionConnected); cond != nil && cond.Reason != "" {
+				reason = cond.Reason
+			}
 			msg := conditionMessage(next, v1beta1.SpokeClusterConditionConnected)
-			r.emit(sc, event.Warning(reasonProbeFailed, fmt.Errorf("%s", msg)))
+			r.emit(sc, event.Warning(event.Reason(reason), fmt.Errorf("%s", msg)))
 			countConnectionTransition(sc, v1beta1.ConnectionStateDisconnected)
 		}
 	}

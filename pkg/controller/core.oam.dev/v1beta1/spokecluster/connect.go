@@ -33,6 +33,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	recorder "github.com/crossplane/crossplane-runtime/pkg/event"
@@ -239,6 +240,11 @@ type Reconciler struct {
 	// mapKubeconfigSecret, which Invalidates before enqueue so a rotate is not held
 	// behind NextRefresh.
 	credentials *credentialCache
+
+	// inventoryReadAt holds, per spoke, when the inventory was last read, successful or
+	// not. It spaces the reads while a ClusterIDChanged or InventoryForbidden report stands.
+	// Held in memory: a restart reads each spoke once more, which is harmless.
+	inventoryReadAt sync.Map
 
 	probeFn    func(ctx context.Context, sc *v1beta1.SpokeCluster) (time.Duration, error)
 	discoverFn func(ctx context.Context, sc *v1beta1.SpokeCluster, m *credential.Materialized, latency time.Duration) (*v1beta1.SpokeClusterInfo, error)

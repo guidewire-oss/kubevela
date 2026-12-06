@@ -136,3 +136,19 @@ var _ = It("EmitGatewaySecretEvent", func() {
 		Expect(rec.events).To(BeEmpty())
 	})
 })
+
+// A Disconnected transition is reported under the Connected condition's own reason, so a
+// changed cluster ID or a CA mismatch does not read as a failed probe.
+var _ = It("EmitStatusEventsUsesTheConnectedReason", func() {
+	for _, reason := range []string{reasonProbeFailed, reasonClusterIDChanged, reasonCAMismatch} {
+		rec := &recordingRecorder{}
+		r := &Reconciler{record: rec}
+		sc := &v1beta1.SpokeCluster{ObjectMeta: metav1.ObjectMeta{Name: "spoke", Namespace: "ns"}}
+		prev := &v1beta1.SpokeClusterStatus{Connection: v1beta1.ConnectionStateConnected}
+		next := &v1beta1.SpokeClusterStatus{Connection: v1beta1.ConnectionStateDisconnected}
+		setCondition(next, v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reason, "down")
+		r.emitStatusEvents(sc, prev, next)
+		Expect(rec.events).To(HaveLen(1))
+		Expect(string(rec.events[0].Reason)).To(Equal(reason))
+	}
+})
