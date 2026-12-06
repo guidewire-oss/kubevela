@@ -29,6 +29,7 @@ import (
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -790,4 +791,37 @@ var _ = It("MaterializeFromKubeconfigRejectsBlockedProxyURL", func() {
 	if !strings.Contains(err.Error(), "proxy-url") {
 		t.Fatalf("error %q should mention proxy-url", err)
 	}
+})
+
+var _ = DescribeTable("CheckKubeconfigCredential",
+	func(kubeconfig, wantErr string) {
+		err := CheckKubeconfigCredential([]byte(kubeconfig))
+		if wantErr == "" {
+			Expect(err).NotTo(HaveOccurred())
+			return
+		}
+		Expect(err).To(MatchError(ContainSubstring(wantErr)))
+	},
+	Entry("embedded token", tokenKubeconfig, ""),
+	Entry("embedded client certificate and key", certKubeconfig, ""),
+	Entry("cloud exec helper names the provider", execKubeconfig,
+		`exec credential helper "aws"; exec credentials are not supported for connect; use credential type "credentialProvider" with provider "aws" instead`),
+	Entry("exec next to an embedded token", execUserKubeconfig("    token: static-token\n", "kubelogin"),
+		`use credential type "credentialProvider" with provider "azure" instead`),
+	Entry("unknown exec plugin", execUserKubeconfig("", "my-plugin"), "uses an exec credential plugin"),
+	Entry("pasted EKS token", execUserKubeconfig("    token: k8s-aws-v1.aHR0cHM6Ly9zdHM\n", ""),
+		`carries an EKS token (prefix "k8s-aws-v1.")`),
+	Entry("no embedded credential", execUserKubeconfig("    token-file: /var/run/token\n", ""),
+		`has no embedded token or client cert/key`),
+	Entry("client certificate without its key", execUserKubeconfig("    client-certificate-data: Y2VydA==\n", ""),
+		`has no embedded token or client cert/key`),
+	Entry("invalid yaml", invalidYAMLKubeconfig, "failed to parse kubeconfig"),
+	Entry("dangling current-context", danglingContextKubeconfig, `kubeconfig has no current-context "ghost"`),
+	Entry("unknown user", unknownUserKubeconfig, `kubeconfig references unknown user "spoke"`),
+)
+
+var _ = It("CheckKubeconfigCredentialKeepsTheTokenOutOfTheMessage", func() {
+	err := CheckKubeconfigCredential([]byte(execUserKubeconfig("    token: k8s-aws-v1.do-not-echo\n", "")))
+	Expect(err).To(HaveOccurred())
+	Expect(err.Error()).NotTo(ContainSubstring("do-not-echo"))
 })

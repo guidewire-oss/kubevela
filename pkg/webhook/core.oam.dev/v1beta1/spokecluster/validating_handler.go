@@ -25,6 +25,8 @@ import (
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -69,7 +71,11 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 		if errs := h.validateClusterScopedUniqueness(ctx, sc); len(errs) > 0 {
 			return admission.Denied(errs.ToAggregate().Error())
 		}
-		warnings, err := h.validateProviderConfig(ctx, sc)
+		validateArm := h.validateProviderConfig
+		if sc.Spec.Credential.Type == v1beta1.CredentialTypeKubeconfig {
+			validateArm = h.validateKubeconfig
+		}
+		warnings, err := validateArm(ctx, sc)
 		if err != nil {
 			return admission.Denied(err.Error())
 		}
@@ -77,6 +83,41 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 	}
 
 	return admission.ValidationResponse(true, "")
+}
+
+// validateKubeconfig checks the kubeconfig a kubeconfig spoke refers to with
+// the same credential checks reconcile applies, so an exec block, a pasted EKS
+// token or a missing credential is refused when the SpokeCluster is applied.
+// The Secret is read with Client, which is uncached. A Secret or key that does
+// not exist yet admits with a warning: reconcile checks it again when it
+// appears, and on every change after that.
+func (h *ValidatingHandler) validateKubeconfig(ctx context.Context, sc *v1beta1.SpokeCluster) ([]string, error) {
+	kc := sc.Spec.Credential.Kubeconfig
+	if kc == nil || h.Client == nil {
+		return nil, nil
+	}
+	key := kc.SecretRef.Key
+	if key == "" {
+		key = credential.DefaultKubeconfigSecretKey
+	}
+	// Validate has already refused a secretRef into another namespace.
+	name := types.NamespacedName{Namespace: sc.Namespace, Name: kc.SecretRef.Name}
+	path := field.NewPath("spec", "credential", "kubeconfig", "secretRef")
+	secret := &corev1.Secret{}
+	if err := h.Client.Get(ctx, name, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return []string{fmt.Sprintf("kubeconfig Secret %s does not exist yet; its kubeconfig was not checked at admission", name)}, nil
+		}
+		return nil, fmt.Errorf("%s: failed to read kubeconfig Secret %s: %w", path, name, err)
+	}
+	raw := secret.Data[key]
+	if len(raw) == 0 {
+		return []string{fmt.Sprintf("kubeconfig Secret %s has no data at key %q; its kubeconfig was not checked at admission", name, key)}, nil
+	}
+	if err := credential.CheckKubeconfigCredential(raw); err != nil {
+		return nil, fmt.Errorf("%s: kubeconfig Secret %s key %q: %w", path, name, key, err)
+	}
+	return nil, nil
 }
 
 // validateProviderConfig checks a provider spoke's config against the schema

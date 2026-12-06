@@ -30,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apitypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
@@ -142,19 +143,8 @@ func materializeFromKubeconfig(raw []byte) (*Materialized, error) {
 		return nil, fmt.Errorf("kubeconfig cluster %q has no certificate-authority-data; connect requires an inline CA bundle so cluster-gateway can verify the spoke API server", kubeCtx.Cluster)
 	}
 
-	// The kubeconfig path takes only a credential that is inside the file. An
-	// exec block is refused even next to an embedded token or certificate:
-	// honoring the embedded one would silently ignore what the user asked for,
-	// and nothing on the hub runs exec plugins.
-	if authInfo.Exec != nil {
-		return nil, execCredentialError(kubeCtx.AuthInfo, authInfo.Exec.Command)
-	}
-	// A pasted EKS token is a presigned STS URL good for 15 minutes. Nothing
-	// here can renew it, so accepting it registers a spoke that stops working
-	// a quarter of an hour later.
-	if strings.HasPrefix(authInfo.Token, eksTokenPrefix) {
-		return nil, fmt.Errorf("kubeconfig user %q carries an EKS token (prefix %q), which expires in minutes and cannot be renewed from a kubeconfig; %s",
-			kubeCtx.AuthInfo, eksTokenPrefix, useProviderHint("aws"))
+	if err := checkEmbeddedCredential(kubeCtx.AuthInfo, authInfo); err != nil {
+		return nil, err
 	}
 
 	m := &Materialized{
@@ -163,15 +153,11 @@ func materializeFromKubeconfig(raw []byte) (*Materialized, error) {
 		ServerName: cluster.TLSServerName,
 		ProxyURL:   cluster.ProxyURL,
 	}
-
-	switch {
-	case authInfo.Token != "":
+	if authInfo.Token != "" {
 		m.Token = authInfo.Token
-	case len(authInfo.ClientCertificateData) > 0 && len(authInfo.ClientKeyData) > 0:
+	} else {
 		m.ClientCertData = authInfo.ClientCertificateData
 		m.ClientKeyData = authInfo.ClientKeyData
-	default:
-		return nil, fmt.Errorf("kubeconfig user %q has no embedded token or client cert/key; exec and file-path credentials are not supported for connect", kubeCtx.AuthInfo)
 	}
 	if expiry := kubeconfigCredentialExpiry(m.Token, m.ClientCertData); !expiry.IsZero() {
 		now := time.Now()
@@ -191,6 +177,49 @@ func materializeFromKubeconfig(raw []byte) (*Materialized, error) {
 		// uncacheable and the next pass follows the probe interval.
 	}
 	return m, nil
+}
+
+// CheckKubeconfigCredential checks the user of a kubeconfig's current context
+// the way reconcile does, without the endpoint and CA checks (which resolve
+// DNS): it refuses an exec block, a pasted EKS token, and a user with no
+// embedded token or client certificate and key. The admission webhook calls it
+// on the referenced Secret's kubeconfig.
+func CheckKubeconfigCredential(raw []byte) error {
+	cfg, err := clientcmd.Load(raw)
+	if err != nil {
+		return fmt.Errorf("failed to parse kubeconfig: %w", err)
+	}
+	kubeCtx, ok := cfg.Contexts[cfg.CurrentContext]
+	if !ok {
+		return fmt.Errorf("kubeconfig has no current-context %q", cfg.CurrentContext)
+	}
+	authInfo, ok := cfg.AuthInfos[kubeCtx.AuthInfo]
+	if !ok {
+		return fmt.Errorf("kubeconfig references unknown user %q", kubeCtx.AuthInfo)
+	}
+	return checkEmbeddedCredential(kubeCtx.AuthInfo, authInfo)
+}
+
+// checkEmbeddedCredential accepts only a credential that is inside the file:
+// a token, or a client certificate and key.
+func checkEmbeddedCredential(user string, authInfo *clientcmdapi.AuthInfo) error {
+	// An exec block is refused even next to an embedded token or certificate:
+	// honoring the embedded one would silently ignore what the user asked for,
+	// and nothing on the hub runs exec plugins.
+	if authInfo.Exec != nil {
+		return execCredentialError(user, authInfo.Exec.Command)
+	}
+	// A pasted EKS token is a presigned STS URL good for 15 minutes. Nothing
+	// here can renew it, so accepting it registers a spoke that stops working
+	// a quarter of an hour later.
+	if strings.HasPrefix(authInfo.Token, eksTokenPrefix) {
+		return fmt.Errorf("kubeconfig user %q carries an EKS token (prefix %q), which expires in minutes and cannot be renewed from a kubeconfig; %s",
+			user, eksTokenPrefix, useProviderHint("aws"))
+	}
+	if authInfo.Token == "" && (len(authInfo.ClientCertificateData) == 0 || len(authInfo.ClientKeyData) == 0) {
+		return fmt.Errorf("kubeconfig user %q has no embedded token or client cert/key; exec and file-path credentials are not supported for connect", user)
+	}
+	return nil
 }
 
 // eksTokenPrefix marks a token minted by `aws eks get-token`.

@@ -303,10 +303,101 @@ var _ = Describe("ValidatingHandler", func() {
 		})
 
 		It("does not look up a registration for a kubeconfig spoke", func() {
-			resp := handle(handlerWith(), validKubeconfigSpoke())
+			resp := handle(handlerWith(kubeconfigSecret(tokenKubeconfig)), validKubeconfigSpoke())
 			gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
 			gomega.Expect(resp.Warnings).To(gomega.BeEmpty())
 		})
+	})
+})
+
+// kubeconfigSecret is the Secret validKubeconfigSpoke refers to, holding the
+// given kubeconfig at the default key.
+func kubeconfigSecret(kubeconfig string) *corev1.Secret {
+	sc := validKubeconfigSpoke()
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: sc.Spec.Credential.Kubeconfig.SecretRef.Name, Namespace: sc.Namespace},
+		Data:       map[string][]byte{defaultSecretKey: []byte(kubeconfig)},
+	}
+}
+
+// userKubeconfig is a kubeconfig whose user carries the given fields, already
+// indented.
+func userKubeconfig(userFields string) string {
+	return `apiVersion: v1
+kind: Config
+current-context: spoke
+clusters:
+- name: spoke
+  cluster:
+    server: https://spoke.example.com:6443
+    certificate-authority-data: Y2FkYXRh
+users:
+- name: spoke
+  user:
+` + userFields + `contexts:
+- name: spoke
+  context:
+    cluster: spoke
+    user: spoke
+`
+}
+
+var tokenKubeconfig = userKubeconfig("    token: static-token\n")
+
+var _ = Describe("ValidatingHandler kubeconfig credential", func() {
+	handle := func(sc *v1beta1.SpokeCluster, objs ...client.Object) admission.Response {
+		h := &ValidatingHandler{Decoder: decoder, Client: fake.NewClientBuilder().WithScheme(testScheme).WithObjects(objs...).Build()}
+		return h.Handle(context.Background(), newSpokeClusterRequest(sc, admissionv1.Create))
+	}
+
+	It("admits an embedded token with no warning", func() {
+		resp := handle(validKubeconfigSpoke(), kubeconfigSecret(tokenKubeconfig))
+		gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
+		gomega.Expect(resp.Warnings).To(gomega.BeEmpty())
+	})
+
+	It("reads the key the secretRef names", func() {
+		sc := validKubeconfigSpoke()
+		sc.Spec.Credential.Kubeconfig.SecretRef.Key = "value"
+		secret := kubeconfigSecret(tokenKubeconfig)
+		secret.Data = map[string][]byte{"value": secret.Data[defaultSecretKey]}
+		resp := handle(sc, secret)
+		gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
+		gomega.Expect(resp.Warnings).To(gomega.BeEmpty())
+	})
+
+	DescribeTable("denies a kubeconfig without an embedded credential",
+		func(userFields string, want string) {
+			resp := handle(validKubeconfigSpoke(), kubeconfigSecret(userKubeconfig(userFields)))
+			gomega.Expect(resp.Allowed).To(gomega.BeFalse())
+			gomega.Expect(resp.Result.Message).To(gomega.ContainSubstring("spec.credential.kubeconfig.secretRef"))
+			gomega.Expect(resp.Result.Message).To(gomega.ContainSubstring(want))
+			gomega.Expect(resp.Result.Message).NotTo(gomega.ContainSubstring("static-token"))
+		},
+		Entry("exec block naming a cloud helper",
+			"    exec:\n      apiVersion: client.authentication.k8s.io/v1beta1\n      command: aws\n",
+			`use credential type "credentialProvider" with provider "aws" instead`),
+		Entry("exec block next to an embedded token",
+			"    token: static-token\n    exec:\n      apiVersion: client.authentication.k8s.io/v1beta1\n      command: gke-gcloud-auth-plugin\n",
+			`use credential type "credentialProvider" with provider "gcp" instead`),
+		Entry("pasted EKS token", "    token: k8s-aws-v1.static-token\n", `with provider "aws" instead`),
+		Entry("no credential", "    username: admin\n", "has no embedded token or client cert/key"),
+	)
+
+	It("admits with a warning when the Secret does not exist yet", func() {
+		resp := handle(validKubeconfigSpoke())
+		gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
+		gomega.Expect(resp.Warnings).To(gomega.HaveLen(1))
+		gomega.Expect(resp.Warnings[0]).To(gomega.ContainSubstring(`kubeconfig Secret vela-system/prod-us-east-1-kubeconfig does not exist yet`))
+	})
+
+	It("admits with a warning when the Secret has no data at the key", func() {
+		secret := kubeconfigSecret(tokenKubeconfig)
+		secret.Data = map[string][]byte{"other": []byte("x")}
+		resp := handle(validKubeconfigSpoke(), secret)
+		gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
+		gomega.Expect(resp.Warnings).To(gomega.HaveLen(1))
+		gomega.Expect(resp.Warnings[0]).To(gomega.ContainSubstring(`has no data at key "kubeconfig"`))
 	})
 })
 
