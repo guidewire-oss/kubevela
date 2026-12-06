@@ -19,6 +19,7 @@ package v1beta1
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -353,6 +354,43 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 				r.Contains(err.Error(), tc.want, "the rejection has to name what is wrong")
 			})
 		}
+
+		By("refusing a name reserved for a credential provider registration", func() {
+			err := k8sClient.Create(ctx, &SpokeCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "cluster-credential-provider-aws", Namespace: "vela-system"},
+				Spec: SpokeClusterSpec{
+					Mode:       SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialTypeKubeconfig, Kubeconfig: kubeconfigArm()},
+				},
+			})
+			r.Error(err, "the API server must refuse a SpokeCluster named after a provider registration")
+			r.Contains(err.Error(), "reserved for credential provider registrations")
+		})
+
+		By("bounding configFrom", func() {
+			tooMany := make([]ConfigSource, 17)
+			for i := range tooMany {
+				tooMany[i] = ConfigSource{ConfigMapRef: &ConfigKeyRef{Name: fmt.Sprintf("cm-%d", i)}}
+			}
+			long := strings.Repeat("a", 254)
+			for name, sources := range map[string][]ConfigSource{
+				"too-many-sources": tooMany,
+				"long-ref-name":    {{ConfigMapRef: &ConfigKeyRef{Name: long}}},
+				"long-ref-key":     {{SecretRef: &ConfigKeyRef{Name: "team", Key: long}}},
+			} {
+				err := k8sClient.Create(ctx, &SpokeCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "vela-system"},
+					Spec: SpokeClusterSpec{
+						Mode: SpokeClusterModeConnect,
+						Credential: CredentialSpec{Type: CredentialTypeCredentialProvider, CredentialProvider: &CredentialProviderCredential{
+							Name: "aws", ConfigFrom: sources,
+						}},
+					},
+				})
+				r.Error(err, "the API server must refuse %s", name)
+				r.Contains(err.Error(), "spec.credential.credentialProvider.configFrom", name)
+			}
+		})
 
 		By("admitting a provider spoke with a custom name and a config the CRD knows nothing about", func() {
 			r.NoError(k8sClient.Create(ctx, &SpokeCluster{

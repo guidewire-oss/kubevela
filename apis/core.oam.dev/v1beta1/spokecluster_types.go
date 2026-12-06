@@ -222,7 +222,9 @@ type CredentialProviderCredential struct {
 
 	// ConfigFrom lists objects in the SpokeCluster's namespace whose values
 	// hold provider config. They are merged in list order, then config is
-	// merged over them.
+	// merged over them. Each source is read on every admission and every
+	// reconcile, so the list is bounded.
+	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	ConfigFrom []ConfigSource `json:"configFrom,omitempty"`
 }
@@ -244,10 +246,12 @@ type ConfigSource struct {
 type ConfigKeyRef struct {
 	// Name is the object name.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
 	Name string `json:"name"`
 
 	// Key is the data key. Defaults to "config".
 	// +kubebuilder:default=config
+	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	Key string `json:"key,omitempty"`
 }
@@ -478,6 +482,7 @@ type SpokePodsInfo struct {
 // +kubebuilder:printcolumn:name="AUTH",type=string,JSONPath=`.spec.credential.type`,priority=1
 // +kubebuilder:printcolumn:name="LAST PROBE",type=date,JSONPath=`.status.lastProbeTime`,priority=1
 // +kubebuilder:validation:XValidation:rule="self.metadata.name != 'local'",message="name must not be the reserved local cluster name"
+// +kubebuilder:validation:XValidation:rule="!self.metadata.name.startsWith('cluster-credential-provider-')",message="name must not start with cluster-credential-provider-, which is reserved for credential provider registrations"
 // +kubebuilder:validation:XValidation:rule="self.spec.mode == 'connect'",message="mode must be 'connect' in Phase 1 (provision and adopt are not supported yet)"
 // +kubebuilder:validation:XValidation:rule="self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)",message="infraProvisioning is not supported in connect mode (Phase 2)"
 // +genclient

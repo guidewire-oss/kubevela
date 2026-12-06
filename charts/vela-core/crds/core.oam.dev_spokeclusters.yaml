@@ -145,7 +145,8 @@ spec:
                         description: |-
                           ConfigFrom lists objects in the SpokeCluster's namespace whose values
                           hold provider config. They are merged in list order, then config is
-                          merged over them.
+                          merged over them. Each source is read on every admission and every
+                          reconcile, so the list is bounded.
                         items:
                           description: ConfigSource is one source of provider config.
                             Exactly one reference is set.
@@ -157,9 +158,11 @@ spec:
                                 key:
                                   default: config
                                   description: Key is the data key. Defaults to "config".
+                                  maxLength: 253
                                   type: string
                                 name:
                                   description: Name is the object name.
+                                  maxLength: 253
                                   minLength: 1
                                   type: string
                               required:
@@ -172,9 +175,11 @@ spec:
                                 key:
                                   default: config
                                   description: Key is the data key. Defaults to "config".
+                                  maxLength: 253
                                   type: string
                                 name:
                                   description: Name is the object name.
+                                  maxLength: 253
                                   minLength: 1
                                   type: string
                               required:
@@ -185,6 +190,7 @@ spec:
                           - message: exactly one of configMapRef and secretRef must
                               be set
                             rule: has(self.configMapRef) != has(self.secretRef)
+                        maxItems: 16
                         type: array
                       name:
                         description: |-
@@ -575,6 +581,9 @@ spec:
         x-kubernetes-validations:
         - message: name must not be the reserved local cluster name
           rule: self.metadata.name != 'local'
+        - message: name must not start with cluster-credential-provider-, which is
+            reserved for credential provider registrations
+          rule: '!self.metadata.name.startsWith(''cluster-credential-provider-'')'
         - message: mode must be 'connect' in Phase 1 (provision and adopt are not
             supported yet)
           rule: self.spec.mode == 'connect'
