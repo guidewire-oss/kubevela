@@ -145,14 +145,8 @@ func decodeJSONObject(raw []byte) (map[string]interface{}, error) {
 	return obj, nil
 }
 
-// encodeCanonicalJSON encodes an object compactly with sorted keys.
+// encodeCanonicalJSON encodes an object compactly with sorted keys. It escapes &, < and >
+// as json.Marshal does, so the bytes match cluster-gateway's canonical form.
 func encodeCanonicalJSON(obj map[string]interface{}) ([]byte, error) {
-	var out bytes.Buffer
-	enc := json.NewEncoder(&out)
-	// A config value may hold &, < or >; keep them readable.
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(obj); err != nil {
-		return nil, err
-	}
-	return bytes.TrimRight(out.Bytes(), "\n"), nil
+	return json.Marshal(obj)
 }

@@ -30,13 +30,14 @@ var _ = It("ProviderRefForProviderArm", func() {
 		Type: v1beta1.CredentialTypeCredentialProvider,
 		CredentialProvider: &v1beta1.CredentialProviderCredential{
 			Name: "test",
-			// Unsorted, spaced, with a number and a character json escapes by default.
-			Config: &runtime.RawExtension{Raw: []byte(`{ "z": 1, "a": {"n": 10000000000000001, "b": "x&y"} }`)},
+			// Unsorted, spaced, with a number and the characters json.Marshal escapes.
+			Config: &runtime.RawExtension{Raw: []byte(`{ "z": 1, "a": {"n": 10000000000000001, "b": "<x&y>"} }`)},
 		},
 	})
 	require.NoError(t, err)
 	require.Equal(t, "test", ref.Name)
-	require.Equal(t, `{"a":{"b":"x&y","n":10000000000000001},"z":1}`, string(ref.Config))
+	// Byte for byte what cluster-gateway's schema.Canonicalize (json.Marshal) writes.
+	require.Equal(t, `{"a":{"b":"\u003cx\u0026y\u003e","n":10000000000000001},"z":1}`, string(ref.Config))
 })
 
 var _ = It("ProviderRefForNoConfigIsEmptyObject", func() {

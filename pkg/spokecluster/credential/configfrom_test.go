@@ -87,7 +87,7 @@ var _ = It("MergedConfigMergesInOrderThenInline", func() {
 	require.NoError(t, err)
 	require.Equal(t,
 		`{"clusterName":"c1","n":10000000000000001,"region":"us-west-2","roleArn":"arn:aws:iam::1:role/a",`+
-			`"tags":{"env":"prod","owner":"x&y","team":"a"},"zones":["c"]}`,
+			`"tags":{"env":"prod","owner":"x\u0026y","team":"a"},"zones":["c"]}`,
 		string(got))
 })
 
