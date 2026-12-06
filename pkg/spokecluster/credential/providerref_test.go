@@ -40,6 +40,28 @@ var _ = It("ProviderRefForProviderArm", func() {
 	require.Equal(t, `{"a":{"b":"\u003cx\u0026y\u003e","n":10000000000000001},"z":1}`, string(ref.Config))
 })
 
+// The vectors of cluster-gateway's schema.Canonicalize tests: both sides must write the
+// same bytes for the same config, or the schema check differs between them.
+var _ = It("ProviderRefForMatchesClusterGatewayCanonicalVectors", func() {
+	t := GinkgoT()
+	vectors := map[string]string{
+		`{"b":1,"a":{"d":2,"c":3}}`:                          `{"a":{"c":3,"d":2},"b":1}`,
+		"{ \"b\" : 1,\n  \"a\" : { \"d\": 2, \"c\": 3 } }\n": `{"a":{"c":3,"d":2},"b":1}`,
+		`{"n":123456789012345678901}`:                        `{"n":123456789012345678901}`,
+	}
+	for in, want := range vectors {
+		ref, err := ProviderRefFor(v1beta1.CredentialSpec{
+			Type: v1beta1.CredentialTypeCredentialProvider,
+			CredentialProvider: &v1beta1.CredentialProviderCredential{
+				Name:   "test",
+				Config: &runtime.RawExtension{Raw: []byte(in)},
+			},
+		})
+		require.NoError(t, err, in)
+		require.Equal(t, want, string(ref.Config), in)
+	}
+})
+
 var _ = It("ProviderRefForNoConfigIsEmptyObject", func() {
 	t := GinkgoT()
 	ref, err := ProviderRefFor(v1beta1.CredentialSpec{

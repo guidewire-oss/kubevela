@@ -69,6 +69,12 @@ var _ = Describe("vela-cluster-core", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(out).To(ContainSubstring("featureGates.enableClusterInfrastructure is true but multicluster.enabled is false"))
 	})
+
+	It("fails to render when the removed clusterCore.aws.serviceAccountRoleArn is still set", func() {
+		out, err := render("kubevela", gateOn, "clusterCore.aws.serviceAccountRoleArn=arn:aws:iam::111111111111:role/vela-hub")
+		Expect(err).To(HaveOccurred())
+		Expect(out).To(ContainSubstring("clusterCore.aws.serviceAccountRoleArn is no longer used"))
+	})
 })
 
 var _ = Describe("cluster-gateway", func() {
