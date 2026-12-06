@@ -79,7 +79,7 @@ type ProviderRef struct {
 
 // ProviderRefFor returns the provider form of a credentialProvider credential,
 // or nil for any other type. The inline config is used as is; configFrom is
-// not merged here. An unset config is the empty object.
+// not merged here (MergedConfig does that). An unset config is the empty object.
 //
 // An error means the arm is missing, the name is empty, or the config is not
 // a JSON object.
@@ -115,8 +115,17 @@ func ProviderName(cred v1beta1.CredentialSpec) string {
 }
 
 // canonicalJSONObject re-encodes a JSON object compactly with sorted keys.
-// Numbers are kept as written rather than passed through float64.
 func canonicalJSONObject(raw []byte) ([]byte, error) {
+	obj, err := decodeJSONObject(raw)
+	if err != nil {
+		return nil, err
+	}
+	return encodeCanonicalJSON(obj)
+}
+
+// decodeJSONObject decodes a single JSON object. Numbers are kept as written rather than
+// passed through float64.
+func decodeJSONObject(raw []byte) (map[string]interface{}, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, fmt.Errorf("must be a JSON object, got nothing")
 	}
@@ -132,6 +141,11 @@ func canonicalJSONObject(raw []byte) ([]byte, error) {
 	if dec.More() {
 		return nil, fmt.Errorf("must be a single JSON object")
 	}
+	return obj, nil
+}
+
+// encodeCanonicalJSON encodes an object compactly with sorted keys.
+func encodeCanonicalJSON(obj map[string]interface{}) ([]byte, error) {
 	var out bytes.Buffer
 	enc := json.NewEncoder(&out)
 	// A config value may hold &, < or >; keep them readable.
