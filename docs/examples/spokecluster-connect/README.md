@@ -62,7 +62,9 @@ At startup the provider writes its registration: a Secret named `cluster-credent
 - by cluster-gateway before every call to the provider, so a gateway Secret written by hand is checked too.
 - by the provider on every call.
 
-`credentialProvider.name` must be a DNS label and cannot be `kubeconfig`.
+The webhook compiles `schema.json` with the CEL library of the Kubernetes version vela-cluster-core is built against, which is older than cluster-gateway's. A schema that uses newer CEL functions (for example `isSemver()` or `format.dns1123Label()`) does not compile here: the SpokeCluster is admitted with a warning that the registration has an unusable `schema.json`, and the config is checked by cluster-gateway and the provider instead.
+
+`credentialProvider.name` must be a DNS label and cannot be `kubeconfig`. A SpokeCluster may not be named `cluster-credential-provider-<anything>`: its gateway Secret would take the name of a provider registration. vela-cluster-core never writes or deletes a Secret that carries the registration label.
 
 A provider spoke reports on `CredentialValid` with these reasons: `ProviderPending` until the first answer, `ProviderResolved` when it works, and on failure `ProviderNotRegistered`, `ProviderIncompatible`, `ProviderUnavailable`, `AccessDenied`, `ConfigInvalid`, `ConfigRefNotFound` or `FeatureDisabled`. The message names the provider and carries cluster-gateway's message.
 
@@ -164,6 +166,8 @@ Note the gate does **not** control whether the CRD exists. Helm applies `crds/` 
 `clusterCore.networkPolicy.enabled` defaults to `false`. When on, the policy opens the webhook port as to-source (API server IPs vary), restricts `/metrics` to Prometheus, and lets cluster-core egress to DNS, the API server and cluster-gateway. vela-cluster-core calls no cloud API; a credential provider does, and its own chart renders its NetworkPolicy. The policy does not lock cluster-gateway ingress; the aggregated APIService and vela-core also dial it. Turn it on once the egress rules match your environment, or apply `10-networkpolicy.yaml` by hand as a reference.
 
 Tenant-namespace kubeconfig Secrets are read with an uncached API Get. Rotating a source Secret outside the gateway namespace does not fire the gateway-ns Secret informer; the next probe interval rematerializes. Prefer short-lived tokens (a credential provider such as `aws`, or projected ServiceAccount tokens) so a rotate is picked up within one probe. For multi-tenant hubs that should not grant cluster-wide `secrets get`, set `clusterCore.kubeconfigSecretNamespaces` to the tenant namespaces that may hold kubeconfig Secrets (the release namespace already has secrets get via the gateway Role); that drops the ClusterRole `secrets get` and installs Role/RoleBinding gets only in those listed namespaces.
+
+cluster-gateway runs as its own ServiceAccount, `kubevela-cluster-gateway`, whose Role reads Secrets in the release namespace but cannot update them. Only the `clustergateways/health` update subresource writes a Secret, so it is not supported with this chart; KubeVela does not use it, and the chart does not turn on the gateway's `HealthinessCheck` gate.
 
 Job-patch webhook bootstrap still ships `failurePolicy: Ignore` until the patch Job rewrites the CA. Prefer `admissionWebhooks.certManager.enabled=true` in production so Fail is present from the first apply. CEL on the CRD and the controller's SpecInvalid re-check remain the backstops during that window.
 
