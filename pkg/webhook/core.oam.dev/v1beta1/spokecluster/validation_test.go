@@ -43,62 +43,18 @@ func validKubeconfigSpoke() *v1beta1.SpokeCluster {
 	}
 }
 
-// validAWSSpoke returns a minimal, fully valid SpokeCluster using the AWS
-// credential arm.
+// validProviderSpoke returns a minimal, fully valid credentialProvider SpokeCluster.
 func validProviderSpoke() *v1beta1.SpokeCluster {
 	return &v1beta1.SpokeCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "spoke-b", Namespace: "vela-system"},
 		Spec: v1beta1.SpokeClusterSpec{
 			Mode: v1beta1.SpokeClusterModeConnect,
 			Credential: v1beta1.CredentialSpec{
-				Type: v1beta1.CredentialTypeProvider,
-				Provider: &v1beta1.ProviderCredential{
+				Type: v1beta1.CredentialTypeCredentialProvider,
+				CredentialProvider: &v1beta1.CredentialProviderCredential{
 					Name: "aws",
-					Config: runtime.RawExtension{Raw: []byte(
+					Config: &runtime.RawExtension{Raw: []byte(
 						`{"clusterName":"atmos-spoke-b","region":"us-west-2","roleArn":"arn:aws:iam::222222222222:role/vela-spoke-b","externalId":"ext"}`)},
-				},
-			},
-		},
-	}
-}
-
-// validGenericKubeconfigSpoke is validKubeconfigSpoke in the generic spelling: provider
-// "kubeconfig", which is built in, with the secretRef under provider.config.
-func validGenericKubeconfigSpoke() *v1beta1.SpokeCluster {
-	return &v1beta1.SpokeCluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "spoke-a", Namespace: "vela-system"},
-		Spec: v1beta1.SpokeClusterSpec{
-			Mode: v1beta1.SpokeClusterModeConnect,
-			Credential: v1beta1.CredentialSpec{
-				Type: v1beta1.CredentialTypeProvider,
-				Provider: &v1beta1.ProviderCredential{
-					Name:   "kubeconfig",
-					Config: runtime.RawExtension{Raw: []byte(`{"secretRef":{"name":"spoke-a-kubeconfig"}}`)},
-				},
-			},
-		},
-	}
-}
-
-func setProviderConfig(config string) func(*v1beta1.SpokeCluster) {
-	return func(sc *v1beta1.SpokeCluster) {
-		sc.Spec.Credential.Provider.Config = runtime.RawExtension{Raw: []byte(config)}
-	}
-}
-
-func validAWSSpoke() *v1beta1.SpokeCluster {
-	return &v1beta1.SpokeCluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "prod-us-east-1", Namespace: "vela-system"},
-		Spec: v1beta1.SpokeClusterSpec{
-			Mode: v1beta1.SpokeClusterModeConnect,
-			Credential: v1beta1.CredentialSpec{
-				Type: v1beta1.CredentialTypeAWS,
-				AWS: &v1beta1.AWSCredential{
-					AuthMode:    v1beta1.AWSAuthModePodIdentity,
-					ClusterName: "prod-us-east-1",
-					Region:      "us-east-1",
-					RoleARN:     "arn:aws:iam::123456789012:role/per-cluster-role",
-					ExternalID:  "us-east-1/123456789012/hub/vela-system/vela-core-cluster-core",
 				},
 			},
 		},
@@ -112,18 +68,20 @@ var _ = Describe("Validate", func() {
 			gomega.Expect(errs).To(gomega.BeEmpty())
 		},
 		Entry("valid kubeconfig spoke", validKubeconfigSpoke),
-		Entry("valid aws spoke", validAWSSpoke),
 		Entry("valid provider spoke", validProviderSpoke),
-		Entry("valid generic kubeconfig spoke", validGenericKubeconfigSpoke),
-		Entry("generic kubeconfig with explicit same-namespace secretRef and key", func() *v1beta1.SpokeCluster {
-			sc := validGenericKubeconfigSpoke()
-			setProviderConfig(`{"secretRef":{"name":"spoke-a-kubeconfig","namespace":"vela-system","key":"config"}}`)(sc)
-			return sc
-		}),
 		Entry("provider with a custom name and an empty config object", func() *v1beta1.SpokeCluster {
 			sc := validProviderSpoke()
-			sc.Spec.Credential.Provider.Name = "my-cloud-2"
-			sc.Spec.Credential.Provider.Config = runtime.RawExtension{Raw: []byte(`{}`)}
+			sc.Spec.Credential.CredentialProvider.Name = "my-cloud-2"
+			sc.Spec.Credential.CredentialProvider.Config = &runtime.RawExtension{Raw: []byte(`{}`)}
+			return sc
+		}),
+		Entry("provider with no config and configFrom sources", func() *v1beta1.SpokeCluster {
+			sc := validProviderSpoke()
+			sc.Spec.Credential.CredentialProvider.Config = nil
+			sc.Spec.Credential.CredentialProvider.ConfigFrom = []v1beta1.ConfigSource{
+				{ConfigMapRef: &v1beta1.ConfigKeyRef{Name: "shared", Key: "config"}},
+				{SecretRef: &v1beta1.ConfigKeyRef{Name: "team", Key: "config"}},
+			}
 			return sc
 		}),
 		Entry("kubeconfig with explicit same-namespace secretRef", func() *v1beta1.SpokeCluster {
@@ -162,14 +120,9 @@ var _ = Describe("Validate", func() {
 		Entry("reserved name local", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Name = multicluster.ClusterLocalName
 		}, "metadata.name"),
-		Entry("both credential arms set (kubeconfig type, aws arm also set)", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.AWS = &v1beta1.AWSCredential{
-				AuthMode:    v1beta1.AWSAuthModePodIdentity,
-				ClusterName: "prod-us-east-1",
-				Region:      "us-east-1",
-				RoleARN:     "arn:aws:iam::123456789012:role/per-cluster-role",
-			}
-		}, "spec.credential.aws"),
+		Entry("both credential arms set (kubeconfig type, provider arm also set)", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.CredentialProvider = &v1beta1.CredentialProviderCredential{Name: "aws"}
+		}, "spec.credential.credentialProvider"),
 		Entry("kubeconfig arm missing", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Spec.Credential.Kubeconfig = nil
 		}, "spec.credential.kubeconfig"),
@@ -179,81 +132,47 @@ var _ = Describe("Validate", func() {
 		Entry("cross-namespace secretRef", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Spec.Credential.Kubeconfig.SecretRef.Namespace = "other-ns"
 		}, "spec.credential.kubeconfig.secretRef.namespace"),
-		Entry("azure type", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential = v1beta1.CredentialSpec{Type: v1beta1.CredentialTypeAzure, Azure: &v1beta1.AzureCredential{}}
-		}, "spec.credential.type"),
-		Entry("gcp type", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential = v1beta1.CredentialSpec{Type: v1beta1.CredentialTypeGCP, GCP: &v1beta1.GCPCredential{}}
+		Entry("removed aws type", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.Type = "aws"
 		}, "spec.credential.type"),
 		Entry("unsupported type", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Spec.Credential = v1beta1.CredentialSpec{Type: "oracle"}
 		}, "spec.credential.type"),
-		Entry("aws arm missing", validAWSSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.AWS = nil
-		}, "spec.credential.aws"),
-		Entry("bad aws.authMode", validAWSSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.AWS.AuthMode = "sts-assume-role"
-		}, "spec.credential.aws.authMode"),
-		Entry("missing aws.clusterName", validAWSSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.AWS.ClusterName = ""
-		}, "spec.credential.aws.clusterName"),
-		Entry("missing aws.region", validAWSSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.AWS.Region = ""
-		}, "spec.credential.aws.region"),
-		Entry("missing aws.roleArn", validAWSSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.AWS.RoleARN = ""
-		}, "spec.credential.aws.roleArn"),
-		Entry("missing aws.externalId", validAWSSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.AWS.ExternalID = ""
-		}, "spec.credential.aws.externalId"),
-		Entry("kubeconfig arm set alongside type aws", validAWSSpoke, func(sc *v1beta1.SpokeCluster) {
+		Entry("kubeconfig arm set alongside type credentialProvider", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Spec.Credential.Kubeconfig = &v1beta1.KubeconfigCredential{
 				SecretRef: v1beta1.SecretKeyRef{Name: "prod-us-east-1-kubeconfig"},
 			}
 		}, "spec.credential.kubeconfig"),
-		Entry("azure arm set alongside type kubeconfig", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.Azure = &v1beta1.AzureCredential{}
-		}, "spec.credential.azure"),
-		Entry("gcp arm set alongside type aws", validAWSSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.GCP = &v1beta1.GCPCredential{}
-		}, "spec.credential.gcp"),
 		Entry("provider arm missing", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.Provider = nil
-		}, "spec.credential.provider"),
+			sc.Spec.Credential.CredentialProvider = nil
+		}, "spec.credential.credentialProvider"),
 		Entry("provider without a name", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.Provider.Name = ""
-		}, "spec.credential.provider.name"),
+			sc.Spec.Credential.CredentialProvider.Name = ""
+		}, "spec.credential.credentialProvider.name"),
 		Entry("provider name that is not a DNS label", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.Provider.Name = "AWS_East"
-		}, "spec.credential.provider.name"),
-		Entry("provider without a config", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.Provider.Config = runtime.RawExtension{}
-		}, "spec.credential.provider.config"),
+			sc.Spec.Credential.CredentialProvider.Name = "AWS_East"
+		}, "spec.credential.credentialProvider.name"),
+		Entry("provider name kubeconfig is reserved", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.CredentialProvider.Name = "kubeconfig"
+			sc.Spec.Credential.CredentialProvider.Config = &runtime.RawExtension{Raw: []byte(`{"secretRef":{"name":"spoke-a-kubeconfig"}}`)}
+		}, "spec.credential.credentialProvider.name"),
 		Entry("provider config that is not an object", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.Provider.Config = runtime.RawExtension{Raw: []byte(`["a"]`)}
-		}, "spec.credential.provider.config"),
-		Entry("aws arm set alongside type provider", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.AWS = &v1beta1.AWSCredential{}
-		}, "spec.credential.aws"),
-		Entry("provider arm set alongside type kubeconfig", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.Provider = &v1beta1.ProviderCredential{Name: "aws"}
-		}, "spec.credential.provider"),
-		Entry("provider arm set alongside type aws", validAWSSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.Provider = &v1beta1.ProviderCredential{Name: "aws"}
-		}, "spec.credential.provider"),
-		Entry("generic kubeconfig without secretRef", validGenericKubeconfigSpoke,
-			setProviderConfig(`{}`), "spec.credential.provider.config"),
-		Entry("generic kubeconfig without secretRef.name", validGenericKubeconfigSpoke,
-			setProviderConfig(`{"secretRef":{"key":"kubeconfig"}}`), "spec.credential.provider.config.secretRef.name"),
-		Entry("generic kubeconfig with a cross-namespace secretRef", validGenericKubeconfigSpoke,
-			setProviderConfig(`{"secretRef":{"name":"spoke-a-kubeconfig","namespace":"other-ns"}}`), "spec.credential.provider.config.secretRef.namespace"),
-		Entry("generic kubeconfig with an unknown config key", validGenericKubeconfigSpoke,
-			setProviderConfig(`{"secretRef":{"name":"spoke-a-kubeconfig"},"context":"prod"}`), "spec.credential.provider.config"),
-		Entry("generic kubeconfig with an unknown secretRef key", validGenericKubeconfigSpoke,
-			setProviderConfig(`{"secretRef":{"name":"spoke-a-kubeconfig","optional":true}}`), "spec.credential.provider.config"),
-		Entry("generic kubeconfig with a typed kubeconfig arm next to it", validGenericKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Credential.Kubeconfig = &v1beta1.KubeconfigCredential{SecretRef: v1beta1.SecretKeyRef{Name: "spoke-a-kubeconfig"}}
-		}, "spec.credential.kubeconfig"),
+			sc.Spec.Credential.CredentialProvider.Config = &runtime.RawExtension{Raw: []byte(`["a"]`)}
+		}, "spec.credential.credentialProvider.config"),
+		Entry("configFrom item with both references", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.CredentialProvider.ConfigFrom = []v1beta1.ConfigSource{
+				{ConfigMapRef: &v1beta1.ConfigKeyRef{Name: "a"}, SecretRef: &v1beta1.ConfigKeyRef{Name: "b"}},
+			}
+		}, "spec.credential.credentialProvider.configFrom[0]"),
+		Entry("configFrom item with no reference", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.CredentialProvider.ConfigFrom = []v1beta1.ConfigSource{{}}
+		}, "spec.credential.credentialProvider.configFrom[0]"),
+		Entry("configFrom reference without a name", validProviderSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.Credential.CredentialProvider.ConfigFrom = []v1beta1.ConfigSource{
+				{ConfigMapRef: &v1beta1.ConfigKeyRef{Name: "a"}},
+				{SecretRef: &v1beta1.ConfigKeyRef{}},
+			}
+		}, "spec.credential.credentialProvider.configFrom[1].secretRef.name"),
 		Entry("infraProvisioning set", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Spec.InfraProvisioning = &v1beta1.InfraProvisioning{
 				BlueprintRef: &v1beta1.BlueprintReference{Name: "infra-a"},
@@ -289,15 +208,6 @@ var _ = Describe("Default", func() {
 		gomega.Expect(sc.Spec.DeletionPolicy).To(gomega.BeEmpty())
 	})
 
-	It("leaves the generic kubeconfig form as written", func() {
-		// The secretRef sits in a free-form config, which admission does not rewrite. A
-		// missing key is read as "kubeconfig" when the Secret is read.
-		sc := validGenericKubeconfigSpoke()
-		before := sc.DeepCopy()
-		Default(sc)
-		gomega.Expect(sc).To(gomega.Equal(before))
-	})
-
 	It("does not touch secretRef.namespace", func() {
 		sc := &v1beta1.SpokeCluster{
 			Spec: v1beta1.SpokeClusterSpec{
@@ -323,14 +233,8 @@ var _ = Describe("Default", func() {
 				ProbeTimeoutSeconds:  20,
 				DeletionPolicy:       v1beta1.SpokeDeletionPolicyOrphan,
 				Credential: v1beta1.CredentialSpec{
-					Type: v1beta1.CredentialTypeAWS,
-					AWS: &v1beta1.AWSCredential{
-						AuthMode:    v1beta1.AWSAuthModeIRSA,
-						ClusterName: "prod-us-east-1",
-						Region:      "us-east-1",
-						RoleARN:     "arn:aws:iam::123456789012:role/per-cluster-role",
-						ExternalID:  "us-east-1/123456789012/hub/vela-system/vela-core-cluster-core",
-					},
+					Type:               v1beta1.CredentialTypeCredentialProvider,
+					CredentialProvider: &v1beta1.CredentialProviderCredential{Name: "aws"},
 				},
 			},
 		}
@@ -346,14 +250,8 @@ var _ = Describe("Default", func() {
 		sc := &v1beta1.SpokeCluster{
 			Spec: v1beta1.SpokeClusterSpec{
 				Credential: v1beta1.CredentialSpec{
-					Type: v1beta1.CredentialTypeAWS,
-					AWS: &v1beta1.AWSCredential{
-						AuthMode:    v1beta1.AWSAuthModePodIdentity,
-						ClusterName: "prod-us-east-1",
-						Region:      "us-east-1",
-						RoleARN:     "arn:aws:iam::123456789012:role/per-cluster-role",
-						ExternalID:  "us-east-1/123456789012/hub/vela-system/vela-core-cluster-core",
-					},
+					Type:               v1beta1.CredentialTypeCredentialProvider,
+					CredentialProvider: &v1beta1.CredentialProviderCredential{Name: "aws"},
 				},
 			},
 		}

@@ -40,12 +40,11 @@ const defaultSecretKey = "kubeconfig"
 // accepted and ignored. It has no client or context dependency so it can run
 // identically in the webhook and in tests.
 //
-// Provider "kubeconfig" is built in and is the same credential as the typed
-// kubeconfig arm, so its config (a secretRef) is checked here with the same
-// rules. For every other provider it checks the envelope only: a name in the form of a
-// DNS label and a config that is a JSON object. Whether the config fits the
-// provider is a question for the provider's CUE schema, which needs a read of
-// the provider registration and so lives in the validating handler.
+// For the credentialProvider arm it checks the envelope only: a name in the
+// form of a DNS label other than kubeconfig, a config that is a JSON object,
+// and config sources that each set one reference. Whether the config fits the
+// provider is a question for the provider's schema, which needs a read of the
+// provider registration and so lives in the validating handler.
 func Validate(sc *v1beta1.SpokeCluster) field.ErrorList {
 	var errs field.ErrorList
 
@@ -83,17 +82,14 @@ func validateCredential(spokeNamespace string, cred v1beta1.CredentialSpec) fiel
 	credPath := field.NewPath("spec", "credential")
 	var errs field.ErrorList
 
-	// Forbid every arm that does not match the selected type, so a stored spec
-	// never carries a stray arm (for example an azure arm under type kubeconfig).
+	// Forbid the arm that does not match the selected type, so a stored spec never
+	// carries a stray arm.
 	arms := []struct {
 		name string
 		set  bool
 	}{
 		{"kubeconfig", cred.Kubeconfig != nil},
-		{"aws", cred.AWS != nil},
-		{"azure", cred.Azure != nil},
-		{"gcp", cred.GCP != nil},
-		{"provider", cred.Provider != nil},
+		{"credentialProvider", cred.CredentialProvider != nil},
 	}
 	for _, arm := range arms {
 		if arm.set && arm.name != string(cred.Type) {
@@ -110,59 +106,57 @@ func validateCredential(spokeNamespace string, cred v1beta1.CredentialSpec) fiel
 			errs = append(errs, validateKubeconfigCredential(spokeNamespace, credPath.Child("kubeconfig"), cred.Kubeconfig)...)
 		}
 
-	case v1beta1.CredentialTypeAWS:
-		if cred.AWS == nil {
-			errs = append(errs, field.Required(credPath.Child("aws"), "aws is required when type is 'aws'"))
+	case v1beta1.CredentialTypeCredentialProvider:
+		if cred.CredentialProvider == nil {
+			errs = append(errs, field.Required(credPath.Child("credentialProvider"), "credentialProvider is required when type is 'credentialProvider'"))
 		} else {
-			errs = append(errs, validateAWSCredential(credPath.Child("aws"), cred.AWS)...)
-		}
-
-	case v1beta1.CredentialTypeProvider:
-		if cred.Provider == nil {
-			errs = append(errs, field.Required(credPath.Child("provider"), "provider is required when type is 'provider'"))
-		} else {
-			errs = append(errs, validateProviderCredential(spokeNamespace, credPath.Child("provider"), cred)...)
+			errs = append(errs, validateProviderCredential(credPath.Child("credentialProvider"), cred)...)
 		}
 
 	default:
 		errs = append(errs, field.NotSupported(credPath.Child("type"), cred.Type,
-			[]string{string(v1beta1.CredentialTypeKubeconfig), string(v1beta1.CredentialTypeAWS), string(v1beta1.CredentialTypeProvider)}))
+			[]string{string(v1beta1.CredentialTypeKubeconfig), string(v1beta1.CredentialTypeCredentialProvider)}))
 	}
 
 	return errs
 }
 
-// validateProviderCredential checks the envelope of the provider arm. The name
-// is free text in the form of a DNS label: there is no fixed list of providers,
-// and the name is also a label value on the provider registration.
-func validateProviderCredential(spokeNamespace string, providerPath *field.Path, cred v1beta1.CredentialSpec) field.ErrorList {
+// validateProviderCredential checks the envelope of the credentialProvider arm.
+// The name is free text in the form of a DNS label: there is no fixed list of
+// providers, and the name is also a label value on the provider registration.
+// kubeconfig is reserved for the kubeconfig arm.
+func validateProviderCredential(providerPath *field.Path, cred v1beta1.CredentialSpec) field.ErrorList {
 	var errs field.ErrorList
-	name := cred.Provider.Name
-	if name == "" {
+	p := cred.CredentialProvider
+	switch msgs := utilvalidation.IsDNS1123Label(p.Name); {
+	case p.Name == "":
 		errs = append(errs, field.Required(providerPath.Child("name"), "name is required"))
-	} else if msgs := utilvalidation.IsDNS1123Label(name); len(msgs) > 0 {
-		errs = append(errs, field.Invalid(providerPath.Child("name"), name,
+	case len(msgs) > 0:
+		errs = append(errs, field.Invalid(providerPath.Child("name"), p.Name,
 			"name must be a DNS label: "+strings.Join(msgs, "; ")))
-	}
-	configPath := providerPath.Child("config")
-	switch {
-	case len(cred.Provider.Config.Raw) == 0:
-		errs = append(errs, field.Required(configPath, "config is required"))
-	case name == credential.ProviderNameKubeconfig:
-		// Built in: the config is the typed kubeconfig arm's secretRef, and it is held
-		// to the same rules. There is no registration and no CUE schema to check it
-		// against, so it is checked here.
-		effective, err := credential.EffectiveCredential(cred)
-		if err != nil {
-			errs = append(errs, field.Invalid(configPath, "<config>", err.Error()))
-		} else {
-			errs = append(errs, validateKubeconfigCredential(spokeNamespace, configPath, effective.Kubeconfig)...)
-		}
-	case name != "":
+	case p.Name == credential.ProviderNameKubeconfig:
+		errs = append(errs, field.Invalid(providerPath.Child("name"), p.Name,
+			"kubeconfig is reserved and cannot be a credential provider name; use type kubeconfig instead"))
+	default:
 		// The translation the controller runs before it writes the gateway
 		// Secret; a config that is not a JSON object fails here, not there.
 		if _, err := credential.ProviderRefFor(cred); err != nil {
-			errs = append(errs, field.Invalid(configPath, "<config>", err.Error()))
+			errs = append(errs, field.Invalid(providerPath.Child("config"), "<config>", err.Error()))
+		}
+	}
+	for i, src := range p.ConfigFrom {
+		srcPath := providerPath.Child("configFrom").Index(i)
+		ref := src.ConfigMapRef
+		if (src.ConfigMapRef == nil) == (src.SecretRef == nil) {
+			errs = append(errs, field.Invalid(srcPath, "<configSource>", "exactly one of configMapRef and secretRef must be set"))
+			continue
+		}
+		refPath := srcPath.Child("configMapRef")
+		if ref == nil {
+			ref, refPath = src.SecretRef, srcPath.Child("secretRef")
+		}
+		if ref.Name == "" {
+			errs = append(errs, field.Required(refPath.Child("name"), "name is required"))
 		}
 	}
 	return errs
@@ -186,35 +180,6 @@ func validateKubeconfigCredential(spokeNamespace string, kubePath *field.Path, k
 	return errs
 }
 
-// validateAWSCredential validates the aws credential arm's required fields
-// and the authMode enum.
-func validateAWSCredential(awsPath *field.Path, aws *v1beta1.AWSCredential) field.ErrorList {
-	var errs field.ErrorList
-
-	if aws.AuthMode != v1beta1.AWSAuthModePodIdentity && aws.AuthMode != v1beta1.AWSAuthModeIRSA {
-		errs = append(errs, field.NotSupported(awsPath.Child("authMode"), aws.AuthMode,
-			[]string{string(v1beta1.AWSAuthModePodIdentity), string(v1beta1.AWSAuthModeIRSA)}))
-	}
-	if aws.ClusterName == "" {
-		errs = append(errs, field.Required(awsPath.Child("clusterName"), "clusterName is required"))
-	}
-	if aws.Region == "" {
-		errs = append(errs, field.Required(awsPath.Child("region"), "region is required"))
-	}
-	if aws.RoleARN == "" {
-		errs = append(errs, field.Required(awsPath.Child("roleArn"), "roleArn is required"))
-	}
-	// Require ExternalID whenever RoleARN is present so a stolen SpokeCluster
-	// (or a confused-deputy caller) cannot AssumeRole without the shared secret
-	// the trust policy should also demand (confused-deputy mitigation).
-	if aws.RoleARN != "" && aws.ExternalID == "" {
-		errs = append(errs, field.Required(awsPath.Child("externalId"),
-			"externalId is required with roleArn (set the same value in the role trust policy Condition)"))
-	}
-
-	return errs
-}
-
 // Default applies the one default the CRD schema cannot express:
 // kubeconfig.secretRef.key. mode, the probe intervals, and deletionPolicy all
 // carry +kubebuilder:default markers, so the apiserver already fills them when
@@ -224,10 +189,6 @@ func validateAWSCredential(awsPath *field.Path, aws *v1beta1.AWSCredential) fiel
 func Default(sc *v1beta1.SpokeCluster) {
 	// secretRef.namespace is intentionally left untouched: the fallback to the
 	// SpokeCluster's own namespace happens at credential resolve time, not here.
-	//
-	// Only the typed arm is defaulted. Under provider "kubeconfig" the secretRef sits
-	// in a free-form config, which is not rewritten at admission; a missing key
-	// there is read as "kubeconfig" when the Secret is read.
 	if sc.Spec.Credential.Type == v1beta1.CredentialTypeKubeconfig && sc.Spec.Credential.Kubeconfig != nil {
 		if sc.Spec.Credential.Kubeconfig.SecretRef.Key == "" {
 			sc.Spec.Credential.Kubeconfig.SecretRef.Key = defaultSecretKey

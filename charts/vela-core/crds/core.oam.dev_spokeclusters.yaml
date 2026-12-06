@@ -121,104 +121,77 @@ spec:
                   Credential is the hub-to-spoke connectivity credential, a discriminated
                   union keyed by type.
                 properties:
-                  aws:
-                    description: AWS holds AWS cloud-native identity configuration.
+                  credentialProvider:
+                    description: CredentialProvider names a credential provider and
+                      carries its config.
                     properties:
-                      authMode:
+                      config:
                         description: |-
-                          AuthMode records how the AWS identity was wired (podIdentity or irsa).
-                          It is not passed to the aws provider: the identity bound to the
-                          provider's own ServiceAccount decides it.
-                        enum:
-                        - podIdentity
-                        - irsa
-                        type: string
-                      clusterName:
-                        description: ClusterName is the EKS cluster name.
-                        type: string
-                      externalId:
+                          Config is the provider's own configuration for this spoke. Its fields
+                          are defined by the provider, not by this API. It is merged over the
+                          configFrom sources, so a key set here wins.
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                      configFrom:
                         description: |-
-                          ExternalID is the STS external id for the role assumption. Required with
-                          roleArn so the trust policy can demand the same value (confused-deputy
-                          mitigation). Admission rejects AWS spokes that omit it.
-                        type: string
-                      region:
-                        description: Region is the AWS region the cluster runs in.
-                        type: string
-                      roleArn:
-                        description: RoleARN is the per-cluster IAM role the aws provider
-                          assumes.
-                        type: string
-                    required:
-                    - authMode
-                    - clusterName
-                    - externalId
-                    - region
-                    - roleArn
-                    type: object
-                  azure:
-                    description: Azure holds Azure cloud-native identity configuration.
-                    properties:
-                      authMode:
-                        description: AuthMode is the Azure authentication mode.
-                        enum:
-                        - workloadIdentity
-                        - managedIdentity
-                        type: string
-                      clientID:
-                        description: ClientID is the workload or managed identity
-                          the hub authenticates as.
-                        type: string
-                      clusterName:
-                        description: ClusterName is the AKS cluster name.
-                        type: string
-                      resourceGroup:
-                        description: ResourceGroup is the resource group the AKS cluster
-                          lives in.
-                        type: string
-                      subscriptionID:
-                        description: SubscriptionID is the Azure subscription that
-                          owns the AKS cluster.
-                        type: string
-                      tenantID:
-                        description: TenantID is the Entra tenant the federated identity
-                          belongs to.
-                        type: string
-                    required:
-                    - authMode
-                    - clusterName
-                    - resourceGroup
-                    - subscriptionID
-                    type: object
-                  gcp:
-                    description: GCP holds GCP cloud-native identity configuration.
-                    properties:
-                      authMode:
-                        description: AuthMode is the GCP authentication mode.
-                        enum:
-                        - workloadIdentityFederation
-                        - serviceAccount
-                        type: string
-                      clusterName:
-                        description: ClusterName is the GKE cluster name.
-                        type: string
-                      location:
-                        description: Location is the cluster's region or zone.
-                        type: string
-                      projectID:
-                        description: ProjectID is the GCP project that owns the GKE
-                          cluster.
-                        type: string
-                      serviceAccountEmail:
-                        description: ServiceAccountEmail is the Google service account
-                          the hub impersonates.
+                          ConfigFrom lists objects in the SpokeCluster's namespace whose values
+                          hold provider config. They are merged in list order, then config is
+                          merged over them.
+                        items:
+                          description: ConfigSource is one source of provider config.
+                            Exactly one reference is set.
+                          properties:
+                            configMapRef:
+                              description: ConfigMapRef reads the config from a ConfigMap
+                                key.
+                              properties:
+                                key:
+                                  default: config
+                                  description: Key is the data key. Defaults to "config".
+                                  type: string
+                                name:
+                                  description: Name is the object name.
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            secretRef:
+                              description: SecretRef reads the config from a Secret
+                                key.
+                              properties:
+                                key:
+                                  default: config
+                                  description: Key is the data key. Defaults to "config".
+                                  type: string
+                                name:
+                                  description: Name is the object name.
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                          type: object
+                          x-kubernetes-validations:
+                          - message: exactly one of configMapRef and secretRef must
+                              be set
+                            rule: has(self.configMapRef) != has(self.secretRef)
+                        type: array
+                      name:
+                        description: |-
+                          Name is the provider to use, for example aws. It is a DNS label; it is
+                          valid when a provider with that name is registered with cluster-gateway.
+                        maxLength: 63
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                         type: string
                     required:
-                    - authMode
-                    - clusterName
-                    - location
-                    - projectID
+                    - name
                     type: object
+                    x-kubernetes-validations:
+                    - message: kubeconfig is reserved and cannot be a credential provider
+                        name; use type kubeconfig instead
+                      rule: self.name != 'kubeconfig'
                   kubeconfig:
                     description: Kubeconfig holds a reference to a kubeconfig Secret.
                     properties:
@@ -244,54 +217,23 @@ spec:
                     required:
                     - secretRef
                     type: object
-                  provider:
-                    description: Provider names a credential provider and carries
-                      its free-form config.
-                    properties:
-                      config:
-                        description: |-
-                          Config is the provider's own configuration for this spoke. Its fields
-                          are defined by the provider, not by this API.
-                        type: object
-                        x-kubernetes-preserve-unknown-fields: true
-                      name:
-                        description: |-
-                          Name is the provider to use, for example aws. It is free text in the
-                          form of a DNS label; it is valid when a provider with that name is
-                          registered with cluster-gateway.
-                        maxLength: 63
-                        minLength: 1
-                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                        type: string
-                    required:
-                    - config
-                    - name
-                    type: object
                   type:
                     description: Type selects the credential arm.
                     enum:
                     - kubeconfig
-                    - aws
-                    - azure
-                    - gcp
-                    - provider
+                    - credentialProvider
                     type: string
                 required:
                 - type
                 type: object
                 x-kubernetes-validations:
                 - message: when type is 'kubeconfig', the kubeconfig arm is required
-                    and no other arm may be set
-                  rule: self.type != 'kubeconfig' || (has(self.kubeconfig) && !has(self.aws)
-                    && !has(self.azure) && !has(self.gcp) && !has(self.provider))
-                - message: when type is 'aws', the aws arm is required and no other
-                    arm may be set
-                  rule: self.type != 'aws' || (has(self.aws) && !has(self.kubeconfig)
-                    && !has(self.azure) && !has(self.gcp) && !has(self.provider))
-                - message: when type is 'provider', the provider arm is required and
-                    no other arm may be set
-                  rule: self.type != 'provider' || (has(self.provider) && !has(self.kubeconfig)
-                    && !has(self.aws) && !has(self.azure) && !has(self.gcp))
+                    and credentialProvider must not be set
+                  rule: self.type != 'kubeconfig' || (has(self.kubeconfig) && !has(self.credentialProvider))
+                - message: when type is 'credentialProvider', the credentialProvider
+                    arm is required and kubeconfig must not be set
+                  rule: self.type != 'credentialProvider' || (has(self.credentialProvider)
+                    && !has(self.kubeconfig))
               deletionPolicy:
                 default: detach
                 description: DeletionPolicy controls the fate of the hub-side registration
@@ -543,8 +485,6 @@ spec:
         - message: mode must be 'connect' in Phase 1 (provision and adopt are not
             supported yet)
           rule: self.spec.mode == 'connect'
-        - message: credential.type must be kubeconfig, aws or provider
-          rule: self.spec.credential.type in ['kubeconfig', 'aws', 'provider']
         - message: infraProvisioning is not supported in connect mode (Phase 2)
           rule: self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)
     served: true

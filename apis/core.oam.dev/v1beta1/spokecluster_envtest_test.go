@@ -120,18 +120,6 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 		}
 		r.True(found, "spokeclusters resource must be registered with the API server")
 
-		// AWS Pod Identity example.
-		awsDocs := splitYAMLDocuments(t, "../../../docs/examples/spokecluster-connect/spokecluster-aws.yaml")
-		r.Len(awsDocs, 1)
-		awsCluster := &SpokeCluster{}
-		r.NoError(yaml.Unmarshal([]byte(awsDocs[0]), awsCluster))
-		r.NoError(k8sClient.Create(ctx, awsCluster))
-
-		gotAWS := &SpokeCluster{}
-		r.NoError(k8sClient.Get(ctx, types.NamespacedName{Name: "prod-us-east-1", Namespace: "vela-system"}, gotAWS))
-		r.Equal(SpokeClusterModeConnect, gotAWS.Spec.Mode)
-		r.Equal(CredentialTypeAWS, gotAWS.Spec.Credential.Type)
-
 		// Static kubeconfig example: a source Secret plus the SpokeCluster that
 		// references it.
 		kubeconfigDocs := splitYAMLDocuments(t, "../../../docs/examples/spokecluster-connect/spokecluster-kubeconfig.yaml")
@@ -150,16 +138,14 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 		r.Equal(CredentialTypeKubeconfig, gotKubeconfig.Spec.Credential.Type)
 		r.Equal("dev-spoke-kubeconfig", gotKubeconfig.Spec.Credential.Kubeconfig.SecretRef.Name)
 
-		// Provider examples: the generic form for AWS, and the test provider used on
-		// k3d. Their configs have different fields, and both must come back as written:
-		// the schema keeps unknown fields under provider.config.
+		// Provider examples: AWS, and the test provider used on k3d. Their configs
+		// have different fields, and both must come back as written: the schema
+		// keeps unknown fields under credentialProvider.config.
 		for file, want := range map[string]struct {
 			name, provider, field string
 		}{
 			"spokecluster-provider-aws.yaml":      {"spoke-b", "aws", "roleArn"},
 			"spokecluster-provider-test-k3d.yaml": {"k3d-spoke", "test", "caData"},
-			// The built-in provider name passes the envelope rules like any other.
-			"spokecluster-provider-kubeconfig.yaml": {"dev-spoke-generic", "kubeconfig", "secretRef"},
 		} {
 			docs := splitYAMLDocuments(t, "../../../docs/examples/spokecluster-connect/"+file)
 			r.Len(docs, 1, file)
@@ -169,18 +155,18 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 
 			got := &SpokeCluster{}
 			r.NoError(k8sClient.Get(ctx, types.NamespacedName{Name: want.name, Namespace: "vela-system"}, got))
-			r.Equal(CredentialTypeProvider, got.Spec.Credential.Type)
-			r.Equal(want.provider, got.Spec.Credential.Provider.Name)
+			r.Equal(CredentialTypeCredentialProvider, got.Spec.Credential.Type)
+			r.Equal(want.provider, got.Spec.Credential.CredentialProvider.Name)
 			config := map[string]interface{}{}
-			r.NoError(json.Unmarshal(got.Spec.Credential.Provider.Config.Raw, &config))
-			r.Contains(config, want.field, "%s: provider.config must not be pruned", file)
+			r.NoError(json.Unmarshal(got.Spec.Credential.CredentialProvider.Config.Raw, &config))
+			r.Contains(config, want.field, "%s: credentialProvider.config must not be pruned", file)
 		}
 
 		// kubectl get spokeclusters must list all of them, cluster-wide retrieval
 		// within the namespace (Requirement 1, criterion 1).
 		list := &SpokeClusterList{}
 		r.NoError(k8sClient.List(ctx, list, client.InNamespace("vela-system")))
-		r.Len(list.Items, 5)
+		r.Len(list.Items, 3)
 	})
 
 	// The CEL rules have to be exercised against a real API server, because that is
@@ -195,18 +181,8 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 		kubeconfigArm := func() *KubeconfigCredential {
 			return &KubeconfigCredential{SecretRef: SecretKeyRef{Name: "some-kubeconfig"}}
 		}
-		awsArm := func() *AWSCredential {
-			return &AWSCredential{
-				AuthMode:    AWSAuthModePodIdentity,
-				ClusterName: "spoke",
-				Region:      "us-east-1",
-				RoleARN:     "arn:aws:iam::111122223333:role/spoke",
-				ExternalID:  "external",
-			}
-		}
-
-		providerArm := func(name string) *ProviderCredential {
-			return &ProviderCredential{Name: name, Config: runtime.RawExtension{Raw: []byte(`{"anything":"goes"}`)}}
+		providerArm := func(name string) *CredentialProviderCredential {
+			return &CredentialProviderCredential{Name: name, Config: &runtime.RawExtension{Raw: []byte(`{"anything":"goes"}`)}}
 		}
 
 		cases := []struct {
@@ -219,87 +195,97 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 				want: "when type is 'kubeconfig'",
 				spec: SpokeClusterSpec{
 					Mode:       SpokeClusterModeConnect,
-					Credential: CredentialSpec{Type: CredentialTypeKubeconfig, AWS: awsArm()},
+					Credential: CredentialSpec{Type: CredentialTypeKubeconfig, CredentialProvider: providerArm("aws")},
 				},
 			},
 			{
 				name: "no-arm-at-all",
-				want: "when type is 'aws'",
+				want: "when type is 'credentialProvider'",
 				spec: SpokeClusterSpec{
 					Mode:       SpokeClusterModeConnect,
-					Credential: CredentialSpec{Type: CredentialTypeAWS},
+					Credential: CredentialSpec{Type: CredentialTypeCredentialProvider},
 				},
 			},
 			{
 				name: "two-arms-set",
-				want: "no other arm may be set",
+				want: "credentialProvider must not be set",
 				spec: SpokeClusterSpec{
 					Mode: SpokeClusterModeConnect,
 					Credential: CredentialSpec{
-						Type: CredentialTypeKubeconfig, Kubeconfig: kubeconfigArm(), AWS: awsArm(),
+						Type: CredentialTypeKubeconfig, Kubeconfig: kubeconfigArm(), CredentialProvider: providerArm("aws"),
 					},
-				},
-			},
-			{
-				name: "provider-type-without-the-provider-arm",
-				want: "when type is 'provider'",
-				spec: SpokeClusterSpec{
-					Mode:       SpokeClusterModeConnect,
-					Credential: CredentialSpec{Type: CredentialTypeProvider},
 				},
 			},
 			{
 				name: "provider-type-with-another-arm",
-				want: "when type is 'provider'",
+				want: "when type is 'credentialProvider'",
 				spec: SpokeClusterSpec{
 					Mode: SpokeClusterModeConnect,
 					Credential: CredentialSpec{
-						Type: CredentialTypeProvider, Provider: providerArm("aws"), AWS: awsArm(),
+						Type: CredentialTypeCredentialProvider, CredentialProvider: providerArm("aws"), Kubeconfig: kubeconfigArm(),
 					},
 				},
 			},
 			{
-				name: "provider-arm-under-another-type",
-				want: "when type is 'kubeconfig'",
+				name: "removed-type-aws",
+				want: "spec.credential.type",
 				spec: SpokeClusterSpec{
-					Mode: SpokeClusterModeConnect,
-					Credential: CredentialSpec{
-						Type: CredentialTypeKubeconfig, Kubeconfig: kubeconfigArm(), Provider: providerArm("aws"),
-					},
+					Mode:       SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialType("aws"), CredentialProvider: providerArm("aws")},
 				},
 			},
 			{
 				name: "provider-name-not-a-dns-label",
-				want: "spec.credential.provider.name",
+				want: "spec.credential.credentialProvider.name",
 				spec: SpokeClusterSpec{
 					Mode:       SpokeClusterModeConnect,
-					Credential: CredentialSpec{Type: CredentialTypeProvider, Provider: providerArm("AWS_East")},
+					Credential: CredentialSpec{Type: CredentialTypeCredentialProvider, CredentialProvider: providerArm("AWS_East")},
 				},
 			},
 			{
 				name: "provider-name-empty",
-				want: "spec.credential.provider.name",
+				want: "spec.credential.credentialProvider.name",
 				spec: SpokeClusterSpec{
 					Mode:       SpokeClusterModeConnect,
-					Credential: CredentialSpec{Type: CredentialTypeProvider, Provider: providerArm("")},
+					Credential: CredentialSpec{Type: CredentialTypeCredentialProvider, CredentialProvider: providerArm("")},
+				},
+			},
+			{
+				name: "provider-name-kubeconfig-is-reserved",
+				want: "kubeconfig is reserved",
+				spec: SpokeClusterSpec{
+					Mode:       SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialTypeCredentialProvider, CredentialProvider: providerArm("kubeconfig")},
 				},
 			},
 			{
 				name: "provider-config-not-an-object",
-				want: "spec.credential.provider.config",
+				want: "spec.credential.credentialProvider.config",
 				spec: SpokeClusterSpec{
 					Mode: SpokeClusterModeConnect,
-					Credential: CredentialSpec{Type: CredentialTypeProvider, Provider: &ProviderCredential{
-						Name: "aws", Config: runtime.RawExtension{Raw: []byte(`"a string"`)},
+					Credential: CredentialSpec{Type: CredentialTypeCredentialProvider, CredentialProvider: &CredentialProviderCredential{
+						Name: "aws", Config: &runtime.RawExtension{Raw: []byte(`"a string"`)},
 					}},
 				},
 			},
 			{
-				name: "azure-type-stays-rejected",
-				want: "credential.type must be kubeconfig, aws or provider",
+				name: "config-source-with-both-refs",
+				want: "exactly one of configMapRef and secretRef",
 				spec: SpokeClusterSpec{
-					Mode:       SpokeClusterModeConnect,
-					Credential: CredentialSpec{Type: CredentialTypeAzure, Azure: &AzureCredential{AuthMode: AzureAuthModeWorkloadIdentity, SubscriptionID: "s", ResourceGroup: "g", ClusterName: "c"}},
+					Mode: SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialTypeCredentialProvider, CredentialProvider: &CredentialProviderCredential{
+						Name: "aws", ConfigFrom: []ConfigSource{{ConfigMapRef: &ConfigKeyRef{Name: "a"}, SecretRef: &ConfigKeyRef{Name: "b"}}},
+					}},
+				},
+			},
+			{
+				name: "config-source-with-no-ref",
+				want: "exactly one of configMapRef and secretRef",
+				spec: SpokeClusterSpec{
+					Mode: SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialTypeCredentialProvider, CredentialProvider: &CredentialProviderCredential{
+						Name: "aws", ConfigFrom: []ConfigSource{{}},
+					}},
 				},
 			},
 			{
@@ -329,9 +315,26 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 				ObjectMeta: metav1.ObjectMeta{Name: "custom-provider", Namespace: "vela-system"},
 				Spec: SpokeClusterSpec{
 					Mode:       SpokeClusterModeConnect,
-					Credential: CredentialSpec{Type: CredentialTypeProvider, Provider: providerArm("my-cloud-2")},
+					Credential: CredentialSpec{Type: CredentialTypeCredentialProvider, CredentialProvider: providerArm("my-cloud-2")},
 				},
 			}))
+		})
+
+		By("admitting a provider spoke with only configFrom, defaulting the key", func() {
+			sc := &SpokeCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "config-from-only", Namespace: "vela-system"},
+				Spec: SpokeClusterSpec{
+					Mode: SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialTypeCredentialProvider, CredentialProvider: &CredentialProviderCredential{
+						Name:       "aws",
+						ConfigFrom: []ConfigSource{{ConfigMapRef: &ConfigKeyRef{Name: "shared"}}, {SecretRef: &ConfigKeyRef{Name: "team", Key: "aws"}}},
+					}},
+				},
+			}
+			r.NoError(k8sClient.Create(ctx, sc))
+			sources := sc.Spec.Credential.CredentialProvider.ConfigFrom
+			r.Equal("config", sources[0].ConfigMapRef.Key)
+			r.Equal("aws", sources[1].SecretRef.Key)
 		})
 
 		By("still admitting the Phase 2 stubs that are deliberately accepted", func() {

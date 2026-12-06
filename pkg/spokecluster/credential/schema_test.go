@@ -17,40 +17,22 @@ limitations under the License.
 package credential
 
 import (
-	"os"
-	"strings"
-
 	. "github.com/onsi/ginkgo/v2"
 	"github.com/stretchr/testify/require"
 )
 
 // awsTemplate is the schema of the aws provider registration.
-var awsTemplate = chartAWSProviderTemplate()
-
-// chartAWSProviderTemplate returns the template.cue the vela-core chart renders into the
-// aws provider registration, read from the chart itself so the tests judge the schema
-// that ships rather than a copy of it.
-func chartAWSProviderTemplate() string {
-	const path = "../../../charts/vela-core/templates/cluster-core/providers/aws.yaml"
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		panic(err)
-	}
-	const start, indent = "  template.cue: |\n", "    "
-	text := string(raw)
-	i := strings.Index(text, start)
-	if i < 0 {
-		panic("no template.cue in " + path)
-	}
-	var out []string
-	for _, line := range strings.Split(text[i+len(start):], "\n") {
-		if !strings.HasPrefix(line, indent) {
-			break
-		}
-		out = append(out, strings.TrimPrefix(line, indent))
-	}
-	return strings.Join(out, "\n") + "\n"
+const awsTemplate = `#ProviderConfig: {
+	// The name of the EKS cluster.
+	clusterName: !="" & =~"^[0-9A-Za-z][0-9A-Za-z_-]{0,99}$"
+	// The AWS region of the cluster.
+	region: !="" & =~"^[a-z]{2}(-[a-z]+)+-[0-9]+$"
+	// The spoke role to assume. It must be on the provider's allowlist.
+	roleArn: !="" & =~"^arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]+$"
+	// The external ID the spoke role's trust policy requires.
+	externalId: string & !=""
 }
+`
 
 var _ = It("CheckProviderConfigAccepts", func() {
 	t := GinkgoT()

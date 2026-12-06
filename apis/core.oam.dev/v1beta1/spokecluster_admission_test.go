@@ -147,20 +147,15 @@ var _ = Describe("SpokeCluster schema admission", func() {
 		Expect(admissionK8sClient.Create(context.Background(), spoke)).To(HaveOccurred())
 	})
 
-	// Requirement 7, criterion 4: an out-of-enum aws.authMode is rejected.
-	It("rejects an out-of-enum aws.authMode", func() {
+	// The typed cloud arms are removed: their type values are out of the enum.
+	It("rejects the removed aws credential type", func() {
 		spoke := &SpokeCluster{
-			ObjectMeta: metav1.ObjectMeta{Name: "unknown-aws-auth-mode", Namespace: admissionTestNamespace},
+			ObjectMeta: metav1.ObjectMeta{Name: "removed-aws-type", Namespace: admissionTestNamespace},
 			Spec: SpokeClusterSpec{
 				Mode: SpokeClusterModeConnect,
 				Credential: CredentialSpec{
-					Type: CredentialTypeAWS,
-					AWS: &AWSCredential{
-						AuthMode:    AWSAuthMode("workloadIdentity"), // outside the enum (podIdentity, irsa)
-						ClusterName: "prod-us-east-1",
-						Region:      "us-east-1",
-						RoleARN:     "arn:aws:iam::123456789012:role/per-cluster-role",
-					},
+					Type:               CredentialType("aws"),
+					CredentialProvider: &CredentialProviderCredential{Name: "aws"},
 				},
 			},
 		}

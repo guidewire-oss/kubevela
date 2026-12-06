@@ -18,7 +18,6 @@ package spokecluster
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 
@@ -79,8 +78,7 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 }
 
 // validateProviderConfig checks a provider spoke's config against the CUE
-// schema in the provider's registration. The typed aws arm is checked the same
-// way, as provider "aws".
+// schema in the provider's registration.
 //
 // An error refuses the SpokeCluster. A warning admits it: that is the outcome
 // whenever there is no usable schema to check against (the provider is not
@@ -124,20 +122,14 @@ func (h *ValidatingHandler) validateProviderConfig(ctx context.Context, sc *v1be
 			registration.Namespace, registration.Name, schemaErr)), nil
 	}
 	if configErr != nil {
-		path := field.NewPath("spec", "credential", string(sc.Spec.Credential.Type))
-		if sc.Spec.Credential.Type == v1beta1.CredentialTypeProvider {
-			path = path.Child("config")
-		}
+		path := field.NewPath("spec", "credential", "credentialProvider", "config")
 		return nil, fmt.Errorf("%s: does not match the schema of provider %q: %w", path, ref.Name, configErr)
 	}
 	return nil, nil
 }
 
-// validateClusterScopedUniqueness enforces the two identity constraints that
-// span namespaces: SpokeCluster metadata.name (gateway Secret key), and the
-// roleArn of a provider spoke, which no other SpokeCluster of the same provider
-// may use (see checkUniqueProviderRole). The provider's allowlist is the second
-// control on the role.
+// validateClusterScopedUniqueness enforces the identity constraint that spans
+// namespaces: SpokeCluster metadata.name, which keys the gateway Secret.
 func (h *ValidatingHandler) validateClusterScopedUniqueness(ctx context.Context, sc *v1beta1.SpokeCluster) field.ErrorList {
 	if h.Client == nil {
 		return nil
@@ -147,61 +139,7 @@ func (h *ValidatingHandler) validateClusterScopedUniqueness(ctx context.Context,
 		return field.ErrorList{field.InternalError(field.NewPath("metadata", "name"),
 			fmt.Errorf("failed to list SpokeClusters for uniqueness checks: %w", err))}
 	}
-	if errs := checkUniqueName(sc, list); len(errs) > 0 {
-		return errs
-	}
-	return checkUniqueProviderRole(sc, list)
-}
-
-// providerRole returns the provider name and the roleArn of a provider spoke, typed aws
-// arm included. It returns an empty role for every other credential, and for a provider
-// whose config has no roleArn string.
-func providerRole(cred v1beta1.CredentialSpec) (provider, roleARN string) {
-	ref, err := credential.ProviderRefFor(cred)
-	if err != nil || ref == nil {
-		return "", ""
-	}
-	var config struct {
-		RoleARN string `json:"roleArn"`
-	}
-	if err := json.Unmarshal(ref.Config, &config); err != nil {
-		return "", ""
-	}
-	return ref.Name, config.RoleARN
-}
-
-// checkUniqueProviderRole refuses a provider spoke whose roleArn is already used by
-// another SpokeCluster of the same provider. Without it, a tenant who can create a
-// SpokeCluster could name the role of another tenant's spoke and reach that cluster
-// through the hub's identity. The provider's allowlist is the second control, but an
-// allowlist entry that is an exact ARN does not bind the role to one cluster.
-//
-// The check reads one conventional field, roleArn, and no other part of the config, so it
-// needs no knowledge of a provider's schema. A provider that names its identity
-// differently is not covered here and must rely on a cluster-bound allowlist.
-func checkUniqueProviderRole(sc *v1beta1.SpokeCluster, list *v1beta1.SpokeClusterList) field.ErrorList {
-	provider, roleARN := providerRole(sc.Spec.Credential)
-	if roleARN == "" {
-		return nil
-	}
-	for i := range list.Items {
-		other := &list.Items[i]
-		if other.Namespace == sc.Namespace && other.Name == sc.Name {
-			continue
-		}
-		otherProvider, otherRole := providerRole(other.Spec.Credential)
-		if otherProvider != provider || otherRole != roleARN {
-			continue
-		}
-		path := field.NewPath("spec", "credential", string(sc.Spec.Credential.Type))
-		if sc.Spec.Credential.Type == v1beta1.CredentialTypeProvider {
-			path = path.Child("config")
-		}
-		return field.ErrorList{field.Duplicate(path.Child("roleArn"),
-			fmt.Sprintf("roleArn %q is already used by SpokeCluster %s/%s; each spoke must use a distinct role so a tenant cannot share another spoke's AssumeRole target",
-				roleARN, other.Namespace, other.Name))}
-	}
-	return nil
+	return checkUniqueName(sc, list)
 }
 
 func checkUniqueName(sc *v1beta1.SpokeCluster, list *v1beta1.SpokeClusterList) field.ErrorList {

@@ -27,7 +27,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
-	"github.com/oam-dev/kubevela/pkg/spokecluster/credential"
 )
 
 func kubeconfigSecretIndexKeys(sc *v1beta1.SpokeCluster) []string {
@@ -49,13 +48,10 @@ func kubeconfigSecretRef(sc *v1beta1.SpokeCluster) (namespace, name string, ok b
 	if sc == nil {
 		return "", "", false
 	}
-	// Either spelling of a kubeconfig credential (see credential.Effective). A
-	// credential that does not resolve has no source Secret to watch.
-	effective, err := credential.EffectiveCredential(sc.Spec.Credential)
-	if err != nil || !effective.IsBuiltinKubeconfig() {
+	if sc.Spec.Credential.Type != v1beta1.CredentialTypeKubeconfig || sc.Spec.Credential.Kubeconfig == nil {
 		return "", "", false
 	}
-	ref := effective.Kubeconfig.SecretRef
+	ref := sc.Spec.Credential.Kubeconfig.SecretRef
 	if ref.Name == "" {
 		return "", "", false
 	}

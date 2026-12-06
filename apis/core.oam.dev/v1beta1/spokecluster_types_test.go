@@ -25,8 +25,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// sampleAWSSpokeCluster returns a fully-populated AWS Pod Identity SpokeCluster.
-func sampleAWSSpokeCluster() *SpokeCluster {
+// sampleProviderSpokeCluster returns a fully-populated credentialProvider SpokeCluster.
+func sampleProviderSpokeCluster() *SpokeCluster {
 	return &SpokeCluster{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: SchemeGroupVersion.String(),
@@ -36,12 +36,14 @@ func sampleAWSSpokeCluster() *SpokeCluster {
 		Spec: SpokeClusterSpec{
 			Mode: SpokeClusterModeConnect,
 			Credential: CredentialSpec{
-				Type: CredentialTypeAWS,
-				AWS: &AWSCredential{
-					AuthMode:    AWSAuthModePodIdentity,
-					ClusterName: "prod-us-east-1",
-					Region:      "us-east-1",
-					RoleARN:     "arn:aws:iam::123456789012:role/per-cluster-role",
+				Type: CredentialTypeCredentialProvider,
+				CredentialProvider: &CredentialProviderCredential{
+					Name:   "aws",
+					Config: &runtime.RawExtension{Raw: []byte(`{"clusterName":"prod-us-east-1","region":"us-east-1"}`)},
+					ConfigFrom: []ConfigSource{
+						{ConfigMapRef: &ConfigKeyRef{Name: "shared", Key: "config"}},
+						{SecretRef: &ConfigKeyRef{Name: "team", Key: "config"}},
+					},
 				},
 			},
 		},
@@ -62,7 +64,7 @@ func sampleAWSSpokeCluster() *SpokeCluster {
 var _ = It("SpokeCluster JSONRoundTrip", func() {
 	t := GinkgoT()
 	r := require.New(t)
-	original := sampleAWSSpokeCluster()
+	original := sampleProviderSpokeCluster()
 
 	data, err := json.Marshal(original)
 	r.NoError(err)
@@ -77,21 +79,23 @@ var _ = It("SpokeCluster JSONRoundTrip", func() {
 var _ = It("SpokeCluster DeepCopyRoundTrip", func() {
 	t := GinkgoT()
 	r := require.New(t)
-	original := sampleAWSSpokeCluster()
+	original := sampleProviderSpokeCluster()
 
 	cp := original.DeepCopy()
 	r.Equal(original, cp)
 
 	// Mutating the copy must not affect the original (independent memory).
-	cp.Spec.Credential.AWS.Region = "eu-west-1"
-	r.Equal("us-east-1", original.Spec.Credential.AWS.Region)
+	cp.Spec.Credential.CredentialProvider.Config.Raw[0] = '['
+	cp.Spec.Credential.CredentialProvider.ConfigFrom[0].ConfigMapRef.Name = "other"
+	r.Equal(byte('{'), original.Spec.Credential.CredentialProvider.Config.Raw[0])
+	r.Equal("shared", original.Spec.Credential.CredentialProvider.ConfigFrom[0].ConfigMapRef.Name)
 })
 
 // TestSpokeClusterList_DeepCopy proves the list type carries generated deepcopy.
 var _ = It("SpokeClusterList DeepCopy", func() {
 	t := GinkgoT()
 	r := require.New(t)
-	list := &SpokeClusterList{Items: []SpokeCluster{*sampleAWSSpokeCluster()}}
+	list := &SpokeClusterList{Items: []SpokeCluster{*sampleProviderSpokeCluster()}}
 	r.Equal(list, list.DeepCopy())
 })
 

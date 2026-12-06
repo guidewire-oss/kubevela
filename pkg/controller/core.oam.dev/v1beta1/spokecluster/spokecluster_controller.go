@@ -161,32 +161,21 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 	// kubectl describe showing Connected=True "spoke answered the authenticated probe" after a
 	// credential or registration failure.
 	//
-	// A provider spoke (type provider, or the typed aws arm, which is treated as provider
-	// "aws" without touching the stored object) has nothing to materialize: the gateway
-	// Secret names the provider and cluster-gateway resolves the credential on request.
-	//
-	// The credential is read through its effective form, so the typed arms and the
-	// generic spelling take the same path: provider "kubeconfig" is materialized here
-	// exactly like the typed kubeconfig arm, and every other provider goes to
-	// cluster-gateway.
-	effective, err := credential.EffectiveCredential(sc.Spec.Credential)
-	if err != nil {
-		// Validate above already refuses everything EffectiveCredential does, so this is
-		// a backstop that keeps a malformed config from being written to the Secret.
-		setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonSpecInvalid, err.Error())
-		markConnectionUnobserved(status, reasonSpecInvalid, err.Error())
-		return r.finish(ctx, sc, status, probeInterval(sc), nil)
-	}
-	if effective != nil && effective.Ref != nil {
-		return r.reconcileProviderConnect(ctx, sc, status, effective.Ref)
+	// A credentialProvider spoke has nothing to materialize: the gateway Secret names the
+	// provider and cluster-gateway resolves the credential on request.
+	if sc.Spec.Credential.Type == v1beta1.CredentialTypeCredentialProvider {
+		ref, err := credential.ProviderRefFor(sc.Spec.Credential)
+		if err != nil {
+			// Validate above already refuses everything ProviderRefFor does, so this is
+			// a backstop that keeps a malformed config from being written to the Secret.
+			setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonSpecInvalid, err.Error())
+			markConnectionUnobserved(status, reasonSpecInvalid, err.Error())
+			return r.finish(ctx, sc, status, probeInterval(sc), nil)
+		}
+		return r.reconcileProviderConnect(ctx, sc, status, ref)
 	}
 
-	// The registry is keyed by credential type. The built-in kubeconfig provider is
-	// registered under the kubeconfig type, whichever spelling the object uses.
 	registryKey := sc.Spec.Credential.Type
-	if effective.IsBuiltinKubeconfig() {
-		registryKey = v1beta1.CredentialTypeKubeconfig
-	}
 	provider, err := r.Providers.For(registryKey)
 	if err != nil {
 		setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonNoProvider, err.Error())

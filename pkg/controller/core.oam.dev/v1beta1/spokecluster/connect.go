@@ -21,7 +21,7 @@ limitations under the License.
 // For a kubeconfig spoke the Secret this package writes is deliberately bit-compatible
 // with what `vela cluster join` writes, so read-through, topology dispatch, and
 // `vela cluster list` cannot tell a declaratively registered spoke from a manually joined
-// one. For a provider spoke (type provider, or the typed aws arm) nothing is materialized
+// one. For a credentialProvider spoke nothing is materialized
 // here: the Secret names a credential provider and carries its config, and cluster-gateway
 // resolves the credential when it proxies a request (see registerProvider).
 package spokecluster

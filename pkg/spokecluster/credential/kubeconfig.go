@@ -57,16 +57,13 @@ func (p *KubeconfigProvider) Type() v1beta1.CredentialType { return v1beta1.Cred
 // Materialize reads the referenced Secret, parses the kubeconfig, and extracts the current
 // context's endpoint, CA, and auth (bearer token or client cert/key).
 func (p *KubeconfigProvider) Materialize(ctx context.Context, cli client.Reader, sc *v1beta1.SpokeCluster) (*Materialized, error) {
-	// Either spelling: the typed kubeconfig arm, or provider "kubeconfig" with the
-	// same secretRef under provider.config.
-	effective, err := EffectiveCredential(sc.Spec.Credential)
-	if err != nil {
-		return nil, err
-	}
-	if !effective.IsBuiltinKubeconfig() {
+	if sc.Spec.Credential.Type != v1beta1.CredentialTypeKubeconfig {
 		return nil, fmt.Errorf("credential is not a kubeconfig credential (type %q)", sc.Spec.Credential.Type)
 	}
-	ref := effective.Kubeconfig.SecretRef
+	if sc.Spec.Credential.Kubeconfig == nil {
+		return nil, fmt.Errorf("credential.kubeconfig is required when type is kubeconfig")
+	}
+	ref := sc.Spec.Credential.Kubeconfig.SecretRef
 	if ref.Name == "" {
 		return nil, fmt.Errorf("kubeconfig secretRef.name is required")
 	}
@@ -157,7 +154,7 @@ func materializeFromKubeconfig(raw []byte) (*Materialized, error) {
 	// a quarter of an hour later.
 	if strings.HasPrefix(authInfo.Token, eksTokenPrefix) {
 		return nil, fmt.Errorf("kubeconfig user %q carries an EKS token (prefix %q), which expires in minutes and cannot be renewed from a kubeconfig; %s",
-			kubeCtx.AuthInfo, eksTokenPrefix, useProviderHint(ProviderNameAWS))
+			kubeCtx.AuthInfo, eksTokenPrefix, useProviderHint("aws"))
 	}
 
 	m := &Materialized{
@@ -202,8 +199,8 @@ const eksTokenPrefix = "k8s-aws-v1."
 // cloudExecHelpers maps the exec commands of the well-known cloud credential
 // helpers to the credential provider that replaces them.
 var cloudExecHelpers = map[string]string{
-	"aws":                    ProviderNameAWS,
-	"aws-iam-authenticator":  ProviderNameAWS,
+	"aws":                    "aws",
+	"aws-iam-authenticator":  "aws",
 	"gke-gcloud-auth-plugin": "gcp",
 	"kubelogin":              "azure",
 }
@@ -220,12 +217,12 @@ func execCredentialError(user, command string) error {
 			user, base, useProviderHint(provider))
 	}
 	return fmt.Errorf("kubeconfig user %q uses an exec credential plugin; exec credentials are not supported for connect; "+
-		"embed a ServiceAccount token or a client certificate and key, or use credential type \"provider\"", user)
+		"embed a ServiceAccount token or a client certificate and key, or use credential type \"credentialProvider\"", user)
 }
 
 // useProviderHint is the pointer every cloud-credential rejection ends with.
 func useProviderHint(provider string) string {
-	return fmt.Sprintf("use credential type \"provider\" with provider %q instead", provider)
+	return fmt.Sprintf("use credential type \"credentialProvider\" with provider %q instead", provider)
 }
 
 // kubeconfigCredentialExpiry returns the soonest hard expiry encoded in the

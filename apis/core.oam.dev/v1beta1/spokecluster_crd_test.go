@@ -122,19 +122,10 @@ var _ = It("SpokeClusterCRD Enums", func() {
 	r.ElementsMatch([]string{`"detach"`, `"orphan"`}, enumValues(spec.Properties["deletionPolicy"]))
 
 	credential := spec.Properties["credential"]
-	r.ElementsMatch([]string{`"kubeconfig"`, `"aws"`, `"azure"`, `"gcp"`, `"provider"`}, enumValues(credential.Properties["type"]))
-
-	aws := credential.Properties["aws"]
-	r.ElementsMatch([]string{`"podIdentity"`, `"irsa"`}, enumValues(aws.Properties["authMode"]))
-
-	// The azure and gcp arms are Phase 1 placeholders with no provider behind
-	// them, but the union still carries their auth-mode enums so a later
-	// provider inherits a stable schema.
-	azure := credential.Properties["azure"]
-	r.ElementsMatch([]string{`"workloadIdentity"`, `"managedIdentity"`}, enumValues(azure.Properties["authMode"]))
-
-	gcp := credential.Properties["gcp"]
-	r.ElementsMatch([]string{`"workloadIdentityFederation"`, `"serviceAccount"`}, enumValues(gcp.Properties["authMode"]))
+	r.ElementsMatch([]string{`"kubeconfig"`, `"credentialProvider"`}, enumValues(credential.Properties["type"]))
+	for _, arm := range []string{"aws", "azure", "gcp", "provider"} {
+		r.NotContains(credential.Properties, arm, "the %s arm is removed", arm)
+	}
 
 	status := schema.Properties["status"]
 	r.ElementsMatch([]string{`"Connected"`, `"Disconnected"`, `"Unknown"`}, enumValues(status.Properties["connection"]))
@@ -239,14 +230,13 @@ var _ = It("SpokeClusterCRD Phase1CEL", func() {
 	t := GinkgoT()
 	r := require.New(t)
 	schema := v1beta1Schema(t, loadSpokeClusterCRD(t))
-	r.GreaterOrEqual(len(schema.XValidations), 4)
+	r.GreaterOrEqual(len(schema.XValidations), 3)
 	rules := map[string]string{}
 	for _, v := range schema.XValidations {
 		rules[v.Rule] = v.Message
 	}
 	r.Contains(rules, "self.metadata.name != 'local'")
 	r.Contains(rules, "self.spec.mode == 'connect'")
-	r.Contains(rules, "self.spec.credential.type in ['kubeconfig', 'aws', 'provider']")
 	r.Contains(rules, "self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)")
 })
 
@@ -264,26 +254,27 @@ var _ = It("SpokeClusterCRD CredentialUnionCEL", func() {
 	for _, v := range credential.XValidations {
 		rules[v.Rule] = v.Message
 	}
-	r.Len(rules, 3, "one rule per admitted arm, so a mismatch is a single error")
-	r.Contains(rules, "self.type != 'kubeconfig' || (has(self.kubeconfig) && !has(self.aws) && !has(self.azure) && !has(self.gcp) && !has(self.provider))")
-	r.Contains(rules, "self.type != 'aws' || (has(self.aws) && !has(self.kubeconfig) && !has(self.azure) && !has(self.gcp) && !has(self.provider))")
-	r.Contains(rules, "self.type != 'provider' || (has(self.provider) && !has(self.kubeconfig) && !has(self.aws) && !has(self.azure) && !has(self.gcp))")
+	r.Len(rules, 2, "one rule per arm, so a mismatch is a single error")
+	r.Contains(rules, "self.type != 'kubeconfig' || (has(self.kubeconfig) && !has(self.credentialProvider))")
+	r.Contains(rules, "self.type != 'credentialProvider' || (has(self.credentialProvider) && !has(self.kubeconfig))")
 	for rule, message := range rules {
 		r.NotEmpty(message, "rule %q must carry a message, it is what kubectl apply prints", rule)
 	}
 })
 
-// The provider arm is an envelope: a name in the form of a DNS label and a
-// free-form config. The config must keep unknown fields, or the API server
+// The credentialProvider arm is an envelope: a name in the form of a DNS label,
+// a free-form config and a list of config sources. The config must keep unknown fields, or the API server
 // would prune every field a provider defines and a new cloud would need a CRD
 // change.
 var _ = It("SpokeClusterCRD ProviderArm", func() {
 	t := GinkgoT()
 	r := require.New(t)
 	schema := v1beta1Schema(t, loadSpokeClusterCRD(t))
-	provider, ok := schema.Properties["spec"].Properties["credential"].Properties["provider"]
-	r.True(ok, "spec.credential.provider must be in the schema")
-	r.ElementsMatch([]string{"name", "config"}, provider.Required)
+	provider, ok := schema.Properties["spec"].Properties["credential"].Properties["credentialProvider"]
+	r.True(ok, "spec.credential.credentialProvider must be in the schema")
+	r.ElementsMatch([]string{"name"}, provider.Required)
+	r.Len(provider.XValidations, 1)
+	r.Equal("self.name != 'kubeconfig'", provider.XValidations[0].Rule)
 
 	name := provider.Properties["name"]
 	r.Equal("string", name.Type)
@@ -299,4 +290,14 @@ var _ = It("SpokeClusterCRD ProviderArm", func() {
 	r.NotNil(config.XPreserveUnknownFields)
 	r.True(*config.XPreserveUnknownFields)
 	r.Empty(config.Properties, "the CRD must not name any provider's fields")
+
+	source := provider.Properties["configFrom"].Items.Schema
+	r.Len(source.XValidations, 1)
+	r.Equal("has(self.configMapRef) != has(self.secretRef)", source.XValidations[0].Rule)
+	for _, ref := range []string{"configMapRef", "secretRef"} {
+		keyRef := source.Properties[ref]
+		r.ElementsMatch([]string{"name"}, keyRef.Required, ref)
+		r.NotNil(keyRef.Properties["key"].Default, ref)
+		r.Equal(`"config"`, string(keyRef.Properties["key"].Default.Raw), ref)
+	}
 })

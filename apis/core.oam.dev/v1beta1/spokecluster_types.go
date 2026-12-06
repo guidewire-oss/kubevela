@@ -39,50 +39,9 @@ type CredentialType string
 const (
 	// CredentialTypeKubeconfig connects via a kubeconfig held in a Secret.
 	CredentialTypeKubeconfig CredentialType = "kubeconfig"
-	// CredentialTypeAWS connects via AWS cloud-native identity.
-	CredentialTypeAWS CredentialType = "aws"
-	// CredentialTypeAzure connects via Azure cloud-native identity.
-	CredentialTypeAzure CredentialType = "azure"
-	// CredentialTypeGCP connects via GCP cloud-native identity.
-	CredentialTypeGCP CredentialType = "gcp"
-	// CredentialTypeProvider connects through a credential provider that
-	// cluster-gateway calls on request. No credential is stored on the hub.
-	CredentialTypeProvider CredentialType = "provider"
-)
-
-// AWSAuthMode records how the AWS identity was wired, on the typed aws arm.
-// It is informational: the typed arm is handled as provider "aws", the value
-// is not passed to the provider, and the identity bound to the provider's own
-// ServiceAccount decides how it authenticates.
-type AWSAuthMode string
-
-const (
-	// AWSAuthModePodIdentity records that the identity comes from an EKS Pod
-	// Identity association.
-	AWSAuthModePodIdentity AWSAuthMode = "podIdentity"
-	// AWSAuthModeIRSA records that the identity comes from IAM Roles for
-	// Service Accounts.
-	AWSAuthModeIRSA AWSAuthMode = "irsa"
-)
-
-// AzureAuthMode is the Azure hub-to-spoke authentication mode.
-type AzureAuthMode string
-
-const (
-	// AzureAuthModeWorkloadIdentity uses Microsoft Entra Workload ID federation.
-	AzureAuthModeWorkloadIdentity AzureAuthMode = "workloadIdentity"
-	// AzureAuthModeManagedIdentity uses an assigned managed identity.
-	AzureAuthModeManagedIdentity AzureAuthMode = "managedIdentity"
-)
-
-// GCPAuthMode is the GCP hub-to-spoke authentication mode.
-type GCPAuthMode string
-
-const (
-	// GCPAuthModeWorkloadIdentityFederation uses Workload Identity Federation.
-	GCPAuthModeWorkloadIdentityFederation GCPAuthMode = "workloadIdentityFederation"
-	// GCPAuthModeServiceAccount impersonates a Google service account.
-	GCPAuthModeServiceAccount GCPAuthMode = "serviceAccount"
+	// CredentialTypeCredentialProvider connects through a credential provider
+	// that cluster-gateway calls on request. No credential is stored on the hub.
+	CredentialTypeCredentialProvider CredentialType = "credentialProvider"
 )
 
 // ConnectionState is the observed connectivity state of the spoke.
@@ -219,150 +178,84 @@ type BlueprintReference struct {
 // off by default, so without these rules a spec whose arm does not match its
 // type is stored and only reported later by the controller as SpecInvalid, which
 // makes kubectl apply look like it succeeded. Each rule names the arm the type
-// requires and forbids the rest in one expression, so a mismatched or missing
+// requires and forbids the other in one expression, so a mismatched or missing
 // arm is one error rather than several.
-//
-// Only the kubeconfig, aws and provider arms are covered, because the root schema
-// already refuses any other type.
-// +kubebuilder:validation:XValidation:rule="self.type != 'kubeconfig' || (has(self.kubeconfig) && !has(self.aws) && !has(self.azure) && !has(self.gcp) && !has(self.provider))",message="when type is 'kubeconfig', the kubeconfig arm is required and no other arm may be set"
-// +kubebuilder:validation:XValidation:rule="self.type != 'aws' || (has(self.aws) && !has(self.kubeconfig) && !has(self.azure) && !has(self.gcp) && !has(self.provider))",message="when type is 'aws', the aws arm is required and no other arm may be set"
-// +kubebuilder:validation:XValidation:rule="self.type != 'provider' || (has(self.provider) && !has(self.kubeconfig) && !has(self.aws) && !has(self.azure) && !has(self.gcp))",message="when type is 'provider', the provider arm is required and no other arm may be set"
+// +kubebuilder:validation:XValidation:rule="self.type != 'kubeconfig' || (has(self.kubeconfig) && !has(self.credentialProvider))",message="when type is 'kubeconfig', the kubeconfig arm is required and credentialProvider must not be set"
+// +kubebuilder:validation:XValidation:rule="self.type != 'credentialProvider' || (has(self.credentialProvider) && !has(self.kubeconfig))",message="when type is 'credentialProvider', the credentialProvider arm is required and kubeconfig must not be set"
 type CredentialSpec struct {
 	// Type selects the credential arm.
-	// +kubebuilder:validation:Enum=kubeconfig;aws;azure;gcp;provider
+	// +kubebuilder:validation:Enum=kubeconfig;credentialProvider
 	Type CredentialType `json:"type"`
 
 	// Kubeconfig holds a reference to a kubeconfig Secret.
 	// +optional
 	Kubeconfig *KubeconfigCredential `json:"kubeconfig,omitempty"`
 
-	// AWS holds AWS cloud-native identity configuration.
+	// CredentialProvider names a credential provider and carries its config.
 	// +optional
-	AWS *AWSCredential `json:"aws,omitempty"`
-
-	// Azure holds Azure cloud-native identity configuration.
-	// +optional
-	Azure *AzureCredential `json:"azure,omitempty"`
-
-	// GCP holds GCP cloud-native identity configuration.
-	// +optional
-	GCP *GCPCredential `json:"gcp,omitempty"`
-
-	// Provider names a credential provider and carries its free-form config.
-	// +optional
-	Provider *ProviderCredential `json:"provider,omitempty"`
+	CredentialProvider *CredentialProviderCredential `json:"credentialProvider,omitempty"`
 }
 
-// ProviderCredential connects to a spoke through a credential provider: a pod
-// that cluster-gateway asks for a credential when it proxies a request. The hub
-// stores the provider name and the config, never a credential.
+// CredentialProviderCredential connects to a spoke through a credential
+// provider: a pod that cluster-gateway asks for a credential when it proxies a
+// request. The hub stores the provider name and the config, never a credential.
 //
-// The schema checks only the envelope. The config is checked against the CUE
-// schema in the provider's registration by the admission webhook, and again by
-// the provider itself on every request.
-type ProviderCredential struct {
-	// Name is the provider to use, for example aws. It is free text in the
-	// form of a DNS label; it is valid when a provider with that name is
-	// registered with cluster-gateway.
+// The schema checks only the envelope. The config is checked against the
+// schema in the provider's registration by the admission webhook, by
+// cluster-gateway, and by the provider itself on every request.
+// +kubebuilder:validation:XValidation:rule="self.name != 'kubeconfig'",message="kubeconfig is reserved and cannot be a credential provider name; use type kubeconfig instead"
+type CredentialProviderCredential struct {
+	// Name is the provider to use, for example aws. It is a DNS label; it is
+	// valid when a provider with that name is registered with cluster-gateway.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Name string `json:"name"`
 
 	// Config is the provider's own configuration for this spoke. Its fields
-	// are defined by the provider, not by this API.
+	// are defined by the provider, not by this API. It is merged over the
+	// configFrom sources, so a key set here wins.
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Type=object
-	Config runtime.RawExtension `json:"config"`
+	// +optional
+	Config *runtime.RawExtension `json:"config,omitempty"`
+
+	// ConfigFrom lists objects in the SpokeCluster's namespace whose values
+	// hold provider config. They are merged in list order, then config is
+	// merged over them.
+	// +optional
+	ConfigFrom []ConfigSource `json:"configFrom,omitempty"`
+}
+
+// ConfigSource is one source of provider config. Exactly one reference is set.
+// +kubebuilder:validation:XValidation:rule="has(self.configMapRef) != has(self.secretRef)",message="exactly one of configMapRef and secretRef must be set"
+type ConfigSource struct {
+	// ConfigMapRef reads the config from a ConfigMap key.
+	// +optional
+	ConfigMapRef *ConfigKeyRef `json:"configMapRef,omitempty"`
+
+	// SecretRef reads the config from a Secret key.
+	// +optional
+	SecretRef *ConfigKeyRef `json:"secretRef,omitempty"`
+}
+
+// ConfigKeyRef references a key of a ConfigMap or Secret in the SpokeCluster's
+// namespace. The value under the key is a JSON or YAML object.
+type ConfigKeyRef struct {
+	// Name is the object name.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// Key is the data key. Defaults to "config".
+	// +kubebuilder:default=config
+	// +optional
+	Key string `json:"key,omitempty"`
 }
 
 // KubeconfigCredential connects to the spoke via a kubeconfig held in a Secret.
 type KubeconfigCredential struct {
 	// SecretRef points at the Secret holding the kubeconfig.
 	SecretRef SecretKeyRef `json:"secretRef"`
-}
-
-// AWSCredential connects to an EKS cluster via AWS cloud-native identity.
-//
-// The typed arm is kept for existing objects. It is handled as the generic
-// provider arm with provider "aws" and a config of clusterName, region, roleArn
-// and externalId; the stored object is not rewritten.
-type AWSCredential struct {
-	// AuthMode records how the AWS identity was wired (podIdentity or irsa).
-	// It is not passed to the aws provider: the identity bound to the
-	// provider's own ServiceAccount decides it.
-	// +kubebuilder:validation:Enum=podIdentity;irsa
-	AuthMode AWSAuthMode `json:"authMode"`
-
-	// ClusterName is the EKS cluster name.
-	ClusterName string `json:"clusterName"`
-
-	// Region is the AWS region the cluster runs in.
-	Region string `json:"region"`
-
-	// RoleARN is the per-cluster IAM role the aws provider assumes.
-	RoleARN string `json:"roleArn"`
-
-	// ExternalID is the STS external id for the role assumption. Required with
-	// roleArn so the trust policy can demand the same value (confused-deputy
-	// mitigation). Admission rejects AWS spokes that omit it.
-	ExternalID string `json:"externalId"`
-}
-
-// AzureCredential connects to an AKS cluster via Azure cloud-native identity.
-//
-// Phase 1 placeholder: the CRD enum keeps this arm so the schema is
-// forward-compatible. The Phase 1 admission webhook rejects type azure.
-// No provider materializes it. The fields mirror what an AKS provider
-// needs to locate the cluster and name the workload identity the hub
-// federates to. See the aws arm for the working reference.
-type AzureCredential struct {
-	// AuthMode is the Azure authentication mode.
-	// +kubebuilder:validation:Enum=workloadIdentity;managedIdentity
-	AuthMode AzureAuthMode `json:"authMode"`
-
-	// SubscriptionID is the Azure subscription that owns the AKS cluster.
-	SubscriptionID string `json:"subscriptionID"`
-
-	// ResourceGroup is the resource group the AKS cluster lives in.
-	ResourceGroup string `json:"resourceGroup"`
-
-	// ClusterName is the AKS cluster name.
-	ClusterName string `json:"clusterName"`
-
-	// TenantID is the Entra tenant the federated identity belongs to.
-	// +optional
-	TenantID string `json:"tenantID,omitempty"`
-
-	// ClientID is the workload or managed identity the hub authenticates as.
-	// +optional
-	ClientID string `json:"clientID,omitempty"`
-}
-
-// GCPCredential connects to a GKE cluster via GCP cloud-native identity.
-//
-// Phase 1 placeholder: the CRD enum keeps this arm so the schema is
-// forward-compatible. The Phase 1 admission webhook rejects type gcp.
-// No provider materializes it. The fields mirror what a GKE provider
-// needs to locate the cluster and name the service account the hub
-// impersonates. See the aws arm for the working reference.
-type GCPCredential struct {
-	// AuthMode is the GCP authentication mode.
-	// +kubebuilder:validation:Enum=workloadIdentityFederation;serviceAccount
-	AuthMode GCPAuthMode `json:"authMode"`
-
-	// ProjectID is the GCP project that owns the GKE cluster.
-	ProjectID string `json:"projectID"`
-
-	// Location is the cluster's region or zone.
-	Location string `json:"location"`
-
-	// ClusterName is the GKE cluster name.
-	ClusterName string `json:"clusterName"`
-
-	// ServiceAccountEmail is the Google service account the hub impersonates.
-	// +optional
-	ServiceAccountEmail string `json:"serviceAccountEmail,omitempty"`
 }
 
 // SecretKeyRef references a key within a Secret.
@@ -517,7 +410,6 @@ type SpokeClusterInfo struct {
 // +kubebuilder:printcolumn:name="LAST PROBE",type=date,JSONPath=`.status.lastProbeTime`,priority=1
 // +kubebuilder:validation:XValidation:rule="self.metadata.name != 'local'",message="name must not be the reserved local cluster name"
 // +kubebuilder:validation:XValidation:rule="self.spec.mode == 'connect'",message="mode must be 'connect' in Phase 1 (provision and adopt are not supported yet)"
-// +kubebuilder:validation:XValidation:rule="self.spec.credential.type in ['kubeconfig', 'aws', 'provider']",message="credential.type must be kubeconfig, aws or provider"
 // +kubebuilder:validation:XValidation:rule="self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)",message="infraProvisioning is not supported in connect mode (Phase 2)"
 // +genclient
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object

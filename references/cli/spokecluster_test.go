@@ -203,7 +203,7 @@ var _ = Describe("vela cluster spokes list", func() {
 	ctx := context.Background()
 
 	newPopulated := func() *v1beta1.SpokeCluster {
-		sc := newSpokeCluster("beta", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeAWS)
+		sc := newSpokeCluster("beta", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
 		sc.Status = v1beta1.SpokeClusterStatus{
 			Connection:  v1beta1.ConnectionStateConnected,
 			ClusterInfo: &v1beta1.SpokeClusterInfo{KubernetesVersion: "v1.29.0", Platform: "eks", NodeCount: 3},
@@ -231,7 +231,7 @@ var _ = Describe("vela cluster spokes list", func() {
 	})
 
 	It("renders a zero node count as dash, not 0", func() {
-		zeroNodes := newSpokeCluster("zero", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeAWS)
+		zeroNodes := newSpokeCluster("zero", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
 		zeroNodes.Status = v1beta1.SpokeClusterStatus{
 			ClusterInfo: &v1beta1.SpokeClusterInfo{KubernetesVersion: "v1.30.0", NodeCount: 0},
 		}
@@ -302,7 +302,8 @@ var _ = Describe("vela cluster spokes show", func() {
 	ctx := context.Background()
 
 	It("prints the spec summary", func() {
-		sc := newSpokeCluster("prod", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeAWS)
+		sc := newSpokeCluster("prod", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
+		sc.Spec.Credential.CredentialProvider = &v1beta1.CredentialProviderCredential{Name: "aws"}
 		sc.Status.Connection = v1beta1.ConnectionStateConnected
 		var buf bytes.Buffer
 		Expect(runSpokeClusterShow(ctx, fakeClientWith(sc), "vela-system", "prod", &buf, "table")).To(Succeed())
@@ -322,7 +323,7 @@ var _ = Describe("vela cluster spokes show", func() {
 	})
 
 	It("prints the Cluster Info block only when clusterInfo is populated", func() {
-		withInfo := newSpokeCluster("withinfo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeAWS)
+		withInfo := newSpokeCluster("withinfo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
 		withInfo.Status.ClusterInfo = &v1beta1.SpokeClusterInfo{
 			KubernetesVersion: "v1.29.0", Platform: "eks", Region: "us-west-2",
 			NodeCount: 5, TotalCPU: "16", TotalMemory: "64Gi", APIServerEndpoint: "https://api.example",
@@ -336,14 +337,14 @@ var _ = Describe("vela cluster spokes show", func() {
 		Expect(out).To(ContainSubstring("64Gi"))
 		Expect(out).To(ContainSubstring("https://api.example"))
 
-		noInfo := newSpokeCluster("noinfo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeAWS)
+		noInfo := newSpokeCluster("noinfo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
 		var noBuf bytes.Buffer
 		Expect(runSpokeClusterShow(ctx, fakeClientWith(noInfo), "vela-system", "noinfo", &noBuf, "table")).To(Succeed())
 		Expect(noBuf.String()).ToNot(ContainSubstring("Cluster Info"))
 	})
 
 	It("prints the Conditions table only when conditions exist", func() {
-		withCond := newSpokeCluster("withcond", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeAWS)
+		withCond := newSpokeCluster("withcond", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
 		withCond.Status.Conditions = []metav1.Condition{{
 			Type: "Connected", Status: metav1.ConditionTrue, Reason: "ProbeOK", Message: "reachable",
 		}}
@@ -355,7 +356,7 @@ var _ = Describe("vela cluster spokes show", func() {
 		Expect(out).To(ContainSubstring("ProbeOK"))
 		Expect(out).To(ContainSubstring("reachable"))
 
-		noCond := newSpokeCluster("nocond", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeAWS)
+		noCond := newSpokeCluster("nocond", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
 		var noBuf bytes.Buffer
 		Expect(runSpokeClusterShow(ctx, fakeClientWith(noCond), "vela-system", "nocond", &noBuf, "table")).To(Succeed())
 		Expect(noBuf.String()).ToNot(ContainSubstring("Conditions"))
@@ -410,7 +411,7 @@ var _ = Describe("vela cluster spokes output formats", func() {
 	Context("list", func() {
 		var cli client.Client
 		BeforeEach(func() {
-			a := newSpokeCluster("alpha", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeAWS)
+			a := newSpokeCluster("alpha", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
 			a.Status.ClusterInfo = &v1beta1.SpokeClusterInfo{Region: "us-west-2", APIServerEndpoint: "https://a", TotalCPU: "8", TotalMemory: "32Gi", LatencyMillis: 12}
 			b := newSpokeCluster("beta", "default", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeKubeconfig)
 			cli = fakeClientWith(a, b)
@@ -461,7 +462,7 @@ var _ = Describe("vela cluster spokes output formats", func() {
 	Context("show", func() {
 		var cli client.Client
 		BeforeEach(func() {
-			cli = fakeClientWith(newSpokeCluster("prod", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeAWS))
+			cli = fakeClientWith(newSpokeCluster("prod", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider))
 		})
 
 		It("json round-trips to the resource", func() {
@@ -534,7 +535,7 @@ var _ = Describe("vela cluster spokes timeout, latency, and condition age", func
 	})
 
 	It("renders zero latency as dash in show and wide list", func() {
-		zero := newSpokeCluster("z", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeAWS)
+		zero := newSpokeCluster("z", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
 		zero.Status.ClusterInfo = &v1beta1.SpokeClusterInfo{KubernetesVersion: "v1.30", LatencyMillis: 0}
 
 		var showBuf bytes.Buffer
@@ -553,7 +554,7 @@ var _ = Describe("vela cluster spokes timeout, latency, and condition age", func
 	})
 
 	It("includes an AGE column in the show conditions table", func() {
-		sc := newSpokeCluster("c", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeAWS)
+		sc := newSpokeCluster("c", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
 		sc.Status.Conditions = []metav1.Condition{{
 			Type: "Connected", Status: metav1.ConditionTrue, Reason: "OK", Message: "up",
 			LastTransitionTime: metav1.NewTime(time.Now().Add(-5 * time.Minute)),
@@ -623,7 +624,7 @@ var _ = Describe("vela cluster spokes create", func() {
 		Expect(err).To(MatchError(ContainSubstring("--kubeconfig, --secret, or --aws")))
 	})
 
-	It("creates an AWS SpokeCluster with no Secret", func() {
+	It("creates an aws credentialProvider SpokeCluster with no Secret", func() {
 		cli := fakeClientWith()
 		var buf bytes.Buffer
 		Expect(runSpokeClusterCreate(ctx, cli, &buf, spokeClusterCreateOpts{
@@ -636,28 +637,25 @@ var _ = Describe("vela cluster spokes create", func() {
 
 		var sc v1beta1.SpokeCluster
 		Expect(cli.Get(ctx, client.ObjectKey{Namespace: "vela-system", Name: "prod-east"}, &sc)).To(Succeed())
-		Expect(sc.Spec.Credential.Type).To(Equal(v1beta1.CredentialTypeAWS))
+		Expect(sc.Spec.Credential.Type).To(Equal(v1beta1.CredentialTypeCredentialProvider))
 		Expect(sc.Spec.Credential.Kubeconfig).To(BeNil())
-		Expect(sc.Spec.Credential.AWS).ToNot(BeNil())
-		Expect(sc.Spec.Credential.AWS.AuthMode).To(Equal(v1beta1.AWSAuthModePodIdentity))
-		Expect(sc.Spec.Credential.AWS.ClusterName).To(Equal("prod-east"))
-		Expect(sc.Spec.Credential.AWS.Region).To(Equal("us-west-2"))
-		Expect(sc.Spec.Credential.AWS.RoleARN).To(Equal("arn:aws:iam::111122223333:role/spokecluster-prod-east"))
-		Expect(sc.Spec.Credential.AWS.ExternalID).To(ContainSubstring("vela-core-cluster-core"))
+		Expect(sc.Spec.Credential.CredentialProvider).ToNot(BeNil())
+		Expect(sc.Spec.Credential.CredentialProvider.Name).To(Equal("aws"))
+		Expect(sc.Spec.Credential.CredentialProvider.Config.Raw).To(MatchJSON(
+			`{"clusterName":"prod-east","region":"us-west-2","roleArn":"arn:aws:iam::111122223333:role/spokecluster-prod-east","externalId":"us-west-2/111122223333/hub/vela-system/vela-core-cluster-core"}`))
 	})
 
-	It("honors --aws-cluster-name and --aws-auth-mode irsa", func() {
+	It("honors --aws-cluster-name", func() {
 		cli := fakeClientWith()
 		Expect(runSpokeClusterCreate(ctx, cli, &bytes.Buffer{}, spokeClusterCreateOpts{
 			Name: "alias", Namespace: "vela-system", AWS: true,
-			AWSAuthMode: "irsa", AWSClusterName: "prod-west",
-			AWSRegion: "us-east-1", AWSRoleARN: "arn:aws:iam::1:role/scoped",
+			AWSClusterName: "prod-west",
+			AWSRegion:      "us-east-1", AWSRoleARN: "arn:aws:iam::1:role/scoped",
 			AWSExternalID: "us-east-1/1/hub/vela-system/vela-core-cluster-core",
 		})).To(Succeed())
 		var sc v1beta1.SpokeCluster
 		Expect(cli.Get(ctx, client.ObjectKey{Namespace: "vela-system", Name: "alias"}, &sc)).To(Succeed())
-		Expect(sc.Spec.Credential.AWS.AuthMode).To(Equal(v1beta1.AWSAuthModeIRSA))
-		Expect(sc.Spec.Credential.AWS.ClusterName).To(Equal("prod-west"))
+		Expect(string(sc.Spec.Credential.CredentialProvider.Config.Raw)).To(ContainSubstring(`"clusterName":"prod-west"`))
 	})
 
 	It("rejects --aws mixed with --kubeconfig or --secret", func() {
@@ -681,15 +679,6 @@ var _ = Describe("vela cluster spokes create", func() {
 			AWSRegion: "us-west-2", AWSRoleARN: "arn:aws:iam::1:role/x",
 		})
 		Expect(err).To(MatchError(ContainSubstring("--aws requires --aws-external-id")))
-	})
-
-	It("rejects an unknown --aws-auth-mode", func() {
-		err := runSpokeClusterCreate(ctx, fakeClientWith(), &bytes.Buffer{}, spokeClusterCreateOpts{
-			Name: "demo", AWS: true, AWSAuthMode: "keys",
-			AWSRegion: "us-west-2", AWSRoleARN: "arn:aws:iam::1:role/x",
-			AWSExternalID: "ext",
-		})
-		Expect(err).To(MatchError(ContainSubstring("invalid --aws-auth-mode")))
 	})
 
 	It("rejects --kubeconfig when the target Secret already exists", func() {
@@ -720,23 +709,16 @@ var _ = Describe("vela cluster spokes create", func() {
 		Expect(spokeUsesKubeconfigSecret(sc, "other-kubeconfig")).To(BeFalse())
 		Expect(spokeUsesKubeconfigSecret(nil, "demo-kubeconfig")).To(BeFalse())
 
-		// The generic spelling names the same Secret through provider "kubeconfig".
-		generic := newSpokeCluster("demo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeProvider)
-		generic.Spec.Credential.Provider = &v1beta1.ProviderCredential{
-			Name:   "kubeconfig",
-			Config: runtime.RawExtension{Raw: []byte(`{"secretRef":{"name":"demo-kubeconfig"}}`)},
-		}
-		Expect(spokeUsesKubeconfigSecret(generic, "demo-kubeconfig")).To(BeTrue())
-		Expect(spokeUsesKubeconfigSecret(generic, "other-kubeconfig")).To(BeFalse())
-		// A cluster-gateway provider has no kubeconfig Secret, whatever its config says.
-		generic.Spec.Credential.Provider.Name = "aws"
-		Expect(spokeUsesKubeconfigSecret(generic, "demo-kubeconfig")).To(BeFalse())
+		// A credentialProvider spoke has no kubeconfig Secret.
+		provider := newSpokeCluster("demo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
+		provider.Spec.Credential.CredentialProvider = &v1beta1.CredentialProviderCredential{Name: "aws"}
+		Expect(spokeUsesKubeconfigSecret(provider, "demo-kubeconfig")).To(BeFalse())
 	})
 
-	It("shows the provider name as the auth of a generic spoke", func() {
-		for name, want := range map[string]string{"kubeconfig": "kubeconfig", "aws": "aws", "test": "test"} {
-			sc := newSpokeCluster("demo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeProvider)
-			sc.Spec.Credential.Provider = &v1beta1.ProviderCredential{Name: name, Config: runtime.RawExtension{Raw: []byte(`{}`)}}
+	It("shows the provider name as the auth of a provider spoke", func() {
+		for name, want := range map[string]string{"aws": "aws", "test": "test"} {
+			sc := newSpokeCluster("demo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
+			sc.Spec.Credential.CredentialProvider = &v1beta1.CredentialProviderCredential{Name: name}
 			var buf bytes.Buffer
 			printSpokeCluster(sc, &buf)
 			Expect(buf.String()).To(ContainSubstring("Auth:       " + want + "\n"))

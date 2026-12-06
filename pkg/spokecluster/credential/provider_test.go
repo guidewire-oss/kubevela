@@ -92,13 +92,6 @@ var _ = It("DefaultRegistryHasOnlyKubeconfig", func() {
 	reg := DefaultRegistry()
 	_, err := reg.For(v1beta1.CredentialTypeKubeconfig)
 	require.NoError(t, err)
-	for _, ct := range []v1beta1.CredentialType{
-		v1beta1.CredentialTypeAWS,
-		v1beta1.CredentialTypeAzure,
-		v1beta1.CredentialTypeGCP,
-		v1beta1.CredentialTypeProvider,
-	} {
-		_, err := reg.For(ct)
-		require.Error(t, err, "credential type %q must not be materialized in-tree", ct)
-	}
+	_, err = reg.For(v1beta1.CredentialTypeCredentialProvider)
+	require.Error(t, err, "a credentialProvider spoke must not be materialized in-tree")
 })

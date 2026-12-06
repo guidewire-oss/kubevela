@@ -985,9 +985,9 @@ var _ = It("KubeconfigSecretIndexKeys", func() {
 		t.Fatalf("empty namespace should fall back to spoke ns, got %v", got)
 	}
 
-	sc.Spec.Credential.Type = v1beta1.CredentialTypeAWS
+	sc.Spec.Credential.Type = v1beta1.CredentialTypeCredentialProvider
 	if keys := kubeconfigSecretIndexKeys(sc); keys != nil {
-		t.Fatalf("aws spoke should not index a kubeconfig secret, got %v", keys)
+		t.Fatalf("provider spoke should not index a kubeconfig secret, got %v", keys)
 	}
 })
 

@@ -51,9 +51,9 @@ const (
 	// provider config as compact JSON.
 	GatewaySecretKeyProviderConfig = "provider-config"
 
-	// LabelKeyProviderRegistration labels the ConfigMap that registers a
-	// provider with cluster-gateway. Its value is the provider name.
-	LabelKeyProviderRegistration = "cluster.core.oam.dev/cluster-credential-plugin"
+	// LabelKeyProviderRegistration labels the object that registers a
+	// credential provider with cluster-gateway. Its value is the provider name.
+	LabelKeyProviderRegistration = "cluster.core.oam.dev/cluster-credential-provider"
 	// RegistrationKeyTemplate is the registration ConfigMap data key holding
 	// the provider's CUE schema.
 	RegistrationKeyTemplate = "template.cue"
@@ -61,11 +61,12 @@ const (
 	// provider config must unify with.
 	RegistrationSchemaPath = "#ProviderConfig"
 
-	// ProviderNameAWS is the provider the typed aws arm is translated to.
-	ProviderNameAWS = "aws"
+	// ProviderNameKubeconfig is reserved: a kubeconfig spoke uses type
+	// kubeconfig, never a credential provider of this name.
+	ProviderNameKubeconfig = "kubeconfig"
 )
 
-// ProviderRef is the generic form of a provider spoke's credential: the
+// ProviderRef is a credentialProvider spoke's credential in gateway form: the
 // provider to ask and the config to hand it. It holds no credential.
 type ProviderRef struct {
 	// Name is the provider name, as registered with cluster-gateway.
@@ -76,66 +77,41 @@ type ProviderRef struct {
 	Config []byte
 }
 
-// awsProviderConfig is the config the aws provider takes. authMode is left out:
-// the provider's own identity decides it.
-type awsProviderConfig struct {
-	ClusterName string `json:"clusterName"`
-	Region      string `json:"region"`
-	RoleARN     string `json:"roleArn"`
-	ExternalID  string `json:"externalId"`
-}
-
-// ProviderRefFor returns the generic provider form of a credential, or nil when
-// the credential is not resolved by a provider that cluster-gateway calls (the
-// built-in kubeconfig provider in either spelling, and the types admission
-// rejects). Most callers want EffectiveCredential, which covers both cases.
+// ProviderRefFor returns the provider form of a credentialProvider credential,
+// or nil for any other type. The inline config is used as is; configFrom is
+// not merged here. An unset config is the empty object.
 //
-// The typed aws arm is translated to provider "aws". The stored object is never
-// changed.
-//
-// An error means the credential names a provider but cannot be translated: a
-// missing arm, an empty name, or a config that is not a JSON object.
+// An error means the arm is missing, the name is empty, or the config is not
+// a JSON object.
 func ProviderRefFor(cred v1beta1.CredentialSpec) (*ProviderRef, error) {
-	switch cred.Type {
-	case v1beta1.CredentialTypeProvider:
-		if cred.Provider == nil {
-			return nil, fmt.Errorf("credential.provider is required when type is provider")
-		}
-		if cred.Provider.Name == "" {
-			return nil, fmt.Errorf("credential.provider.name is required")
-		}
-		if cred.Provider.Name == ProviderNameKubeconfig {
-			// Built in: resolved in this process, never by cluster-gateway.
-			return nil, nil
-		}
-		config, err := canonicalJSONObject(cred.Provider.Config.Raw)
-		if err != nil {
-			return nil, fmt.Errorf("credential.provider.config: %w", err)
-		}
-		return &ProviderRef{Name: cred.Provider.Name, Config: config}, nil
-	case v1beta1.CredentialTypeAWS:
-		if cred.AWS == nil {
-			return nil, fmt.Errorf("credential.aws is required when type is aws")
-		}
-		config, err := json.Marshal(awsProviderConfig{
-			ClusterName: cred.AWS.ClusterName,
-			Region:      cred.AWS.Region,
-			RoleARN:     cred.AWS.RoleARN,
-			ExternalID:  cred.AWS.ExternalID,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("credential.aws: %w", err)
-		}
-		// Through the same canonical form as the generic arm, so a typed aws
-		// spoke and the equivalent provider spoke write the same bytes.
-		config, err = canonicalJSONObject(config)
-		if err != nil {
-			return nil, fmt.Errorf("credential.aws: %w", err)
-		}
-		return &ProviderRef{Name: ProviderNameAWS, Config: config}, nil
-	default:
+	if cred.Type != v1beta1.CredentialTypeCredentialProvider {
 		return nil, nil
 	}
+	p := cred.CredentialProvider
+	if p == nil {
+		return nil, fmt.Errorf("credential.credentialProvider is required when type is credentialProvider")
+	}
+	if p.Name == "" {
+		return nil, fmt.Errorf("credential.credentialProvider.name is required")
+	}
+	raw := []byte("{}")
+	if p.Config != nil {
+		raw = p.Config.Raw
+	}
+	config, err := canonicalJSONObject(raw)
+	if err != nil {
+		return nil, fmt.Errorf("credential.credentialProvider.config: %w", err)
+	}
+	return &ProviderRef{Name: p.Name, Config: config}, nil
+}
+
+// ProviderName is the name a credential shows in tables and metric labels:
+// the provider name for a credentialProvider spoke, the type otherwise.
+func ProviderName(cred v1beta1.CredentialSpec) string {
+	if cred.CredentialProvider != nil && cred.CredentialProvider.Name != "" {
+		return cred.CredentialProvider.Name
+	}
+	return string(cred.Type)
 }
 
 // canonicalJSONObject re-encodes a JSON object compactly with sorted keys.
@@ -158,7 +134,7 @@ func canonicalJSONObject(raw []byte) ([]byte, error) {
 	}
 	var out bytes.Buffer
 	enc := json.NewEncoder(&out)
-	// A role ARN or an external ID may hold &, < or >; keep them readable.
+	// A config value may hold &, < or >; keep them readable.
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(obj); err != nil {
 		return nil, err

@@ -147,8 +147,11 @@ var _ = It("ObserveInventoryAndLatency", func() {
 var _ = It("ObserveCredentialRefresh", func() {
 	resetSpokeMetrics()
 	sc := metricSpoke("tenant-a", "spoke-aws")
-	sc.Spec.Credential.Type = v1beta1.CredentialTypeAWS
-	awsType := string(v1beta1.CredentialTypeAWS)
+	sc.Spec.Credential = v1beta1.CredentialSpec{
+		Type:               v1beta1.CredentialTypeCredentialProvider,
+		CredentialProvider: &v1beta1.CredentialProviderCredential{Name: "aws"},
+	}
+	awsType := "aws"
 
 	observeCredentialRefresh(sc, nil)
 	Expect(testutil.ToFloat64(spokeCredentialRefresh.WithLabelValues(

@@ -9,13 +9,13 @@
 # token check, the schema check, the allowlist refusal, the cache and the refresh.
 #
 # Before this works:
-#   - cluster-gateway runs with the ClusterCredentialPlugins gate:
-#     multicluster.clusterGateway.credentialPlugins.enabled=true
+#   - cluster-gateway runs with the ClusterCredentialProviders gate:
+#     multicluster.clusterGateway.credentialProviders.enabled=true
 #   - the test provider is installed by hand in the cluster-gateway Secret
 #     namespace (its manifests live next to the cluster-gateway e2e tests; it is
 #     never in a release chart), started with --allowed-clusters=k3d-spoke and
 #     registered by a ConfigMap labelled
-#     cluster.core.oam.dev/cluster-credential-plugin: test
+#     cluster.core.oam.dev/cluster-credential-provider: test
 #
 # Fill in the three values from the spoke:
 #   endpoint: the spoke server node on the Docker network both clusters share,
@@ -34,8 +34,8 @@ metadata:
 spec:
   mode: connect
   credential:
-    type: provider
-    provider:
+    type: credentialProvider
+    credentialProvider:
       name: test
       config:
         endpoint: https://k3d-spoke-server-0:6443

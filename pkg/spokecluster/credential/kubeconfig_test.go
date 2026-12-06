@@ -385,19 +385,19 @@ var _ = It("MaterializeFromKubeconfigParseErrors", func() {
 		},
 		"exec credentials unsupported": {
 			kubeconfig:  execKubeconfig,
-			wantErrText: `exec credential helper "aws"; exec credentials are not supported for connect; use credential type "provider" with provider "aws" instead`,
+			wantErrText: `exec credential helper "aws"; exec credentials are not supported for connect; use credential type "credentialProvider" with provider "aws" instead`,
 		},
 		"exec next to an embedded token rejected": {
 			kubeconfig:  execUserKubeconfig("    token: static-token\n", "/usr/local/bin/aws-iam-authenticator"),
-			wantErrText: `use credential type "provider" with provider "aws" instead`,
+			wantErrText: `use credential type "credentialProvider" with provider "aws" instead`,
 		},
 		"exec next to an embedded cert rejected": {
 			kubeconfig:  execUserKubeconfig("    client-certificate-data: Y2VydA==\n    client-key-data: a2V5\n", "kubelogin"),
-			wantErrText: `use credential type "provider" with provider "azure" instead`,
+			wantErrText: `use credential type "credentialProvider" with provider "azure" instead`,
 		},
 		"gke exec helper names the gcp provider": {
 			kubeconfig:  execUserKubeconfig("", "gke-gcloud-auth-plugin"),
-			wantErrText: `use credential type "provider" with provider "gcp" instead`,
+			wantErrText: `use credential type "credentialProvider" with provider "gcp" instead`,
 		},
 		"unknown exec plugin rejected without a provider name": {
 			kubeconfig:  execUserKubeconfig("    token: static-token\n", "my-plugin"),
@@ -405,7 +405,7 @@ var _ = It("MaterializeFromKubeconfigParseErrors", func() {
 		},
 		"pasted EKS token rejected": {
 			kubeconfig:  execUserKubeconfig("    token: k8s-aws-v1.aHR0cHM6Ly9zdHM\n", ""),
-			wantErrText: `carries an EKS token (prefix "k8s-aws-v1."), which expires in minutes and cannot be renewed from a kubeconfig; use credential type "provider" with provider "aws" instead`,
+			wantErrText: `carries an EKS token (prefix "k8s-aws-v1."), which expires in minutes and cannot be renewed from a kubeconfig; use credential type "credentialProvider" with provider "aws" instead`,
 		},
 		"file-path certificate-authority rejected": {
 			kubeconfig:  filePathCAKubeconfig,

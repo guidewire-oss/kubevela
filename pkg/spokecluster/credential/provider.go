@@ -60,10 +60,10 @@ limitations under the License.
 // required on the source Secret: the credential type is chosen by
 // spec.credential.type, not by a Secret label.
 // Structural validation of the union is the webhook's job; providers
-// validate the resolved credential material at materialize time. The aws arm and
-// the provider arm have no source Secret and are never materialized here: the
-// gateway Secret names a credential provider and cluster-gateway asks it for a
-// credential on request (see providerref.go).
+// validate the resolved credential material at materialize time. The
+// credentialProvider arm has no source Secret and is never materialized here:
+// the gateway Secret names a credential provider and cluster-gateway asks it for
+// a credential on request (see providerref.go).
 //
 // # Refresh semantics contract
 //
@@ -192,10 +192,9 @@ func (r Registry) For(t v1beta1.CredentialType) (Provider, error) {
 
 // DefaultRegistry returns the built-in provider set and is the single
 // registration point for built-in providers. Only the kubeconfig arm is
-// materialized in this process. A cloud identity (the typed aws arm, or any
-// type: provider spoke) is resolved by a credential provider that
-// cluster-gateway calls on request; see ProviderRefFor. The typed azure and gcp
-// arms stay rejected by admission.
+// materialized in this process. A credentialProvider spoke is resolved by a
+// credential provider that cluster-gateway calls on request; see
+// ProviderRefFor.
 func DefaultRegistry() Registry {
 	return Registry{
 		v1beta1.CredentialTypeKubeconfig: NewKubeconfigProvider(),

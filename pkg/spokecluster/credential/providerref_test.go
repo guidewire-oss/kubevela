@@ -27,11 +27,11 @@ import (
 var _ = It("ProviderRefForProviderArm", func() {
 	t := GinkgoT()
 	ref, err := ProviderRefFor(v1beta1.CredentialSpec{
-		Type: v1beta1.CredentialTypeProvider,
-		Provider: &v1beta1.ProviderCredential{
+		Type: v1beta1.CredentialTypeCredentialProvider,
+		CredentialProvider: &v1beta1.CredentialProviderCredential{
 			Name: "test",
 			// Unsorted, spaced, with a number and a character json escapes by default.
-			Config: runtime.RawExtension{Raw: []byte(`{ "z": 1, "a": {"n": 10000000000000001, "b": "x&y"} }`)},
+			Config: &runtime.RawExtension{Raw: []byte(`{ "z": 1, "a": {"n": 10000000000000001, "b": "x&y"} }`)},
 		},
 	})
 	require.NoError(t, err)
@@ -39,66 +39,35 @@ var _ = It("ProviderRefForProviderArm", func() {
 	require.Equal(t, `{"a":{"b":"x&y","n":10000000000000001},"z":1}`, string(ref.Config))
 })
 
-var _ = It("ProviderRefForTypedAWSArm", func() {
+var _ = It("ProviderRefForNoConfigIsEmptyObject", func() {
 	t := GinkgoT()
-	cred := v1beta1.CredentialSpec{
-		Type: v1beta1.CredentialTypeAWS,
-		AWS: &v1beta1.AWSCredential{
-			AuthMode:    v1beta1.AWSAuthModePodIdentity,
-			ClusterName: "spoke-b",
-			Region:      "us-west-2",
-			RoleARN:     "arn:aws:iam::222222222222:role/vela-spoke-b",
-			ExternalID:  "ext",
-		},
-	}
-	ref, err := ProviderRefFor(cred)
-	require.NoError(t, err)
-	require.Equal(t, ProviderNameAWS, ref.Name)
-	// authMode is not part of the provider config.
-	require.Equal(t,
-		`{"clusterName":"spoke-b","externalId":"ext","region":"us-west-2","roleArn":"arn:aws:iam::222222222222:role/vela-spoke-b"}`,
-		string(ref.Config))
-
-	// The equivalent generic spoke writes the same bytes.
-	generic, err := ProviderRefFor(v1beta1.CredentialSpec{
-		Type: v1beta1.CredentialTypeProvider,
-		Provider: &v1beta1.ProviderCredential{
-			Name:   "aws",
-			Config: runtime.RawExtension{Raw: []byte(`{"roleArn":"arn:aws:iam::222222222222:role/vela-spoke-b","region":"us-west-2","externalId":"ext","clusterName":"spoke-b"}`)},
-		},
+	ref, err := ProviderRefFor(v1beta1.CredentialSpec{
+		Type:               v1beta1.CredentialTypeCredentialProvider,
+		CredentialProvider: &v1beta1.CredentialProviderCredential{Name: "aws"},
 	})
 	require.NoError(t, err)
-	require.Equal(t, string(ref.Config), string(generic.Config))
+	require.Equal(t, "{}", string(ref.Config))
 })
 
-var _ = It("ProviderRefForOtherTypes", func() {
+var _ = It("ProviderRefForKubeconfigType", func() {
 	t := GinkgoT()
-	for _, ct := range []v1beta1.CredentialType{
-		v1beta1.CredentialTypeKubeconfig,
-		v1beta1.CredentialTypeAzure,
-		v1beta1.CredentialTypeGCP,
-	} {
-		ref, err := ProviderRefFor(v1beta1.CredentialSpec{Type: ct})
-		require.NoError(t, err)
-		require.Nil(t, ref, "type %q is not resolved by a provider", ct)
-	}
+	ref, err := ProviderRefFor(v1beta1.CredentialSpec{Type: v1beta1.CredentialTypeKubeconfig})
+	require.NoError(t, err)
+	require.Nil(t, ref)
 })
 
 var _ = It("ProviderRefForRejectsBadInput", func() {
 	t := GinkgoT()
+	arm := func(raw string) *v1beta1.CredentialProviderCredential {
+		return &v1beta1.CredentialProviderCredential{Name: "aws", Config: &runtime.RawExtension{Raw: []byte(raw)}}
+	}
 	cases := map[string]v1beta1.CredentialSpec{
-		"missing provider arm": {Type: v1beta1.CredentialTypeProvider},
-		"missing aws arm":      {Type: v1beta1.CredentialTypeAWS},
-		"empty name": {Type: v1beta1.CredentialTypeProvider,
-			Provider: &v1beta1.ProviderCredential{Config: runtime.RawExtension{Raw: []byte(`{}`)}}},
-		"no config": {Type: v1beta1.CredentialTypeProvider,
-			Provider: &v1beta1.ProviderCredential{Name: "aws"}},
-		"config is null": {Type: v1beta1.CredentialTypeProvider,
-			Provider: &v1beta1.ProviderCredential{Name: "aws", Config: runtime.RawExtension{Raw: []byte(`null`)}}},
-		"config is a list": {Type: v1beta1.CredentialTypeProvider,
-			Provider: &v1beta1.ProviderCredential{Name: "aws", Config: runtime.RawExtension{Raw: []byte(`[1]`)}}},
-		"config is a string": {Type: v1beta1.CredentialTypeProvider,
-			Provider: &v1beta1.ProviderCredential{Name: "aws", Config: runtime.RawExtension{Raw: []byte(`"x"`)}}},
+		"missing provider arm": {Type: v1beta1.CredentialTypeCredentialProvider},
+		"empty name": {Type: v1beta1.CredentialTypeCredentialProvider,
+			CredentialProvider: &v1beta1.CredentialProviderCredential{Config: &runtime.RawExtension{Raw: []byte(`{}`)}}},
+		"config is null":     {Type: v1beta1.CredentialTypeCredentialProvider, CredentialProvider: arm(`null`)},
+		"config is a list":   {Type: v1beta1.CredentialTypeCredentialProvider, CredentialProvider: arm(`[1]`)},
+		"config is a string": {Type: v1beta1.CredentialTypeCredentialProvider, CredentialProvider: arm(`"x"`)},
 	}
 	for name, cred := range cases {
 		By(name, func() {
@@ -107,4 +76,13 @@ var _ = It("ProviderRefForRejectsBadInput", func() {
 			require.Nil(t, ref)
 		})
 	}
+})
+
+var _ = It("ProviderNameForDisplay", func() {
+	t := GinkgoT()
+	require.Equal(t, "kubeconfig", ProviderName(v1beta1.CredentialSpec{Type: v1beta1.CredentialTypeKubeconfig}))
+	require.Equal(t, "aws", ProviderName(v1beta1.CredentialSpec{
+		Type:               v1beta1.CredentialTypeCredentialProvider,
+		CredentialProvider: &v1beta1.CredentialProviderCredential{Name: "aws"},
+	}))
 })

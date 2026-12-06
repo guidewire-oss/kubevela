@@ -155,7 +155,7 @@ func observeCredentialRefresh(sc *v1beta1.SpokeCluster, err error) {
 	if err != nil {
 		result = metricResultError
 	}
-	spokeCredentialRefresh.WithLabelValues(sc.Namespace, sc.Name, credential.EffectiveProviderName(sc.Spec.Credential), result).Inc()
+	spokeCredentialRefresh.WithLabelValues(sc.Namespace, sc.Name, credential.ProviderName(sc.Spec.Credential), result).Inc()
 }
 
 // forgetSpokeMetrics drops every series belonging to one SpokeCluster.

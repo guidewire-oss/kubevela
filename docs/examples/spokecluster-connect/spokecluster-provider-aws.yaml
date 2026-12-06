@@ -6,8 +6,8 @@
 # proxies a request, and keeps the answer in memory.
 #
 # Before this works:
-#   - the provider is installed: clusterCore.providers.aws.enabled=true in the
-#     vela-core chart, with this role on clusterCore.providers.aws.allowedRoles
+#   - the aws provider is installed from its own chart, with this role on its
+#     allowlist
 #   - an AWS identity (Pod Identity association or IRSA) is bound to the
 #     provider's ServiceAccount, <release>-vela-core-provider-aws, not to
 #     vela-cluster-core's
@@ -23,8 +23,8 @@ metadata:
 spec:
   mode: connect
   credential:
-    type: provider
-    provider:
+    type: credentialProvider
+    credentialProvider:
       name: aws
       config:
         clusterName: atmos-spoke-b

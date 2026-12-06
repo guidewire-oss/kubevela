@@ -51,27 +51,10 @@ const (
 func providerSpoke(name string) *v1beta1.SpokeCluster {
 	sc := connectableSpoke(name)
 	sc.Spec.Credential = v1beta1.CredentialSpec{
-		Type: v1beta1.CredentialTypeProvider,
-		Provider: &v1beta1.ProviderCredential{
+		Type: v1beta1.CredentialTypeCredentialProvider,
+		CredentialProvider: &v1beta1.CredentialProviderCredential{
 			Name:   "aws",
-			Config: runtime.RawExtension{Raw: []byte(testProviderConfig)},
-		},
-	}
-	return sc
-}
-
-// typedAWSSpoke is connectableSpoke with the typed aws arm, carrying the same values as
-// providerSpoke.
-func typedAWSSpoke(name string) *v1beta1.SpokeCluster {
-	sc := connectableSpoke(name)
-	sc.Spec.Credential = v1beta1.CredentialSpec{
-		Type: v1beta1.CredentialTypeAWS,
-		AWS: &v1beta1.AWSCredential{
-			AuthMode:    v1beta1.AWSAuthModePodIdentity,
-			ClusterName: "atmos-spoke-b",
-			Region:      "us-west-2",
-			RoleARN:     "arn:aws:iam::222222222222:role/vela-spoke-b",
-			ExternalID:  "ext",
+			Config: &runtime.RawExtension{Raw: []byte(testProviderConfig)},
 		},
 	}
 	return sc
@@ -85,9 +68,7 @@ func providerReconciler(t GinkgoTInterface, sc *v1beta1.SpokeCluster, probeErr e
 	r := newTestReconciler(t, append([]client.Object{sc}, objs...)...)
 	reg, provider := kubeconfigRegistryWithProvider(nil, errors.New("a provider spoke must not be materialized"))
 	delete(reg, v1beta1.CredentialTypeKubeconfig)
-	for _, ct := range []v1beta1.CredentialType{v1beta1.CredentialTypeAWS, v1beta1.CredentialTypeProvider} {
-		reg[ct] = provider
-	}
+	reg[v1beta1.CredentialTypeCredentialProvider] = provider
 	r.Providers = reg
 	r.probeFn = func(_ context.Context, _ *v1beta1.SpokeCluster) (time.Duration, error) {
 		return 7 * time.Millisecond, probeErr
@@ -150,8 +131,7 @@ func keysOf(data map[string][]byte) []string {
 var _ = It("ReconcileProviderSpokeConnected", func() {
 	t := GinkgoT()
 	for name, build := range map[string]func(string) *v1beta1.SpokeCluster{
-		"generic provider arm": providerSpoke,
-		"typed aws arm":        typedAWSSpoke,
+		"provider arm": providerSpoke,
 	} {
 		By(name, func() {
 			sc := build("spoke-b")
@@ -182,13 +162,6 @@ var _ = It("ReconcileProviderSpokeConnected", func() {
 			if latest.Status.Connection != v1beta1.ConnectionStateConnected {
 				t.Errorf("connection = %s, want Connected", latest.Status.Connection)
 			}
-			// The stored object is never rewritten into the generic form.
-			if latest.Spec.Credential.Type != sc.Spec.Credential.Type {
-				t.Errorf("stored credential type changed to %q", latest.Spec.Credential.Type)
-			}
-			if name == "typed aws arm" && (latest.Spec.Credential.AWS == nil || latest.Spec.Credential.Provider != nil) {
-				t.Errorf("the typed aws arm must stay as written, got %+v", latest.Spec.Credential)
-			}
 		})
 	}
 })
@@ -200,7 +173,7 @@ var _ = It("ReconcileProviderSpokeReportsGatewayCause", func() {
 		reason  string
 		message string
 	}{
-		"gate off":       {503, reasonFeatureDisabled, "feature gate ClusterCredentialPlugins is disabled"},
+		"gate off":       {503, reasonFeatureDisabled, "feature gate ClusterCredentialProviders is disabled"},
 		"not registered": {503, reasonProviderNotRegistered, `provider "aws" is not registered`},
 		"incompatible":   {503, reasonProviderIncompatible, "no shared protocol version"},
 		"unavailable":    {503, reasonProviderUnavailable, "dial tcp 10.0.0.9:8443: connect: connection refused"},

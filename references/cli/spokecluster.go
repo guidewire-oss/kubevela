@@ -185,7 +185,7 @@ func renderSpokeClusterTable(list *v1beta1.SpokeClusterList, out io.Writer, wide
 			sc.Name,
 			sc.Namespace,
 			string(sc.Spec.Mode),
-			credential.EffectiveProviderName(sc.Spec.Credential),
+			credential.ProviderName(sc.Spec.Credential),
 			clusterInfoField(sc, func(ci *v1beta1.SpokeClusterInfo) string { return ci.KubernetesVersion }),
 			nodesField(sc),
 			clusterInfoField(sc, func(ci *v1beta1.SpokeClusterInfo) string { return ci.Platform }),
@@ -400,7 +400,7 @@ func printSpokeCluster(sc *v1beta1.SpokeCluster, out io.Writer) {
 	fmt.Fprintf(out, "Name:       %s\n", sc.Name)
 	fmt.Fprintf(out, "Namespace:  %s\n", sc.Namespace)
 	fmt.Fprintf(out, "Mode:       %s\n", string(sc.Spec.Mode))
-	fmt.Fprintf(out, "Auth:       %s\n", credential.EffectiveProviderName(sc.Spec.Credential))
+	fmt.Fprintf(out, "Auth:       %s\n", credential.ProviderName(sc.Spec.Credential))
 	fmt.Fprintf(out, "Connection: %s\n", connectionString(sc))
 
 	if ci := sc.Status.ClusterInfo; ci != nil {
@@ -443,7 +443,6 @@ type spokeClusterCreateOpts struct {
 	SecretName     string
 	DeletionPolicy v1beta1.SpokeDeletionPolicy
 	AWS            bool
-	AWSAuthMode    string
 	AWSClusterName string
 	AWSRegion      string
 	AWSRoleARN     string
@@ -454,7 +453,7 @@ type spokeClusterCreateOpts struct {
 // an existing Secret, or AWS cloud-native identity.
 func newSpokeClusterCreateCommand(c *common.Args) *cobra.Command {
 	var kubeconfigPath, secretName, deletionPolicy, namespace string
-	var awsAuthMode, awsClusterName, awsRegion, awsRoleARN, awsExternalID string
+	var awsClusterName, awsRegion, awsRoleARN, awsExternalID string
 	var aws bool
 	var timeout time.Duration
 	cmd := &cobra.Command{
@@ -489,7 +488,6 @@ func newSpokeClusterCreateCommand(c *common.Args) *cobra.Command {
 				SecretName:     secretName,
 				DeletionPolicy: policy,
 				AWS:            aws,
-				AWSAuthMode:    awsAuthMode,
 				AWSClusterName: awsClusterName,
 				AWSRegion:      awsRegion,
 				AWSRoleARN:     awsRoleARN,
@@ -511,8 +509,6 @@ func newSpokeClusterCreateCommand(c *common.Args) *cobra.Command {
 		"IAM role the aws credential provider assumes to reach the spoke. Required with --aws.")
 	cmd.Flags().StringVar(&awsClusterName, "aws-cluster-name", "",
 		"EKS cluster name. Defaults to the SpokeCluster name.")
-	cmd.Flags().StringVar(&awsAuthMode, "aws-auth-mode", string(v1beta1.AWSAuthModePodIdentity),
-		"AWS auth mode. One of: podIdentity, irsa.")
 	cmd.Flags().StringVar(&awsExternalID, "aws-external-id", "",
 		"STS external ID for the role assumption. Required with --aws; must match the role trust policy Condition.")
 	cmd.Flags().StringVar(&deletionPolicy, "deletion-policy", string(v1beta1.SpokeDeletionPolicyDetach),
@@ -625,25 +621,24 @@ func buildCreateCredential(opts spokeClusterCreateOpts) (v1beta1.CredentialSpec,
 	if opts.AWSExternalID == "" {
 		return v1beta1.CredentialSpec{}, errors.New("--aws requires --aws-external-id (must match the role trust policy Condition)")
 	}
-	authMode := v1beta1.AWSAuthMode(opts.AWSAuthMode)
-	if authMode == "" {
-		authMode = v1beta1.AWSAuthModePodIdentity
-	}
-	if authMode != v1beta1.AWSAuthModePodIdentity && authMode != v1beta1.AWSAuthModeIRSA {
-		return v1beta1.CredentialSpec{}, errors.Errorf("invalid --aws-auth-mode %q (want podIdentity or irsa)", opts.AWSAuthMode)
-	}
 	clusterName := opts.AWSClusterName
 	if clusterName == "" {
 		clusterName = opts.Name
 	}
+	config, err := json.Marshal(map[string]string{
+		"clusterName": clusterName,
+		"region":      opts.AWSRegion,
+		"roleArn":     opts.AWSRoleARN,
+		"externalId":  opts.AWSExternalID,
+	})
+	if err != nil {
+		return v1beta1.CredentialSpec{}, err
+	}
 	return v1beta1.CredentialSpec{
-		Type: v1beta1.CredentialTypeAWS,
-		AWS: &v1beta1.AWSCredential{
-			AuthMode:    authMode,
-			ClusterName: clusterName,
-			Region:      opts.AWSRegion,
-			RoleARN:     opts.AWSRoleARN,
-			ExternalID:  opts.AWSExternalID,
+		Type: v1beta1.CredentialTypeCredentialProvider,
+		CredentialProvider: &v1beta1.CredentialProviderCredential{
+			Name:   "aws",
+			Config: &runtime.RawExtension{Raw: config},
 		},
 	}, nil
 }
@@ -653,12 +648,8 @@ func spokeUsesKubeconfigSecret(sc *v1beta1.SpokeCluster, secretName string) bool
 	if sc == nil {
 		return false
 	}
-	// Either spelling: the typed kubeconfig arm or provider "kubeconfig".
-	effective, err := credential.EffectiveCredential(sc.Spec.Credential)
-	if err != nil || !effective.IsBuiltinKubeconfig() {
-		return false
-	}
-	return effective.Kubeconfig.SecretRef.Name == secretName
+	kc := sc.Spec.Credential.Kubeconfig
+	return sc.Spec.Credential.Type == v1beta1.CredentialTypeKubeconfig && kc != nil && kc.SecretRef.Name == secretName
 }
 
 // ensureKubeconfigSecret creates a Secret from --kubeconfig, or checks --secret exists.
@@ -757,7 +748,7 @@ func runSpokeClusterDetach(ctx context.Context, k8sClient client.Client, namespa
 		policy = v1beta1.SpokeDeletionPolicyDetach
 	}
 	msg := fmt.Sprintf("Deleted SpokeCluster %s/%s (deletionPolicy=%s).", namespace, name, policy)
-	if credential.EffectiveProviderName(sc.Spec.Credential) == credential.ProviderNameKubeconfig {
+	if sc.Spec.Credential.Type == v1beta1.CredentialTypeKubeconfig {
 		msg += " Source Secret is left in place."
 	}
 	fmt.Fprintln(out, msg)

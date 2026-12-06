@@ -388,14 +388,11 @@ var _ = It("CredentialCacheSkipsUnwatchedSourceSecrets", func() {
 			reason:    "the informer covers the gateway namespace, so the watch invalidates on rotate",
 		},
 		{
-			name: "aws, which has no source Secret to go stale",
+			name: "credentialProvider, which has no source Secret to go stale",
 			mutate: func(sc *v1beta1.SpokeCluster) {
 				sc.Spec.Credential = v1beta1.CredentialSpec{
-					Type: v1beta1.CredentialTypeAWS,
-					AWS: &v1beta1.AWSCredential{
-						AuthMode: v1beta1.AWSAuthModePodIdentity, ClusterName: "spoke",
-						Region: "us-west-2", RoleARN: "arn:aws:iam::1:role/r", ExternalID: "x",
-					},
+					Type:               v1beta1.CredentialTypeCredentialProvider,
+					CredentialProvider: &v1beta1.CredentialProviderCredential{Name: "aws"},
 				}
 			},
 			wantCache: true,

@@ -47,7 +47,7 @@ You create the kubeconfig Secret yourself, and only for provider `kubeconfig`. T
 
 For every other provider you create **no Secret at all**, and the hub stores no credential. The SpokeCluster names a credential provider (`provider.name`, for example `aws`) and gives it a free-form `provider.config`. The controller writes a gateway Secret that holds only that name and config (labels `cluster.core.oam.dev/cluster-credential-type: Provider` and `cluster.core.oam.dev/cluster-endpoint-type: Const`; `vela cluster list` shows `Const` in its ENDPOINT column for such a spoke, the real endpoint is in `status.clusterInfo.apiServerEndpoint`). cluster-gateway asks the provider for the endpoint, the CA and a short-lived credential when it proxies a request, and keeps the answer in memory. For AWS the provider assumes the per-cluster role, calls `eks:DescribeCluster`, and mints an EKS bearer token; the AWS identity (Pod Identity or IRSA) is bound to the provider's ServiceAccount, not to vela-cluster-core. Install it with `clusterCore.providers.aws.enabled=true` and list the roles it may assume under `clusterCore.providers.aws.allowedRoles`.
 
-For these providers `config` is checked at admission against the CUE schema in the provider's registration ConfigMap (label `cluster.core.oam.dev/cluster-credential-plugin: <name>`), and by the provider on every request. When the provider is not registered the SpokeCluster is admitted with a warning and reports `CredentialValid=False` with reason `ProviderNotRegistered` until it is. The other reasons a provider spoke can report are `FeatureDisabled`, `ProviderIncompatible`, `ProviderUnavailable`, `AccessDenied` and `ConfigInvalid`.
+For these providers `config` is checked at admission against the CUE schema in the provider's registration ConfigMap (label `cluster.core.oam.dev/cluster-credential-provider: <name>`), and by the provider on every request. When the provider is not registered the SpokeCluster is admitted with a warning and reports `CredentialValid=False` with reason `ProviderNotRegistered` until it is. The other reasons a provider spoke can report are `FeatureDisabled`, `ProviderIncompatible`, `ProviderUnavailable`, `AccessDenied` and `ConfigInvalid`.
 
 For provider `kubeconfig` there is no registration and no CUE schema: the webhook checks `config.secretRef` itself, with the rules of the typed arm (a name, a same-namespace reference, no other keys).
 
@@ -71,7 +71,6 @@ The provider is stricter than `kubectl`. From `pkg/spokecluster/credential/kubec
 
 | File | What it shows |
 |---|---|
-| `spokecluster-provider-kubeconfig.yaml` | Kubeconfig spoke in the primary form: provider `kubeconfig` |
 | `spokecluster-provider-aws.yaml` | EKS spoke in the primary form: provider `aws` |
 | `00-credential-secret-kubeconfig.yaml` | The input Secret you create by hand |
 | `01-spokecluster-kubeconfig-minimal.yaml` | Smallest valid SpokeCluster (typed `kubeconfig` alias) |
@@ -83,8 +82,6 @@ The provider is stricter than `kubectl`. From `pkg/spokecluster/credential/kubec
 | `06-spokecluster-orphan.yaml` | `deletionPolicy: orphan` |
 | `07-spokecluster-phase2-stubs.yaml` | `blueprintRef` / `rolloutStrategyRef` accepted and ignored; `infraProvisioning` is webhook-denied (see 08) |
 | `08-invalid-examples.yaml` | Cases that should be rejected, with the expected error |
-| `spokecluster-azure.yaml` | AKS shape. Do not apply: webhook rejects `type: azure` |
-| `spokecluster-gcp.yaml` | GKE shape. Do not apply: webhook rejects `type: gcp` |
 | `09-spoke-least-privilege-rbac.yaml` | Spoke-side ServiceAccount, ClusterRole, and binding for connect probes (not cluster-admin) |
 | `10-networkpolicy.yaml` | Hub NetworkPolicy example for cluster-core (webhook, metrics, egress via cluster-gateway). The chart renders the same policy with `clusterCore.networkPolicy.enabled=true` (off by default); keep this file as a hand-apply reference |
 | `99-gateway-secret-reference.yaml` | What the controller produces, for reading only |
