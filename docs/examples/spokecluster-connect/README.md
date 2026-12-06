@@ -105,7 +105,7 @@ Three reasons are specific to the inventory:
 
 `ClusterIDChanged` clears in one of two ways. Any change to the SpokeCluster `spec` (for example a new `secretRef`, or a bump of `probeIntervalSeconds` if the new cluster is the one you want) makes the next inventory the new reference. Or the old cluster answers again, which is seen at the next inventory read. A kubeconfig spoke whose source Secret was re-pointed at a new cluster on purpose therefore needs a spec change too, because editing the Secret alone does not change the spec. While `ClusterIDChanged` or `InventoryForbidden` stands, the inventory is still read only once per inventory interval.
 
-On a large spoke the pod count is the most expensive read: pods are listed as metadata only, in pages of 500, up to a bounded number of pages per read.
+Every list is paged, 500 items a page and at most 200 pages, with the probe timeout as the deadline of each page; a spoke with more than 100 000 nodes or running pods reports `DiscoveryFailed`. On a large spoke the pod count is the most expensive read, so pods are listed as metadata only.
 
 ## What the kubeconfig must look like
 

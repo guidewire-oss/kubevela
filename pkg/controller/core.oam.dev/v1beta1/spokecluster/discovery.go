@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,8 +55,13 @@ const (
 	reasonClusterIDChanged   = "ClusterIDChanged"
 )
 
-// podListPageSize is how many pods one page of the running-pod count holds.
-const podListPageSize = "500"
+// Every list the inventory makes on a spoke is paged: inventoryPageSize items a page, at
+// most maxInventoryPages pages, so one read of a very large spoke is bounded in requests and
+// in memory.
+const (
+	inventoryPageSize = 500
+	maxInventoryPages = 200
+)
 
 // These package variables keep the gateway reads replaceable in unit tests. Production
 // uses the multicluster implementations by default.
@@ -135,7 +141,12 @@ func (r *Reconciler) discover(ctx context.Context, sc *v1beta1.SpokeCluster, m *
 		info.APIServerEndpoint = endpoint
 	}
 
-	version, err := getVersionInfoFromCluster(ctx, sc.Name, cfg)
+	// Every spoke read below has the probe timeout as its deadline, so a spoke that stalls
+	// after a good probe cannot hold a worker.
+	timeout := probeTimeout(sc)
+	versionCtx, cancel := context.WithTimeout(ctx, timeout)
+	version, err := getVersionInfoFromCluster(versionCtx, sc.Name, cfg)
+	cancel()
 	if err != nil {
 		return nil, inventoryReadFailed(sc, "/version", err)
 	}
@@ -145,16 +156,24 @@ func (r *Reconciler) discover(ctx context.Context, sc *v1beta1.SpokeCluster, m *
 	// client returns the hub's own objects under a spoke's name.
 	spokeCtx := multicluster.ContextWithClusterName(ctx, sc.Name)
 	kubeSystem := &corev1.Namespace{}
-	if err := r.SpokeReader.Get(spokeCtx, client.ObjectKey{Name: metav1.NamespaceSystem}, kubeSystem); err != nil {
+	getCtx, cancel := context.WithTimeout(spokeCtx, timeout)
+	err = r.SpokeReader.Get(getCtx, client.ObjectKey{Name: metav1.NamespaceSystem}, kubeSystem)
+	cancel()
+	if err != nil {
 		return nil, inventoryReadFailed(sc, "namespace kube-system", err)
 	}
 	info.ClusterID = string(kubeSystem.UID)
 
 	nodes := &corev1.NodeList{}
-	if err := r.SpokeReader.List(spokeCtx, nodes); err != nil {
+	if err := r.listSpokePages(spokeCtx, timeout, &corev1.NodeList{}, func(page client.ObjectList) {
+		nodes.Items = append(nodes.Items, page.(*corev1.NodeList).Items...)
+	}); err != nil {
 		return nil, inventoryReadFailed(sc, "nodes", err)
 	}
-	running, err := countRunningPods(ctx, sc.Name, rest.CopyConfig(r.Config))
+	// The pod count pages through the gateway's REST client; Timeout bounds each request.
+	podCfg := rest.CopyConfig(r.Config)
+	podCfg.Timeout = timeout
+	running, err := countRunningPods(ctx, sc.Name, podCfg)
 	if err != nil {
 		return nil, inventoryReadFailed(sc, "pods", err)
 	}
@@ -168,7 +187,9 @@ func (r *Reconciler) discover(ctx context.Context, sc *v1beta1.SpokeCluster, m *
 	info.Pods.Running = running
 
 	usage := &metricsv1beta1.NodeMetricsList{}
-	if err := r.SpokeReader.List(spokeCtx, usage); err != nil {
+	if err := r.listSpokePages(spokeCtx, timeout, &metricsv1beta1.NodeMetricsList{}, func(page client.ObjectList) {
+		usage.Items = append(usage.Items, page.(*metricsv1beta1.NodeMetricsList).Items...)
+	}); err != nil {
 		return info, &inventoryError{reason: reasonMetricsUnavailable, err: fmt.Errorf(
 			"CPU and memory usage of spoke %q are not reported: metrics.k8s.io did not answer, and metrics-server is required on every spoke: %w",
 			sc.Name, err)}
@@ -185,6 +206,28 @@ func (r *Reconciler) discover(ctx context.Context, sc *v1beta1.SpokeCluster, m *
 
 	return info, nil
 }
+
+// listSpokePages lists a spoke resource page by page into collect, with a deadline per
+// page. page is reused for every request; collect must copy what it keeps.
+func (r *Reconciler) listSpokePages(ctx context.Context, timeout time.Duration, page client.ObjectList, collect func(client.ObjectList)) error {
+	next := ""
+	for range maxInventoryPages {
+		pageCtx, cancel := context.WithTimeout(ctx, timeout)
+		err := r.SpokeReader.List(pageCtx, page, client.Limit(inventoryPageSize), client.Continue(next))
+		cancel()
+		if err != nil {
+			return err
+		}
+		collect(page)
+		if next = page.GetContinue(); next == "" {
+			return nil
+		}
+	}
+	return errTooManyPages
+}
+
+// errTooManyPages ends a list that did not finish within maxInventoryPages pages.
+var errTooManyPages = fmt.Errorf("more than %d pages of %d items; not read", maxInventoryPages, inventoryPageSize)
 
 // summarizeNodes fills the node, CPU, memory and pod-slot parts of info from the node list,
 // and returns the allocatable CPU and memory that usage is measured against.
@@ -239,19 +282,20 @@ func percentOf(usage, allocatable int64) *int {
 }
 
 // runningPodCount counts the spoke's pods in phase Running through the cluster-gateway
-// proxy. It lists them as metadata only and in pages: on a large spoke this is the most
-// expensive read of the inventory, and it runs once per inventory interval.
+// proxy. It lists them as metadata only and in pages, at most maxInventoryPages of them: on
+// a large spoke this is the most expensive read of the inventory, and it runs once per
+// inventory interval. cfg.Timeout, when set, bounds each page.
 func runningPodCount(ctx context.Context, clusterName string, cfg *rest.Config) (int, error) {
 	clientset, err := versioned.NewForConfig(cfg)
 	if err != nil {
 		return 0, err
 	}
 	running, next := 0, ""
-	for {
+	for range maxInventoryPages {
 		req := clientset.ClusterV1alpha1().ClusterGateways().RESTClient(clusterName).Get().
 			AbsPath("/api/v1/pods").
 			Param("fieldSelector", "status.phase=Running").
-			Param("limit", podListPageSize).
+			Param("limit", strconv.Itoa(inventoryPageSize)).
 			SetHeader("Accept", "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1")
 		if next != "" {
 			req = req.Param("continue", next)
@@ -276,6 +320,7 @@ func runningPodCount(ctx context.Context, clusterName string, cfg *rest.Config) 
 		}
 		next = page.Continue
 	}
+	return 0, errTooManyPages
 }
 
 // inventoryError is a discovery failure with its own InfoSynced reason. Any other error

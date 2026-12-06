@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -406,7 +407,7 @@ var _ = It("RunningPodCountPagesMetadataThroughTheGateway", func() {
 			t.Errorf("Accept = %q, want a metadata-only list", got)
 		}
 		q := req.URL.Query()
-		if q.Get("fieldSelector") != "status.phase=Running" || q.Get("limit") != podListPageSize {
+		if q.Get("fieldSelector") != "status.phase=Running" || q.Get("limit") != strconv.FormatInt(inventoryPageSize, 10) {
 			t.Errorf("query = %s", req.URL.RawQuery)
 		}
 		page := metav1.PartialObjectMetadataList{Items: make([]metav1.PartialObjectMetadata, 2)}
@@ -670,3 +671,99 @@ func nodeList(nodes ...corev1.Node) *corev1.NodeList {
 func objectMeta(name string, labels map[string]string) metav1.ObjectMeta {
 	return metav1.ObjectMeta{Name: name, Labels: labels}
 }
+
+// Every read discovery makes on the spoke carries a deadline, the probe timeout, and every
+// list is paged.
+var _ = It("DiscoverBoundsEveryRead", func() {
+	t := GinkgoT()
+	r := newTestReconciler(t)
+	r.Config = &rest.Config{}
+	sc := spoke("spoke-deadline", v1beta1.SpokeDeletionPolicyDetach)
+	sc.Spec.ProbeTimeoutSeconds = 7
+	want := 7 * time.Second
+	withinTimeout := func(what string, ctx context.Context) {
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) > want {
+			t.Errorf("%s: deadline %v (set %v), want at most the probe timeout %s", what, deadline, ok, want)
+		}
+	}
+	r.SpokeReader = interceptor.NewClient(spokeWith(t, kubeSystem(testClusterID)), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			withinTimeout("get "+key.Name, ctx)
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			withinTimeout("list", ctx)
+			if got := (&client.ListOptions{}).ApplyOptions(opts).Limit; got != inventoryPageSize {
+				t.Errorf("list limit = %d, want %d", got, inventoryPageSize)
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	stubVersion(t, "v1.31.5")
+	version := getVersionInfoFromCluster
+	getVersionInfoFromCluster = func(ctx context.Context, name string, cfg *rest.Config) (types.ClusterVersion, error) {
+		withinTimeout("/version", ctx)
+		return version(ctx, name, cfg)
+	}
+	stubRunningPods(0, nil)
+	countRunningPods = func(_ context.Context, _ string, cfg *rest.Config) (int, error) {
+		if cfg.Timeout != want {
+			t.Errorf("pod count request timeout = %s, want the probe timeout %s", cfg.Timeout, want)
+		}
+		return 0, nil
+	}
+
+	if _, err := r.discover(context.Background(), sc, &credential.Materialized{}, time.Millisecond); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+})
+
+// A list that keeps handing out continue tokens stops at the page bound.
+var _ = It("DiscoverStopsAtThePageBound", func() {
+	t := GinkgoT()
+	r := newTestReconciler(t)
+	r.Config = &rest.Config{}
+	sc := spoke("spoke-pages", v1beta1.SpokeDeletionPolicyDetach)
+	pages := 0
+	r.SpokeReader = interceptor.NewClient(spokeWith(t, kubeSystem(testClusterID)), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			pages++
+			if err := c.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			list.SetContinue("more")
+			return nil
+		},
+	})
+	stubVersion(t, "v1.31.5")
+	stubRunningPods(0, nil)
+
+	_, err := r.discover(context.Background(), sc, &credential.Materialized{}, time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "pages") {
+		t.Fatalf("err = %v, want the page bound named", err)
+	}
+	if pages != maxInventoryPages {
+		t.Errorf("listed %d pages, want %d", pages, maxInventoryPages)
+	}
+})
+
+var _ = It("RunningPodCountStopsAtThePageBound", func() {
+	t := GinkgoT()
+	var pages atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		pages.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.PartialObjectMetadataList{ListMeta: metav1.ListMeta{Continue: "more"}})
+	}))
+	defer server.Close()
+
+	// QPS -1 switches client-go's rate limiter off; at its default this test takes 40 s.
+	_, err := runningPodCount(context.Background(), "spoke-a", &rest.Config{Host: server.URL, QPS: -1})
+	if err == nil || !strings.Contains(err.Error(), "pages") {
+		t.Fatalf("err = %v, want the page bound named", err)
+	}
+	if pages.Load() != maxInventoryPages {
+		t.Errorf("requested %d pages, want %d", pages.Load(), maxInventoryPages)
+	}
+})
