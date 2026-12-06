@@ -147,6 +147,10 @@ var _ = It("EmitStatusEventsUsesTheConnectedReason", func() {
 		prev := &v1beta1.SpokeClusterStatus{Connection: v1beta1.ConnectionStateConnected}
 		next := &v1beta1.SpokeClusterStatus{Connection: v1beta1.ConnectionStateDisconnected}
 		setCondition(next, v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reason, "down")
+		if reason == reasonClusterIDChanged {
+			// Carried on InfoSynced as well; one event reports it.
+			setCondition(next, v1beta1.SpokeClusterConditionInfoSynced, metav1.ConditionFalse, reason, "down")
+		}
 		r.emitStatusEvents(sc, prev, next)
 		Expect(rec.events).To(HaveLen(1))
 		Expect(string(rec.events[0].Reason)).To(Equal(reason))

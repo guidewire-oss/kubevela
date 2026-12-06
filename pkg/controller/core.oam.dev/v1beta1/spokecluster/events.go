@@ -86,7 +86,10 @@ func (r *Reconciler) emitStatusEvents(sc *v1beta1.SpokeCluster, prev, next *v1be
 
 	emitWarningOnConditionFalse(r, sc, prev, next, v1beta1.SpokeClusterConditionCredentialValid)
 	emitWarningOnConditionFalse(r, sc, prev, next, v1beta1.SpokeClusterConditionRegistered)
-	emitWarningOnConditionFalse(r, sc, prev, next, v1beta1.SpokeClusterConditionInfoSynced)
+	// ClusterIDChanged is carried on InfoSynced as well; the Connected event reports it.
+	if cond := meta.FindStatusCondition(next.Conditions, v1beta1.SpokeClusterConditionInfoSynced); cond == nil || cond.Reason != reasonClusterIDChanged {
+		emitWarningOnConditionFalse(r, sc, prev, next, v1beta1.SpokeClusterConditionInfoSynced)
+	}
 }
 
 func countConnectionTransition(sc *v1beta1.SpokeCluster, to v1beta1.ConnectionState) {

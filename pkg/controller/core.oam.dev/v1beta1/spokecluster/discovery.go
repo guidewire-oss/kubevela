@@ -368,11 +368,10 @@ func inventoryReadFailed(sc *v1beta1.SpokeCluster, what string, err error) error
 // A ClusterIDChanged report outlives a pass that does not read the inventory and one whose
 // read fails: the probe that just succeeded says nothing about which cluster answered.
 func (r *Reconciler) syncInventory(ctx context.Context, sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus, m *credential.Materialized, latency time.Duration) {
-	changed := standingCondition(sc, v1beta1.SpokeClusterConditionConnected, reasonClusterIDChanged)
+	changed := clusterIDChangedReport(sc)
 	keepChanged := func() {
 		if changed != nil {
-			meta.SetStatusCondition(&status.Conditions, *changed)
-			status.Connection = v1beta1.ConnectionStateDisconnected
+			setClusterIDChanged(status, changed.Message, changed.LastTransitionTime)
 		}
 	}
 	if !r.inventoryDue(sc, status) {
@@ -386,9 +385,14 @@ func (r *Reconciler) syncInventory(ctx context.Context, sc *v1beta1.SpokeCluster
 	passCtx, cancel := context.WithTimeout(ctx, inventoryPassTimeout)
 	info, err := r.discoverSpoke(passCtx, sc, m, latency)
 	cancel()
-	if info == nil {
+	if info == nil && changed != nil {
+		// The read that failed says nothing about which cluster answers. InfoSynced keeps
+		// the ClusterIDChanged report rather than the failure, so it is not lost.
 		keepChanged()
-	} else {
+		klog.InfoS("Inventory read failed while the cluster ID is reported changed", "spokecluster", klog.KObj(sc), "err", err)
+		return
+	}
+	if info != nil {
 		if prev := status.ClusterInfo; prev != nil && prev.ClusterID != "" && info.ClusterID != prev.ClusterID {
 			markClusterIDChanged(sc, status, prev.ClusterID, info.ClusterID)
 			return
@@ -423,7 +427,7 @@ func (r *Reconciler) syncInventory(ctx context.Context, sc *v1beta1.SpokeCluster
 // than that. Otherwise the inventory is read when there is none yet, when it has no cluster
 // ID to compare against, and when the interval has passed since the last successful read.
 func (r *Reconciler) inventoryDue(sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus) bool {
-	if standingCondition(sc, v1beta1.SpokeClusterConditionConnected, reasonClusterIDChanged) != nil ||
+	if clusterIDChangedReport(sc) != nil ||
 		standingCondition(sc, v1beta1.SpokeClusterConditionInfoSynced, reasonInventoryForbidden) != nil ||
 		standingCondition(sc, v1beta1.SpokeClusterConditionInfoSynced, reasonInventoryTooLarge) != nil {
 		last, ok := r.inventoryReadAt.Load(client.ObjectKeyFromObject(sc))
@@ -449,26 +453,42 @@ func standingCondition(sc *v1beta1.SpokeCluster, condType, reason string) *metav
 	return nil
 }
 
-// markClusterIDChanged reports that the endpoint now reaches a different cluster. The
-// previous clusterInfo, and so the expected cluster ID, is kept: the report stays until the
-// spec changes (see forgetClusterIDOnSpecChange) or the spoke answers as the old cluster
-// again. The transition time of an existing report is kept too, so the pass that re-reports
-// it each probe interval is not a status write.
+// markClusterIDChanged reports that the endpoint now reaches a different cluster, on
+// Connected and on InfoSynced. The previous clusterInfo, and so the expected cluster ID, is
+// kept: the report stays until the spec changes (see forgetClusterIDOnSpecChange) or a read
+// shows the old cluster again. InfoSynced is what carries it across a pass whose probe
+// fails, because that pass rewrites Connected and leaves InfoSynced alone. The transition
+// time of an existing report is kept too, so re-reporting it is not a status write.
 func markClusterIDChanged(sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus, want, got string) {
-	cond := metav1.Condition{
-		Type:   v1beta1.SpokeClusterConditionConnected,
-		Status: metav1.ConditionFalse,
-		Reason: reasonClusterIDChanged,
-		Message: fmt.Sprintf("spoke %q answered as cluster %s, not %s: its endpoint now reaches a different cluster. "+
-			"Change the SpokeCluster spec to accept the new cluster", sc.Name, got, want),
+	var since metav1.Time
+	if prev := clusterIDChangedReport(sc); prev != nil {
+		since = prev.LastTransitionTime
 	}
-	if prev := meta.FindStatusCondition(sc.Status.Conditions, v1beta1.SpokeClusterConditionConnected); prev != nil &&
-		prev.Status == metav1.ConditionFalse && prev.Reason == reasonClusterIDChanged {
-		cond.LastTransitionTime = prev.LastTransitionTime
-	}
-	meta.SetStatusCondition(&status.Conditions, cond)
-	status.Connection = v1beta1.ConnectionStateDisconnected
+	setClusterIDChanged(status, fmt.Sprintf("spoke %q answered as cluster %s, not %s: its endpoint now reaches a different cluster. "+
+		"Change the SpokeCluster spec to accept the new cluster", sc.Name, got, want), since)
 	klog.InfoS("Spoke cluster ID changed", "spokecluster", klog.KObj(sc), "previous", want, "current", got)
+}
+
+// setClusterIDChanged writes the ClusterIDChanged report on Connected and InfoSynced. A
+// zero since lets the condition take the current time.
+func setClusterIDChanged(status *v1beta1.SpokeClusterStatus, message string, since metav1.Time) {
+	for _, condType := range []string{v1beta1.SpokeClusterConditionConnected, v1beta1.SpokeClusterConditionInfoSynced} {
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type: condType, Status: metav1.ConditionFalse, Reason: reasonClusterIDChanged,
+			Message: message, LastTransitionTime: since,
+		})
+	}
+	status.Connection = v1beta1.ConnectionStateDisconnected
+}
+
+// clusterIDChangedReport is the standing ClusterIDChanged report of the stored status:
+// on InfoSynced, which a failed probe does not touch, or on Connected as written before
+// InfoSynced carried it.
+func clusterIDChangedReport(sc *v1beta1.SpokeCluster) *metav1.Condition {
+	if cond := standingCondition(sc, v1beta1.SpokeClusterConditionInfoSynced, reasonClusterIDChanged); cond != nil {
+		return cond
+	}
+	return standingCondition(sc, v1beta1.SpokeClusterConditionConnected, reasonClusterIDChanged)
 }
 
 // forgetClusterIDOnSpecChange drops the recorded cluster ID when the spec changed since

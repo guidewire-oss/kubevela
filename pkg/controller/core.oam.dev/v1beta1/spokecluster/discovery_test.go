@@ -927,3 +927,47 @@ var _ = It("ReconcileSpacesInventoryTooLarge", func() {
 		t.Errorf("message = %q, want it to contain %q", cond.Message, want)
 	}
 })
+
+// A failed probe does not end a ClusterIDChanged report: the next pass whose inventory read
+// fails still reports it.
+var _ = It("ReconcileKeepsClusterIDChangedAcrossAFailedProbe", func() {
+	t := GinkgoT()
+	sc := connectableSpoke("spoke-moved-flaky")
+	r := connectedReconciler(t, sc)
+	r.inventoryInterval = 0
+	var discoverErr, probeErr error
+	clusterID := "cluster-a"
+	r.discoverFn = func(context.Context, *v1beta1.SpokeCluster, *credential.Materialized, time.Duration) (*v1beta1.SpokeClusterInfo, error) {
+		if discoverErr != nil {
+			return nil, discoverErr
+		}
+		return &v1beta1.SpokeClusterInfo{ClusterID: clusterID}, nil
+	}
+	r.probeFn = func(context.Context, *v1beta1.SpokeCluster) (time.Duration, error) {
+		return time.Millisecond, probeErr
+	}
+	pass := func(what string) *v1beta1.SpokeCluster {
+		if _, err := reconcileOnce(t, r, sc); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		return readSpoke(t, r, sc)
+	}
+	pass("first read")
+	clusterID = "cluster-b"
+	wantCondition(t, pass("read that sees the change"), v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonClusterIDChanged)
+
+	probeErr = context.DeadlineExceeded
+	wantCondition(t, pass("failed probe"), v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonProbeFailed)
+
+	probeErr, discoverErr = nil, errors.New("connection reset")
+	latest := pass("good probe, failed read")
+	wantCondition(t, latest, v1beta1.SpokeClusterConditionConnected, metav1.ConditionFalse, reasonClusterIDChanged)
+	if latest.Status.Connection != v1beta1.ConnectionStateDisconnected {
+		t.Errorf("connection = %q, want Disconnected", latest.Status.Connection)
+	}
+
+	discoverErr, clusterID = nil, "cluster-a"
+	latest = pass("read that shows the original cluster")
+	wantCondition(t, latest, v1beta1.SpokeClusterConditionConnected, metav1.ConditionTrue, reasonProbeSucceeded)
+	wantCondition(t, latest, v1beta1.SpokeClusterConditionInfoSynced, metav1.ConditionTrue, reasonDiscoveryOK)
+})
