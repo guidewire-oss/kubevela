@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	toolscache "k8s.io/client-go/tools/cache"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 
 	"github.com/oam-dev/kubevela/apis/types"
@@ -257,4 +258,32 @@ var _ = It("StripNonCredentialSecretDataKeepsCredentialPayloads", func() {
 	require.True(t, ok)
 	assert.Equal(t, "vela-core-cluster-core-admission", out.Name)
 	assert.Nil(t, out.Data)
+})
+
+var _ = It("StripConfigMapMetadataKeepsOnlyTheIdentity", func() {
+	t := GinkgoT()
+	cm := &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "account", Namespace: "team-a", UID: "u1", ResourceVersion: "7",
+			Labels:        map[string]string{"app": "x"},
+			Annotations:   map[string]string{"kubectl.kubernetes.io/last-applied-configuration": "{...}"},
+			ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubectl"}},
+		},
+	}
+	got, err := stripConfigMapMetadata(cm)
+	require.NoError(t, err)
+	out, ok := got.(*metav1.PartialObjectMetadata)
+	require.True(t, ok)
+	assert.Equal(t, "account", out.Name)
+	assert.Equal(t, "team-a", out.Namespace)
+	assert.Equal(t, "7", out.ResourceVersion)
+	assert.Nil(t, out.Labels)
+	assert.Nil(t, out.Annotations)
+	assert.Nil(t, out.ManagedFields)
+	assert.NotNil(t, cm.ManagedFields, "the object handed in must not be changed")
+
+	tombstone, err := stripConfigMapMetadata(toolscache.DeletedFinalStateUnknown{Key: "team-a/account", Obj: cm})
+	require.NoError(t, err)
+	assert.Nil(t, tombstone.(*metav1.PartialObjectMetadata).ManagedFields)
 })

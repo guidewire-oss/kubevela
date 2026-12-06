@@ -24,6 +24,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/textlogger"
@@ -260,6 +261,11 @@ func run(o *options) error {
 					},
 					Transform: stripNonCredentialSecretData,
 				},
+				// The configFrom watch caches every ConfigMap on the hub as metadata. Only
+				// namespace and name are used, so the rest is not kept.
+				&metav1.PartialObjectMetadata{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"}}: {
+					Transform: stripConfigMapMetadata,
+				},
 			},
 		},
 	})
@@ -323,6 +329,24 @@ func resolveGatewaySecretNamespace(discovered, configured string) string {
 // the gateway namespace with connect Secrets; caching their payloads would keep
 // those keys in process memory for the life of the informer. Metadata is kept
 // so source-kubeconfig watches still enqueue.
+// stripConfigMapMetadata drops labels, annotations and managed fields from a cached
+// ConfigMap: a hub can hold many ConfigMaps, and the configFrom watch maps one to the
+// SpokeClusters that refer to it by namespace and name alone.
+func stripConfigMapMetadata(obj interface{}) (interface{}, error) {
+	cm, ok := obj.(*metav1.PartialObjectMetadata)
+	if !ok {
+		if tombstone, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
+			return stripConfigMapMetadata(tombstone.Obj)
+		}
+		return obj, nil
+	}
+	out := cm.DeepCopy()
+	out.Labels = nil
+	out.Annotations = nil
+	out.ManagedFields = nil
+	return out, nil
+}
+
 func stripNonCredentialSecretData(obj interface{}) (interface{}, error) {
 	secret, ok := obj.(*corev1.Secret)
 	if !ok {
