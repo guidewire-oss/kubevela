@@ -165,7 +165,7 @@ func (r *Reconciler) discover(ctx context.Context, sc *v1beta1.SpokeCluster, m *
 	info.ClusterID = string(kubeSystem.UID)
 
 	nodes := &corev1.NodeList{}
-	if err := r.listSpokePages(spokeCtx, timeout, &corev1.NodeList{}, func(page client.ObjectList) {
+	if err := r.listSpokePages(spokeCtx, timeout, func() client.ObjectList { return &corev1.NodeList{} }, func(page client.ObjectList) {
 		nodes.Items = append(nodes.Items, page.(*corev1.NodeList).Items...)
 	}); err != nil {
 		return nil, inventoryReadFailed(sc, "nodes", err)
@@ -187,7 +187,7 @@ func (r *Reconciler) discover(ctx context.Context, sc *v1beta1.SpokeCluster, m *
 	info.Pods.Running = running
 
 	usage := &metricsv1beta1.NodeMetricsList{}
-	if err := r.listSpokePages(spokeCtx, timeout, &metricsv1beta1.NodeMetricsList{}, func(page client.ObjectList) {
+	if err := r.listSpokePages(spokeCtx, timeout, func() client.ObjectList { return &metricsv1beta1.NodeMetricsList{} }, func(page client.ObjectList) {
 		usage.Items = append(usage.Items, page.(*metricsv1beta1.NodeMetricsList).Items...)
 	}); err != nil {
 		return info, &inventoryError{reason: reasonMetricsUnavailable, err: fmt.Errorf(
@@ -208,10 +208,11 @@ func (r *Reconciler) discover(ctx context.Context, sc *v1beta1.SpokeCluster, m *
 }
 
 // listSpokePages lists a spoke resource page by page into collect, with a deadline per
-// page. page is reused for every request; collect must copy what it keeps.
-func (r *Reconciler) listSpokePages(ctx context.Context, timeout time.Duration, page client.ObjectList, collect func(client.ObjectList)) error {
+// page. newPage gives the list each page is decoded into.
+func (r *Reconciler) listSpokePages(ctx context.Context, timeout time.Duration, newPage func() client.ObjectList, collect func(client.ObjectList)) error {
 	next := ""
 	for range maxInventoryPages {
+		page := newPage()
 		pageCtx, cancel := context.WithTimeout(ctx, timeout)
 		err := r.SpokeReader.List(pageCtx, page, client.Limit(inventoryPageSize), client.Continue(next))
 		cancel()

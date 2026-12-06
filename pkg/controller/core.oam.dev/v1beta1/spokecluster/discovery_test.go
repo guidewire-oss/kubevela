@@ -867,3 +867,31 @@ var _ = It("ReconcileKeepsClusterIDChangedBetweenReads", func() {
 		wantCondition(t, readSpoke(t, r, sc), v1beta1.SpokeClusterConditionConnected, metav1.ConditionTrue, reasonProbeSucceeded)
 	})
 })
+
+// Each page is decoded into a fresh list. JSON decoding into a reused list reuses its items
+// and the maps inside them, which would overwrite what earlier pages collected.
+var _ = It("ListSpokePagesKeepsEarlierPages", func() {
+	t := GinkgoT()
+	pages := []string{
+		`{"metadata":{"continue":"next"},"items":[{"metadata":{"name":"a"},"usage":{"cpu":"100m","memory":"1Gi"}}]}`,
+		`{"metadata":{},"items":[{"metadata":{"name":"b"},"usage":{"cpu":"900m","memory":"9Gi"}}]}`,
+	}
+	served := 0
+	r := newTestReconciler(t)
+	r.SpokeReader = interceptor.NewClient(spokeWith(t), interceptor.Funcs{
+		List: func(_ context.Context, _ client.WithWatch, list client.ObjectList, _ ...client.ListOption) error {
+			defer func() { served++ }()
+			return json.Unmarshal([]byte(pages[served]), list)
+		},
+	})
+	var got []metricsv1beta1.NodeMetrics
+	err := r.listSpokePages(context.Background(), time.Second,
+		func() client.ObjectList { return &metricsv1beta1.NodeMetricsList{} },
+		func(page client.ObjectList) { got = append(got, page.(*metricsv1beta1.NodeMetricsList).Items...) })
+	if err != nil {
+		t.Fatalf("listSpokePages: %v", err)
+	}
+	if len(got) != 2 || got[0].Name != "a" || got[0].Usage.Cpu().String() != "100m" {
+		t.Fatalf("collected %s, want page one's item a with 100m kept", toJSON(got))
+	}
+})
