@@ -226,6 +226,7 @@ helm install kubevela ./charts/vela-core \
   --namespace vela-system --create-namespace \
   --set admissionWebhooks.enabled=false \
   --set devLogs=true \
+  --set multicluster.clusterGateway.image.tag=<gateway-tag> \
   --debug
 ```
 
@@ -234,7 +235,7 @@ without an extra flag. Cluster Gateway makes its own serving certificate at
 startup: it fills the `kubevela-vela-core-cluster-gateway-tls-v2` Secret, which
 the chart creates empty, and sets the CA on the `v1alpha1.cluster.core.oam.dev`
 APIService. This needs a Cluster Gateway image with self-managed certificates
-(see `multicluster.clusterGateway.image.tag` in the chart's `values.yaml`); with
+(set `<gateway-tag>` above to such a release); with
 an older image the pod exits on an unknown flag. Check what was installed:
 
 ```bash
