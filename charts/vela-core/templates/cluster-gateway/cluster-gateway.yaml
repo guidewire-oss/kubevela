@@ -42,6 +42,7 @@ spec:
             {{- if include "kubevela.clusterGatewayRuntimeCerts" . }}
             - "--cluster-gateway-tls-secret={{ .Release.Namespace }}/{{ template "kubevela.fullname" . }}-cluster-gateway-tls-v2"
             - "--cluster-gateway-service={{ .Release.Namespace }}/{{ .Release.Name }}-cluster-gateway-service"
+            - "--cluster-gateway-cert-dir=/var/run/cluster-gateway/serving-cert"
             {{- else if .Values.multicluster.clusterGateway.secureTLS.enabled }}
             - "--tls-cert-file={{ .Values.multicluster.clusterGateway.secureTLS.certPath }}/tls.crt"
             - "--tls-private-key-file={{ .Values.multicluster.clusterGateway.secureTLS.certPath }}/tls.key"
@@ -56,6 +57,10 @@ spec:
           volumeMounts:
             - mountPath: /etc/proxy-config
               name: proxy-config
+          {{- if include "kubevela.clusterGatewayRuntimeCerts" . }}
+            - mountPath: /var/run/cluster-gateway/serving-cert
+              name: serving-cert
+          {{- end }}
           {{ if and .Values.multicluster.clusterGateway.secureTLS.enabled .Values.multicluster.clusterGateway.secureTLS.certManager.enabled }}
             - mountPath: {{ .Values.multicluster.clusterGateway.secureTLS.certPath }}
               name: tls-cert-vol
@@ -66,6 +71,10 @@ spec:
             defaultMode: 420
             name: {{ .Release.Name }}-cluster-gateway-proxy-config
           name: proxy-config
+      {{- if include "kubevela.clusterGatewayRuntimeCerts" . }}
+        - name: serving-cert
+          emptyDir: {}
+      {{- end }}
       {{ if and .Values.multicluster.clusterGateway.secureTLS.enabled .Values.multicluster.clusterGateway.secureTLS.certManager.enabled }}
         - name: tls-cert-vol
           secret:

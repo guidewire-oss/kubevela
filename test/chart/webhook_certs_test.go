@@ -32,17 +32,24 @@ type podSpec struct {
 	Containers []struct {
 		Args         []string `json:"args"`
 		VolumeMounts []struct {
-			Name     string `json:"name"`
-			ReadOnly bool   `json:"readOnly"`
+			Name      string `json:"name"`
+			MountPath string `json:"mountPath"`
+			ReadOnly  bool   `json:"readOnly"`
 		} `json:"volumeMounts"`
 	} `json:"containers"`
 	Volumes []struct {
 		Name     string                 `json:"name"`
 		EmptyDir map[string]interface{} `json:"emptyDir"`
 		Secret   *struct {
-			SecretName string `json:"secretName"`
+			SecretName string    `json:"secretName"`
+			Items      []keyPath `json:"items"`
 		} `json:"secret"`
 	} `json:"volumes"`
+}
+
+type keyPath struct {
+	Key  string `json:"key"`
+	Path string `json:"path"`
 }
 
 func podSpecOf(deploy object) podSpec {
