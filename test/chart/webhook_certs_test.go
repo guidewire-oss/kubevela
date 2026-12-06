@@ -116,7 +116,7 @@ var _ = Describe("vela-cluster-core webhook serving cert", func() {
 			APIGroups:     []string{"admissionregistration.k8s.io"},
 			Resources:     []string{"mutatingwebhookconfigurations", "validatingwebhookconfigurations"},
 			ResourceNames: []string{coreWebhookCfg},
-			Verbs:         []string{"get", "update", "patch"},
+			Verbs:         []string{"get", "update"},
 		}))
 	})
 

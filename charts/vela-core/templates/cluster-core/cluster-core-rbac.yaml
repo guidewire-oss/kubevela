@@ -80,7 +80,7 @@ rules:
   - apiGroups: ["admissionregistration.k8s.io"]
     resources: ["mutatingwebhookconfigurations", "validatingwebhookconfigurations"]
     resourceNames: [{{ printf "%s-cluster-core-admission" (include "kubevela.fullname" .) | quote }}]
-    verbs: ["get", "update", "patch"]
+    verbs: ["get", "update"]
   {{- end }}
   # Event recorder wired in SetupWithManager; SpokeCluster events land in any namespace.
   - apiGroups: [""]
