@@ -147,10 +147,15 @@ func (h *ValidatingHandler) validateProviderConfig(ctx context.Context, sc *v1be
 	if ref == nil || h.Client == nil || h.GatewayNamespace == "" {
 		return nil, nil
 	}
-	if len(sc.Spec.Credential.CredentialProvider.ConfigFrom) > 0 {
-		return []string{fmt.Sprintf("provider %q takes config from configFrom; the provider config is checked at reconcile, not at admission", ref.Name)}, nil
+	// The schema check runs on the merged config, the one the gateway Secret
+	// will hold. A reference that cannot be resolved yet admits with a warning:
+	// the object may be applied after the SpokeCluster, and reconcile reports
+	// ConfigRefNotFound until it is.
+	config, err := credential.MergedConfig(ctx, h.Client, sc)
+	if err != nil {
+		return []string{fmt.Sprintf("provider %q: %v; the provider config is checked at reconcile, not at admission", ref.Name, err)}, nil
 	}
-	return h.checkProviderConfig(ctx, ref.Name, ref.Config)
+	return h.checkProviderConfig(ctx, ref.Name, config)
 }
 
 // checkProviderConfig checks an already merged provider config against the
