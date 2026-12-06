@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
@@ -167,6 +168,49 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 		list := &SpokeClusterList{}
 		r.NoError(k8sClient.List(ctx, list, client.InNamespace("vela-system")))
 		r.Len(list.Items, 3)
+	})
+
+	// Every SpokeCluster in the examples must pass the CRD schema and CEL, and every
+	// case in 08-invalid-examples.yaml that the API server itself enforces must fail.
+	// Documents are sent as written (unstructured), so an unknown field is not
+	// silently dropped. Dry-run, with a prefix so names never clash with InstallAndApply.
+	It("ExamplesMatchTheCRD", func() {
+		t := GinkgoT()
+		r := require.New(t)
+		ctx := context.Background()
+		r.NoError(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}}))
+		r.NoError(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-a"}}))
+
+		// Cases 7 and 11 are refused by the webhook only.
+		webhookOnly := map[string]bool{"invalid-cross-ns-secret": true, "invalid-provider-config": true}
+		const dir = "../../../docs/examples/spokecluster-connect/"
+		files, err := os.ReadDir(dir)
+		r.NoError(err)
+		var accepted, rejected int
+		for _, f := range files {
+			if !strings.HasSuffix(f.Name(), ".yaml") {
+				continue
+			}
+			for _, doc := range splitYAMLDocuments(t, dir+f.Name()) {
+				obj := &unstructured.Unstructured{}
+				r.NoError(yaml.Unmarshal([]byte(doc), &obj.Object), f.Name())
+				if obj.GetKind() != "SpokeCluster" {
+					continue
+				}
+				name := obj.GetName()
+				obj.SetName("example-" + name)
+				err := k8sClient.Create(ctx, obj, client.DryRunAll)
+				if f.Name() == "08-invalid-examples.yaml" && !webhookOnly[name] {
+					r.Error(err, "%s: %s must be refused by the API server", f.Name(), name)
+					rejected++
+					continue
+				}
+				r.NoError(err, "%s: %s", f.Name(), name)
+				accepted++
+			}
+		}
+		r.Equal(9, rejected, "08-invalid-examples.yaml cases refused by the API server")
+		r.Positive(accepted)
 	})
 
 	// The CEL rules have to be exercised against a real API server, because that is

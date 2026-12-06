@@ -6,15 +6,17 @@
 # proxies a request, and keeps the answer in memory.
 #
 # Before this works:
-#   - the aws provider is installed from its own chart, with this role on its
-#     allowlist
+#   - cluster-gateway runs with the ClusterCredentialProviders gate
+#     (multicluster.clusterGateway.credentialProviders.enabled=true)
+#   - the aws provider is installed from its own chart in the cluster-gateway
+#     Secret namespace, with this role on its allowlist
 #   - an AWS identity (Pod Identity association or IRSA) is bound to the
-#     provider's ServiceAccount, <release>-vela-core-provider-aws, not to
-#     vela-cluster-core's
+#     provider's ServiceAccount, not to vela-cluster-core's
 #   - the role trusts that identity with the external ID below
 #
-# `config` is free-form in the CRD. It is checked at admission against the CUE
-# schema in the provider's registration, and by the provider on every request.
+# `config` is free-form in the CRD. It is checked at admission against schema.json
+# in the provider's registration Secret, by cluster-gateway before each call, and by
+# the provider on every call.
 apiVersion: core.oam.dev/v1beta1
 kind: SpokeCluster
 metadata:
@@ -31,4 +33,4 @@ spec:
         region: us-west-2
         roleArn: arn:aws:iam::222222222222:role/vela-spoke-b
         # Must match the Condition sts:ExternalId on the role trust policy.
-        externalId: us-west-2/111111111111/hub1/vela-system/kubevela-vela-core-provider-aws
+        externalId: us-west-2/111111111111/hub1/vela-system/credential-provider-aws

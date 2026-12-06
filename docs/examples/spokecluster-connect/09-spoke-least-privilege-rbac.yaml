@@ -1,6 +1,6 @@
 # Least-privilege Role to bind on the *spoke* for a connect-mode kubeconfig.
 #
-# Prefer credential.type: aws (or a future WI arm) over a long-lived
+# Prefer a credentialProvider spoke (for example provider aws) over a long-lived
 # kubeconfig. If you must use kubeconfig, mint a short-lived projected
 # ServiceAccount token (or a client cert with a short NotAfter) and store
 # that in the hub Secret. The controller reads JWT exp / cert NotAfter and
