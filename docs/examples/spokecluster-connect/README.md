@@ -170,7 +170,7 @@ Tenant-namespace kubeconfig Secrets are read with an uncached API Get. Rotating 
 
 cluster-gateway runs as its own ServiceAccount, `kubevela-cluster-gateway`, whose Role reads Secrets in the release namespace but cannot update them. Only the `clustergateways/health` update subresource writes a Secret, so it is not supported with this chart; KubeVela does not use it, and the chart does not turn on the gateway's `HealthinessCheck` gate.
 
-Job-patch webhook bootstrap still ships `failurePolicy: Ignore` until the patch Job rewrites the CA. Prefer `admissionWebhooks.certManager.enabled=true` in production so Fail is present from the first apply. CEL on the CRD and the controller's SpecInvalid re-check remain the backstops during that window.
+vela-cluster-core creates its webhook certificate at startup and sets the caBundle and the failure policy of its own webhook configurations itself, so the webhooks ship `failurePolicy: Ignore` until it serves. Prefer `admissionWebhooks.certManager.enabled=true` in production so Fail is present from the first apply. CEL on the CRD and the controller's SpecInvalid re-check remain the backstops during that window.
 
 ## CLI
 
