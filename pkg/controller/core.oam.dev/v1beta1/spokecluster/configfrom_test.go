@@ -18,6 +18,7 @@ package spokecluster
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -25,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 )
@@ -166,5 +168,34 @@ var _ = It("MissingConfigRefKeepsLastProviderSecret", func() {
 	cond := meta.FindStatusCondition(latest.Status.Conditions, v1beta1.SpokeClusterConditionRegistered)
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Message == "gateway secret is up to date" {
 		t.Fatalf("Registered = %+v, must not claim the secret is up to date", cond)
+	}
+})
+
+// holdGatewaySecret's message says what it did: a Secret it may not touch is left in place
+// and named, and a kept provider Secret names the provider it still asks.
+var _ = It("HoldGatewaySecretMessages", func() {
+	t := GinkgoT()
+	registered := func(sc *v1beta1.SpokeCluster, objs ...client.Object) *metav1.Condition {
+		r := providerReconciler(t, sc, nil, objs...)
+		status := sc.Status.DeepCopy()
+		if err := r.holdGatewaySecret(context.Background(), sc, status); err != nil {
+			t.Fatalf("holdGatewaySecret: %v", err)
+		}
+		return meta.FindStatusCondition(status.Conditions, v1beta1.SpokeClusterConditionRegistered)
+	}
+
+	sc := configFromSpoke("spoke-foreign", "absent")
+	cond := registered(sc, foreignGatewaySecret(sc.Name))
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "not managed by this SpokeCluster") {
+		t.Errorf("foreign secret: Registered = %+v, want False naming the secret left in place", cond)
+	}
+
+	sc = configFromSpoke("spoke-other-provider", "absent")
+	kept := gatewaySecretOwnedBy(sc.Name, sc.Namespace)
+	kept.Labels = map[string]string{credentialTypeLabel: "Provider"}
+	kept.Data = map[string][]byte{"provider": []byte("gcp"), "provider-config": []byte(`{}`)}
+	cond = registered(sc, kept)
+	if cond == nil || cond.Status != metav1.ConditionTrue || !strings.Contains(cond.Message, `provider "gcp"`) {
+		t.Errorf("kept provider secret: Registered = %+v, want True naming provider gcp", cond)
 	}
 })

@@ -421,11 +421,19 @@ func (r *Reconciler) holdGatewaySecret(ctx context.Context, sc *v1beta1.SpokeClu
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("failed to read gateway secret %s: %w", gatewaySecretKey(sc), err)
 	}
-	if err == nil && verifyAdoptable(sc, secret) == nil &&
-		secret.Labels[clustercommon.LabelKeyClusterCredentialType] == credential.GatewayCredentialTypeProvider {
-		setCondition(status, v1beta1.SpokeClusterConditionRegistered, metav1.ConditionTrue, reasonSecretMaterialized,
-			"gateway secret keeps the last config that could be built; configFrom cannot be resolved")
-		return nil
+	if err == nil {
+		if adoptErr := verifyAdoptable(sc, secret); adoptErr != nil {
+			setCondition(status, v1beta1.SpokeClusterConditionRegistered, metav1.ConditionFalse, reasonConfigRefNotFound,
+				fmt.Sprintf("configFrom cannot be resolved; gateway secret %s/%s is not managed by this SpokeCluster and is left in place: %v",
+					secret.Namespace, secret.Name, adoptErr))
+			return nil
+		}
+		if secret.Labels[clustercommon.LabelKeyClusterCredentialType] == credential.GatewayCredentialTypeProvider {
+			setCondition(status, v1beta1.SpokeClusterConditionRegistered, metav1.ConditionTrue, reasonSecretMaterialized,
+				fmt.Sprintf("gateway secret keeps the last config that could be built, for provider %q; configFrom cannot be resolved",
+					secret.Data[credential.GatewaySecretKeyProvider]))
+			return nil
+		}
 	}
 	if err := r.deleteGatewaySecret(ctx, sc); err != nil {
 		return fmt.Errorf("failed to revoke the gateway secret of the previous credential: %w", err)
