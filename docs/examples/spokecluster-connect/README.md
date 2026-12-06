@@ -101,8 +101,8 @@ Four reasons are specific to the inventory:
 
 | Reason | Condition | Meaning |
 |---|---|---|
-| `MetricsUnavailable` | `InfoSynced=False` | `metrics.k8s.io` did not answer. Nodes and capacity are still reported; usage is not. Install metrics-server on the spoke |
-| `InventoryForbidden` | `InfoSynced=False` | The spoke refused one of the reads above. Bind the rules from `09-spoke-least-privilege-rbac.yaml`. The spoke stays `Connected` |
+| `MetricsUnavailable` | `InfoSynced=False` | The `metrics.k8s.io` node list failed: metrics-server is missing, or the hub identity has no `list` on it (a refusal is reported here too, not as `InventoryForbidden`). Nodes and capacity are still reported; usage is not |
+| `InventoryForbidden` | `InfoSynced=False` | The spoke refused `/version`, namespace `kube-system`, the node list or the pod list. Bind the rules from `09-spoke-least-privilege-rbac.yaml`. The spoke stays `Connected` |
 | `InventoryTooLarge` | `InfoSynced=False` | The spoke has more than 100 000 nodes or running pods, which the inventory does not count past. Retried once per inventory interval |
 | `ClusterIDChanged` | `Connected=False`, `InfoSynced=False` | The spoke answered with a different `kube-system` UID than before: its endpoint now reaches another cluster. The previous `clusterInfo` is kept |
 
@@ -223,7 +223,7 @@ Or keep the join registration and create a SpokeCluster under a different name. 
 Earlier versions had a typed `aws` arm (`type: aws` with `authMode`, `clusterName`, `region`, `roleArn`, `externalId`). It is gone. A SpokeCluster stored with it reads back after the CRD upgrade with the `aws` block pruned and `type: aws` kept. Such an object:
 
 - reports `CredentialValid=False` with reason `SpecInvalid`, and the controller stops touching its gateway Secret. The token in that Secret was minted by the old controller and expires within 15 minutes; nothing renews it.
-- can still be deleted. The webhook admits an update that leaves `spec` unchanged, so the controller can release its finalizer.
+- can still be deleted on Kubernetes 1.30 or later. The webhook admits an update that leaves `spec` unchanged, and the API server's CRD validation ratcheting lets the unchanged `type: aws` through its enum, so the controller can release its finalizer. On an older API server (or with the `CRDValidationRatcheting` feature gate off) the schema refuses that update whatever the webhook does, and the object stays `Terminating`: move it to the `credentialProvider` arm first (below), or remove the finalizer by hand (`kubectl patch spokecluster <name> --type=merge -p '{"metadata":{"finalizers":null}}'`) and delete the gateway Secret `<name>` in the cluster-gateway Secret namespace yourself.
 - cannot be edited in any other way until its spec is valid again.
 
 Move it to the `credentialProvider` arm, keeping the name, before or right after the upgrade:
