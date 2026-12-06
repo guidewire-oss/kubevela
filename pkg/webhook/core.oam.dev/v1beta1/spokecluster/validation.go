@@ -30,8 +30,6 @@ import (
 	"github.com/oam-dev/kubevela/pkg/spokecluster/credential"
 )
 
-const defaultSecretKey = "kubeconfig"
-
 // Validate checks a SpokeCluster against the Phase 1 policy rules that the
 // structural schema cannot express: connect-only mode, the reserved cluster
 // names (local, and the provider registration prefix), the credential union's
@@ -195,7 +193,7 @@ func Default(sc *v1beta1.SpokeCluster) {
 	// SpokeCluster's own namespace happens at credential resolve time, not here.
 	if sc.Spec.Credential.Type == v1beta1.CredentialTypeKubeconfig && sc.Spec.Credential.Kubeconfig != nil {
 		if sc.Spec.Credential.Kubeconfig.SecretRef.Key == "" {
-			sc.Spec.Credential.Kubeconfig.SecretRef.Key = defaultSecretKey
+			sc.Spec.Credential.Kubeconfig.SecretRef.Key = credential.DefaultKubeconfigSecretKey
 		}
 	}
 }

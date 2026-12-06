@@ -215,9 +215,9 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 	})
 
 	// The CEL rules have to be exercised against a real API server, because that is
-	// the thing evaluating them. No webhook runs here, which is the point: the chart
-	// ships the webhook off by default, so these rejections are what a default
-	// install actually enforces at apply time.
+	// the thing evaluating them. No webhook runs here, which is the point: with the
+	// webhook off, or failing open during a job-patch install, these rejections are
+	// what is enforced at apply time.
 	It("CELRejectsInvalidSpecs", func() {
 		t := GinkgoT()
 		r := require.New(t)

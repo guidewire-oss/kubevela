@@ -719,7 +719,8 @@ func providerConfig(file string, pairs []string) (*runtime.RawExtension, error) 
 		if err != nil {
 			return nil, errors.Wrapf(err, "--config-file %s must hold a YAML or JSON object", file)
 		}
-		// UseNumber keeps numbers such as account IDs exactly as written.
+		// UseNumber keeps JSON numbers, such as account IDs, exactly as written. A YAML
+		// number was already converted by YAMLToJSON above, so quote it in YAML.
 		dec := json.NewDecoder(bytes.NewReader(data))
 		dec.UseNumber()
 		if err := dec.Decode(&config); err != nil {

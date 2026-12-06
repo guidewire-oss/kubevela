@@ -174,9 +174,10 @@ type BlueprintReference struct {
 // Type. Exactly one arm must be set.
 //
 // The union is enforced here, in the schema, as well as in the validating
-// webhook. That is deliberate rather than redundant: the chart ships the webhook
-// off by default, so without these rules a spec whose arm does not match its
-// type is stored and only reported later by the controller as SpecInvalid, which
+// webhook. That is deliberate rather than redundant: the webhook can be turned
+// off, and a job-patch install admits with failurePolicy Ignore until its
+// certificate is patched in, so without these rules a spec whose arm does not
+// match its type is stored and only reported later by the controller as SpecInvalid, which
 // makes kubectl apply look like it succeeded. Each rule names the arm the type
 // requires and forbids the other in one expression, so a mismatched or missing
 // arm is one error rather than several.

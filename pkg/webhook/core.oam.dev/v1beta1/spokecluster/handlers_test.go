@@ -341,7 +341,7 @@ func kubeconfigSecret(kubeconfig string) *corev1.Secret {
 	sc := validKubeconfigSpoke()
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: sc.Spec.Credential.Kubeconfig.SecretRef.Name, Namespace: sc.Namespace},
-		Data:       map[string][]byte{defaultSecretKey: []byte(kubeconfig)},
+		Data:       map[string][]byte{credential.DefaultKubeconfigSecretKey: []byte(kubeconfig)},
 	}
 }
 
@@ -385,7 +385,7 @@ var _ = Describe("ValidatingHandler kubeconfig credential", func() {
 		sc := validKubeconfigSpoke()
 		sc.Spec.Credential.Kubeconfig.SecretRef.Key = "value"
 		secret := kubeconfigSecret(tokenKubeconfig)
-		secret.Data = map[string][]byte{"value": secret.Data[defaultSecretKey]}
+		secret.Data = map[string][]byte{"value": secret.Data[credential.DefaultKubeconfigSecretKey]}
 		resp := handle(sc, secret)
 		gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
 		gomega.Expect(resp.Warnings).To(gomega.BeEmpty())
@@ -490,7 +490,7 @@ var _ = Describe("MutatingHandler", func() {
 		resp := handler.Handle(context.Background(), req)
 
 		gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
-		gomega.Expect(patchValue(resp.Patches, "/spec/credential/kubeconfig/secretRef/key")).To(gomega.Equal(defaultSecretKey))
+		gomega.Expect(patchValue(resp.Patches, "/spec/credential/kubeconfig/secretRef/key")).To(gomega.Equal(credential.DefaultKubeconfigSecretKey))
 
 		// mode, probe knobs, and deletionPolicy are left to the CRD schema
 		// defaults, so the mutating webhook must not patch them.
@@ -522,7 +522,7 @@ var _ = Describe("MutatingHandler", func() {
 
 		gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
 		// The key is still defaulted...
-		gomega.Expect(patchValue(resp.Patches, "/spec/credential/kubeconfig/secretRef/key")).To(gomega.Equal(defaultSecretKey))
+		gomega.Expect(patchValue(resp.Patches, "/spec/credential/kubeconfig/secretRef/key")).To(gomega.Equal(credential.DefaultKubeconfigSecretKey))
 		// ...but probeIntervalSeconds is never touched, so the explicit 0 survives
 		// for the apiserver's schema minimum to reject.
 		for _, p := range resp.Patches {

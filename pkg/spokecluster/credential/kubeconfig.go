@@ -37,9 +37,9 @@ import (
 )
 
 // kubeconfigRefreshLead is how long before a JWT exp or client-cert NotAfter the
-// controller rematerializes. Matching the AWS token lead keeps projected SA tokens
-// and short-lived certs from being served into their last two minutes, and lets
-// an ExternalSecret rotation land before the previous credential dies.
+// controller rematerializes. It keeps projected SA tokens and short-lived certs
+// from being served into their last two minutes, and lets an ExternalSecret
+// rotation land before the previous credential dies.
 const kubeconfigRefreshLead = 2 * time.Minute
 
 // DefaultKubeconfigSecretKey is the Secret data key used when the credential does not name one.

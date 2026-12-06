@@ -55,7 +55,7 @@ rules:
     resources: ["apiservices"]
     resourceNames: ["v1alpha1.cluster.core.oam.dev"]
     verbs: ["get"]
-  # Spoke probe (/healthz) and discovery (/version, node info) are GETs routed through the
+  # Spoke probe (/apis) and discovery (/version, node info) are GETs routed through the
   # cluster-gateway proxy subresource.
   - apiGroups: ["cluster.core.oam.dev"]
     resources: ["clustergateways/proxy"]
