@@ -97,17 +97,18 @@ After a successful probe, vela-cluster-core reads the spoke's inventory into `st
 
 What the hub identity needs on the spoke is in `09-spoke-least-privilege-rbac.yaml`: `get` on `/version`, `get` on namespace `kube-system`, `list` on nodes and pods, and `list` on `nodes` in `metrics.k8s.io`. Usage comes from `metrics.k8s.io`, so **metrics-server is required on every spoke**.
 
-Three reasons are specific to the inventory:
+Four reasons are specific to the inventory:
 
 | Reason | Condition | Meaning |
 |---|---|---|
 | `MetricsUnavailable` | `InfoSynced=False` | `metrics.k8s.io` did not answer. Nodes and capacity are still reported; usage is not. Install metrics-server on the spoke |
 | `InventoryForbidden` | `InfoSynced=False` | The spoke refused one of the reads above. Bind the rules from `09-spoke-least-privilege-rbac.yaml`. The spoke stays `Connected` |
+| `InventoryTooLarge` | `InfoSynced=False` | The spoke has more than 100 000 nodes or running pods, which the inventory does not count past. Retried once per inventory interval |
 | `ClusterIDChanged` | `Connected=False` | The spoke answered with a different `kube-system` UID than before: its endpoint now reaches another cluster. The previous `clusterInfo` is kept |
 
-`ClusterIDChanged` clears in one of two ways. Any change to the SpokeCluster `spec` (for example a new `secretRef`, or a bump of `probeIntervalSeconds` if the new cluster is the one you want) makes the next inventory the new reference. Or the old cluster answers again, which is seen at the next inventory read. A kubeconfig spoke whose source Secret was re-pointed at a new cluster on purpose therefore needs a spec change too, because editing the Secret alone does not change the spec. While `ClusterIDChanged` or `InventoryForbidden` stands, the inventory is still read only once per inventory interval.
+`ClusterIDChanged` clears in one of two ways. Any change to the SpokeCluster `spec` (for example a new `secretRef`, or a bump of `probeIntervalSeconds` if the new cluster is the one you want) makes the next inventory the new reference. Or the old cluster answers again, which is seen at the next inventory read. A kubeconfig spoke whose source Secret was re-pointed at a new cluster on purpose therefore needs a spec change too, because editing the Secret alone does not change the spec. While `ClusterIDChanged`, `InventoryForbidden` or `InventoryTooLarge` stands, the inventory is still read only once per inventory interval.
 
-Every list is paged, 500 items a page and at most 200 pages, with the probe timeout as the deadline of each page; a spoke with more than 100 000 nodes or running pods reports `DiscoveryFailed`. On a large spoke the pod count is the most expensive read, so pods are listed as metadata only.
+Every list is paged, 500 items a page and at most 200 pages, with the probe timeout as the deadline of each page; a spoke with more than 100 000 nodes or running pods reports `InfoSynced=False` with reason `InventoryTooLarge` and is read again once per inventory interval. Each inventory read as a whole is also bounded to one minute. On a large spoke the pod count is the most expensive read, so pods are listed as metadata only.
 
 ## What the kubeconfig must look like
 

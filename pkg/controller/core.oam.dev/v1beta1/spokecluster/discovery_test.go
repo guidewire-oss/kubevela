@@ -740,8 +740,9 @@ var _ = It("DiscoverStopsAtThePageBound", func() {
 	stubRunningPods(0, nil)
 
 	_, err := r.discover(context.Background(), sc, &credential.Materialized{}, time.Millisecond)
-	if err == nil || !strings.Contains(err.Error(), "pages") {
-		t.Fatalf("err = %v, want the page bound named", err)
+	var invErr *inventoryError
+	if !errors.As(err, &invErr) || invErr.reason != reasonInventoryTooLarge || !strings.Contains(err.Error(), "more than 100000 nodes") {
+		t.Fatalf("err = %v, want InventoryTooLarge naming the bound", err)
 	}
 	if pages != maxInventoryPages {
 		t.Errorf("listed %d pages, want %d", pages, maxInventoryPages)
@@ -893,5 +894,36 @@ var _ = It("ListSpokePagesKeepsEarlierPages", func() {
 	}
 	if len(got) != 2 || got[0].Name != "a" || got[0].Usage.Cpu().String() != "100m" {
 		t.Fatalf("collected %s, want page one's item a with 100m kept", toJSON(got))
+	}
+})
+
+// A spoke over the page bound reports InventoryTooLarge, naming the bound, and is not read
+// again before the inventory interval; every inventory pass has one deadline.
+var _ = It("ReconcileSpacesInventoryTooLarge", func() {
+	t := GinkgoT()
+	sc := connectableSpoke("spoke-huge")
+	r := connectedReconciler(t, sc)
+	reads := 0
+	r.discoverFn = func(ctx context.Context, sc *v1beta1.SpokeCluster, _ *credential.Materialized, _ time.Duration) (*v1beta1.SpokeClusterInfo, error) {
+		reads++
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > inventoryPassTimeout {
+			t.Errorf("inventory pass deadline %v (set %v), want at most %s", deadline, ok, inventoryPassTimeout)
+		}
+		return nil, inventoryReadFailed(sc, "running pods", errTooManyPages)
+	}
+
+	for pass := 1; pass <= 3; pass++ {
+		if _, err := reconcileOnce(t, r, sc); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+	}
+	if reads != 1 {
+		t.Errorf("inventory read %d times in three passes, want 1", reads)
+	}
+	latest := readSpoke(t, r, sc)
+	wantCondition(t, latest, v1beta1.SpokeClusterConditionInfoSynced, metav1.ConditionFalse, reasonInventoryTooLarge)
+	cond := meta.FindStatusCondition(latest.Status.Conditions, v1beta1.SpokeClusterConditionInfoSynced)
+	if want := `spoke "spoke-huge" has more than 100000 running pods`; !strings.Contains(cond.Message, want) {
+		t.Errorf("message = %q, want it to contain %q", cond.Message, want)
 	}
 })

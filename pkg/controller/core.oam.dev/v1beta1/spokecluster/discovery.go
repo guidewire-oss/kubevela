@@ -47,11 +47,12 @@ import (
 // and an explicit N/A distinguishes "asked, there is none" from a field nobody populated.
 const regionUnknown = "N/A"
 
-// Reasons the inventory reports. MetricsUnavailable and InventoryForbidden are set on
-// InfoSynced; ClusterIDChanged on Connected.
+// Reasons the inventory reports. MetricsUnavailable, InventoryForbidden and
+// InventoryTooLarge are set on InfoSynced; ClusterIDChanged on Connected.
 const (
 	reasonMetricsUnavailable = "MetricsUnavailable"
 	reasonInventoryForbidden = "InventoryForbidden"
+	reasonInventoryTooLarge  = "InventoryTooLarge"
 	reasonClusterIDChanged   = "ClusterIDChanged"
 )
 
@@ -62,6 +63,10 @@ const (
 	inventoryPageSize = 500
 	maxInventoryPages = 200
 )
+
+// inventoryPassTimeout bounds one whole inventory read, on top of the probe timeout that
+// bounds each request in it.
+const inventoryPassTimeout = time.Minute
 
 // These package variables keep the gateway reads replaceable in unit tests. Production
 // uses the multicluster implementations by default.
@@ -175,7 +180,7 @@ func (r *Reconciler) discover(ctx context.Context, sc *v1beta1.SpokeCluster, m *
 	podCfg.Timeout = timeout
 	running, err := countRunningPods(ctx, sc.Name, podCfg)
 	if err != nil {
-		return nil, inventoryReadFailed(sc, "pods", err)
+		return nil, inventoryReadFailed(sc, "running pods", err)
 	}
 
 	info.Platform = inferPlatform(nodes)
@@ -228,7 +233,8 @@ func (r *Reconciler) listSpokePages(ctx context.Context, timeout time.Duration, 
 }
 
 // errTooManyPages ends a list that did not finish within maxInventoryPages pages.
-var errTooManyPages = fmt.Errorf("more than %d pages of %d items; not read", maxInventoryPages, inventoryPageSize)
+// inventoryReadFailed turns it into InventoryTooLarge.
+var errTooManyPages = errors.New("too many pages")
 
 // summarizeNodes fills the node, CPU, memory and pod-slot parts of info from the node list,
 // and returns the allocatable CPU and memory that usage is measured against.
@@ -339,6 +345,11 @@ func (e *inventoryError) Unwrap() error { return e.err }
 // reports InventoryForbidden: the hub identity lacks RBAC on the spoke, which a retry does
 // not fix.
 func inventoryReadFailed(sc *v1beta1.SpokeCluster, what string, err error) error {
+	if errors.Is(err, errTooManyPages) {
+		return &inventoryError{reason: reasonInventoryTooLarge, err: fmt.Errorf(
+			"spoke %q has more than %d %s; the inventory does not count past that",
+			sc.Name, maxInventoryPages*inventoryPageSize, what)}
+	}
 	err = fmt.Errorf("failed to read %s on spoke %q: %w", what, sc.Name, err)
 	if apierrors.IsForbidden(err) {
 		return &inventoryError{reason: reasonInventoryForbidden, err: err}
@@ -372,7 +383,9 @@ func (r *Reconciler) syncInventory(ctx context.Context, sc *v1beta1.SpokeCluster
 		return
 	}
 	r.inventoryReadAt.Store(client.ObjectKeyFromObject(sc), time.Now())
-	info, err := r.discoverSpoke(ctx, sc, m, latency)
+	passCtx, cancel := context.WithTimeout(ctx, inventoryPassTimeout)
+	info, err := r.discoverSpoke(passCtx, sc, m, latency)
+	cancel()
 	if info == nil {
 		keepChanged()
 	} else {
@@ -404,14 +417,15 @@ func (r *Reconciler) syncInventory(ctx context.Context, sc *v1beta1.SpokeCluster
 		"cluster inventory refreshed")
 }
 
-// inventoryDue reports whether this pass reads the inventory. While ClusterIDChanged or
-// InventoryForbidden stands for the current spec, reads are spaced by the last attempt,
+// inventoryDue reports whether this pass reads the inventory. While ClusterIDChanged,
+// InventoryForbidden or InventoryTooLarge stands for the current spec, reads are spaced by the last attempt,
 // because lastSyncedTime does not move while they stand; neither clears on a retry sooner
 // than that. Otherwise the inventory is read when there is none yet, when it has no cluster
 // ID to compare against, and when the interval has passed since the last successful read.
 func (r *Reconciler) inventoryDue(sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus) bool {
 	if standingCondition(sc, v1beta1.SpokeClusterConditionConnected, reasonClusterIDChanged) != nil ||
-		standingCondition(sc, v1beta1.SpokeClusterConditionInfoSynced, reasonInventoryForbidden) != nil {
+		standingCondition(sc, v1beta1.SpokeClusterConditionInfoSynced, reasonInventoryForbidden) != nil ||
+		standingCondition(sc, v1beta1.SpokeClusterConditionInfoSynced, reasonInventoryTooLarge) != nil {
 		last, ok := r.inventoryReadAt.Load(client.ObjectKeyFromObject(sc))
 		return !ok || time.Since(last.(time.Time)) >= r.inventoryInterval
 	}
