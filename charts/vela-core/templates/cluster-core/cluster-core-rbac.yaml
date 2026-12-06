@@ -103,7 +103,7 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Provider registrations: ConfigMaps labelled cluster.core.oam.dev/cluster-credential-plugin
+  # Provider registrations: ConfigMaps labelled cluster.core.oam.dev/cluster-credential-provider
   # in the cluster-gateway Secret namespace. The SpokeCluster admission webhook reads the
   # CUE schema from one to check a provider spoke's config. It lists them by label through
   # the uncached API reader, so list is the only verb needed: no get, and no watch because

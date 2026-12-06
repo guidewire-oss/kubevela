@@ -240,40 +240,6 @@ clusterCore:
     readOnlyRootFilesystem: true
     runAsNonRoot: true
     runAsUser: 65532
-  ## Credential providers. A provider is a separate pod that cluster-gateway asks for a
-  ## short-lived spoke credential when it proxies a request. vela-cluster-core and
-  ## cluster-gateway hold no cloud identity; the provider's ServiceAccount does.
-  ## Enabling a provider requires featureGates.enableClusterInfrastructure and turns on
-  ## the ClusterCredentialPlugins feature gate of cluster-gateway.
-  providers:
-    ## @param clusterCore.providers.aws.enabled Install the aws credential provider: a Deployment, Service, ServiceAccount, a ClusterRole and binding for TokenReview, serving certificate, allowlist ConfigMap, registration ConfigMap, PodDisruptionBudget and (with clusterCore.networkPolicy.enabled) a NetworkPolicy. Requires featureGates.enableClusterInfrastructure.
-    ## @param clusterCore.providers.aws.image.repository Image repository of the aws credential provider (built from providers/aws in the cluster-gateway repository). Prefixed with imageRegistry.
-    ## @param clusterCore.providers.aws.image.tag Image tag of the aws credential provider.
-    ## @param clusterCore.providers.aws.image.pullPolicy Image pull policy of the aws credential provider.
-    ## @param clusterCore.providers.aws.replicas Replicas of the aws credential provider. It keeps no state and needs no leader election. A PodDisruptionBudget with minAvailable 1 is rendered when this is above 1.
-    ## @param clusterCore.providers.aws.allowedRoles IAM role ARNs the provider may assume. An entry is an exact ARN, or a template in which {cluster} stands for the requesting cluster's name, for example arn:aws:iam::222222222222:role/vela-{cluster}. Empty (the default) refuses every role.
-    ## @param clusterCore.providers.aws.serviceAccount.annotations Annotations for the provider's ServiceAccount. For IRSA set eks.amazonaws.com/role-arn to the hub role. For EKS Pod Identity leave empty and create the association for this ServiceAccount instead.
-    ## @param clusterCore.providers.aws.resources.limits.cpu CPU limit of the aws credential provider
-    ## @param clusterCore.providers.aws.resources.limits.memory Memory limit of the aws credential provider
-    ## @param clusterCore.providers.aws.resources.requests.cpu CPU request of the aws credential provider
-    ## @param clusterCore.providers.aws.resources.requests.memory Memory request of the aws credential provider
-    aws:
-      enabled: false
-      image:
-        repository: oamdev/cluster-gateway-provider-aws
-        tag: latest
-        pullPolicy: IfNotPresent
-      replicas: 2
-      allowedRoles: []
-      serviceAccount:
-        annotations: {}
-      resources:
-        limits:
-          cpu: 200m
-          memory: 128Mi
-        requests:
-          cpu: 20m
-          memory: 32Mi
 
 ## @section MultiCluster parameters
 
@@ -294,7 +260,7 @@ clusterCore:
 ## @param multicluster.clusterGateway.secureTLS.certManager.enabled Whether to enable cert-manager
 ## @param multicluster.clusterGateway.serviceMonitor.enabled Whether to enable service monitor
 ## @param multicluster.clusterGateway.serviceMonitor.additionalLabels Additional labels for service monitor
-## @param multicluster.clusterGateway.credentialPlugins.enabled Start cluster-gateway with the ClusterCredentialPlugins feature gate, which lets it serve gateway Secrets of type Provider by calling a registered credential provider. Forced on when any clusterCore.providers entry is enabled. Set it alone to install a provider by hand, for example the test provider on k3d. Needs a cluster-gateway image that knows the gate; an older image refuses to start on an unknown feature gate.
+## @param multicluster.clusterGateway.credentialProviders.enabled Start cluster-gateway with the ClusterCredentialProviders feature gate, which lets it serve gateway Secrets of type Provider by calling a registered credential provider. A provider is installed from its own chart. Needs a cluster-gateway image that knows the gate; an older image refuses to start on an unknown feature gate.
 multicluster:
   enabled: true
   metrics:
@@ -317,7 +283,7 @@ multicluster:
       limits:
         cpu: 500m
         memory: 200Mi
-    credentialPlugins:
+    credentialProviders:
       enabled: false
     secureTLS:
       enabled: true

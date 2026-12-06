@@ -36,7 +36,7 @@ spec:
             - "apiserver"
             - "--secure-port={{ .Values.multicluster.clusterGateway.port }}"
             - "--secret-namespace={{ .Release.Namespace }}"
-            - "--feature-gates=APIPriorityAndFairness=false,ClientIdentityPenetration={{ .Values.authentication.enabled }}{{ if include "kubevela.clusterGateway.credentialPluginsEnabled" . }},ClusterCredentialPlugins=true{{ end }}"
+            - "--feature-gates=APIPriorityAndFairness=false,ClientIdentityPenetration={{ .Values.authentication.enabled }}{{ if .Values.multicluster.clusterGateway.credentialProviders.enabled }},ClusterCredentialProviders=true{{ end }}"
             - "--cluster-gateway-proxy-config=/etc/proxy-config/config.yaml"
             {{- if .Values.multicluster.clusterGateway.secureTLS.enabled }}
             - "--tls-cert-file={{ .Values.multicluster.clusterGateway.secureTLS.certPath }}/tls.crt"
@@ -205,7 +205,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "kubevela.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
-{{- if include "kubevela.clusterGateway.credentialPluginsEnabled" . }}
+{{- if .Values.multicluster.clusterGateway.credentialProviders.enabled }}
 ---
 # What cluster-gateway needs for the Provider credential type, on top of what it has:
 # read the provider registrations (ConfigMaps in its Secret namespace), and ask for a
@@ -216,7 +216,7 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ include "kubevela.fullname" . }}:cluster-gateway:credential-plugins
+  name: {{ include "kubevela.fullname" . }}:cluster-gateway:credential-providers
   namespace: {{ .Release.Namespace }}
   labels:
   {{- include "kubevela.labels" . | nindent 4 }}
@@ -232,14 +232,14 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ include "kubevela.fullname" . }}:cluster-gateway:credential-plugins
+  name: {{ include "kubevela.fullname" . }}:cluster-gateway:credential-providers
   namespace: {{ .Release.Namespace }}
   labels:
   {{- include "kubevela.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ include "kubevela.fullname" . }}:cluster-gateway:credential-plugins
+  name: {{ include "kubevela.fullname" . }}:cluster-gateway:credential-providers
 subjects:
   - kind: ServiceAccount
     name: {{ include "kubevela.serviceAccountName" . }}

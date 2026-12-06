@@ -73,8 +73,7 @@ Name of the service account vela-cluster-core runs as.
 This is the dedicated account the cluster-core ClusterRole and Role are bound to, so the pod
 always runs with those least-privilege rules rather than inheriting the main controller's
 account (which is bound to cluster-admin unless authentication.enabled is set). It holds no
-cloud identity: a cloud identity belongs to a credential provider's own ServiceAccount (see
-clusterCore.providers).
+cloud identity: a cloud identity belongs to a credential provider's own ServiceAccount.
 
 When serviceAccount.create is false the chart creates no accounts at all, so there is nothing
 dedicated to run as and the configured account is used instead.
@@ -110,45 +109,4 @@ Zero and below disable caching, which restores per-reconcile materialization.
 */}}
 {{- define "kubevela.clusterCore.credentialCacheTTLSeconds" -}}
 {{- int .Values.clusterCore.credentialCacheTTLSeconds -}}
-{{- end -}}
-
-{{/*
-Selector labels of the aws credential provider pods. Deliberately not built on
-kubevela.selectorLabels: those select the vela-core pods, and a Service or NetworkPolicy
-that matched both would send controller traffic to a provider.
-*/}}
-{{- define "kubevela-provider-aws.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "kubevela.name" . }}-provider-aws
-app.kubernetes.io/instance: {{ .Release.Name }}-provider-aws
-{{- end -}}
-
-{{/*
-Name shared by the aws credential provider's ServiceAccount, Deployment and Service.
-*/}}
-{{- define "kubevela.providerAWS.fullname" -}}
-{{- printf "%s-provider-aws" (include "kubevela.fullname" . | trunc 50 | trimSuffix "-") -}}
-{{- end -}}
-
-{{/*
-"true" when any credential provider is enabled in this chart. Add each new provider here.
-*/}}
-{{- define "kubevela.clusterCore.anyProviderEnabled" -}}
-{{- if .Values.clusterCore.providers.aws.enabled -}}true{{- end -}}
-{{- end -}}
-
-{{/*
-"true" when cluster-gateway must run with the ClusterCredentialPlugins feature gate: asked
-for explicitly, or forced on because a provider is enabled. A provider behind a gateway
-with the gate off would be installed and never called.
-*/}}
-{{- define "kubevela.clusterGateway.credentialPluginsEnabled" -}}
-{{- if or .Values.multicluster.clusterGateway.credentialPlugins.enabled (include "kubevela.clusterCore.anyProviderEnabled" .) -}}true{{- end -}}
-{{- end -}}
-
-{{/*
-The ServiceAccount username cluster-gateway calls a credential provider as. In this chart
-cluster-gateway runs under the vela-core ServiceAccount.
-*/}}
-{{- define "kubevela.clusterGateway.callerUsername" -}}
-{{- printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kubevela.serviceAccountName" . | trim) -}}
 {{- end -}}

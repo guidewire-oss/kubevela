@@ -6,12 +6,9 @@ by helm instead of by a pod that never becomes useful.
 {{- if and .Values.featureGates.enableClusterInfrastructure (not .Values.multicluster.enabled) -}}
 {{- fail "featureGates.enableClusterInfrastructure is true but multicluster.enabled is false. vela-cluster-core reaches every SpokeCluster through cluster-gateway and exits at startup when cluster-gateway is not available. Set multicluster.enabled=true, or turn featureGates.enableClusterInfrastructure off." -}}
 {{- end -}}
-{{- if and (include "kubevela.clusterCore.anyProviderEnabled" .) (not .Values.featureGates.enableClusterInfrastructure) -}}
-{{- fail "a credential provider is enabled under clusterCore.providers but featureGates.enableClusterInfrastructure is false. A provider only serves SpokeClusters, which that feature gate turns on. Set featureGates.enableClusterInfrastructure=true, or disable the provider." -}}
-{{- end -}}
-{{- if and .Values.multicluster.clusterGateway.credentialPlugins.enabled (not .Values.multicluster.enabled) -}}
-{{- fail "multicluster.clusterGateway.credentialPlugins.enabled is true but multicluster.enabled is false, so there is no cluster-gateway to turn the ClusterCredentialPlugins feature gate on for. Set multicluster.enabled=true." -}}
+{{- if and .Values.multicluster.clusterGateway.credentialProviders.enabled (not .Values.multicluster.enabled) -}}
+{{- fail "multicluster.clusterGateway.credentialProviders.enabled is true but multicluster.enabled is false, so there is no cluster-gateway to turn the ClusterCredentialProviders feature gate on for. Set multicluster.enabled=true." -}}
 {{- end -}}
 {{- if dig "aws" "serviceAccountRoleArn" "" .Values.clusterCore -}}
-{{- fail "clusterCore.aws.serviceAccountRoleArn is no longer used: vela-cluster-core holds no AWS identity. The identity belongs to the aws credential provider. Remove the value and set clusterCore.providers.aws.serviceAccount.annotations.\"eks.amazonaws.com/role-arn\" (IRSA), or create the EKS Pod Identity association for the provider's ServiceAccount." -}}
+{{- fail "clusterCore.aws.serviceAccountRoleArn is no longer used: vela-cluster-core holds no AWS identity. The identity belongs to the aws credential provider, which is installed from its own chart. Remove the value and bind the identity to the provider's ServiceAccount." -}}
 {{- end -}}
