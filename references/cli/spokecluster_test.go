@@ -619,18 +619,17 @@ var _ = Describe("vela cluster spokes create", func() {
 		Expect(err).To(MatchError(ContainSubstring("already exists")))
 	})
 
-	It("rejects create when neither --kubeconfig, --secret, nor --aws is set", func() {
+	It("rejects create when neither --kubeconfig, --secret, nor --provider is set", func() {
 		err := runSpokeClusterCreate(ctx, fakeClientWith(), &bytes.Buffer{}, spokeClusterCreateOpts{Name: "demo"})
-		Expect(err).To(MatchError(ContainSubstring("--kubeconfig, --secret, or --aws")))
+		Expect(err).To(MatchError(ContainSubstring("--kubeconfig, --secret, or --provider")))
 	})
 
-	It("creates an aws credentialProvider SpokeCluster with no Secret", func() {
+	It("creates a credentialProvider SpokeCluster with no Secret", func() {
 		cli := fakeClientWith()
 		var buf bytes.Buffer
 		Expect(runSpokeClusterCreate(ctx, cli, &buf, spokeClusterCreateOpts{
-			Name: "prod-east", Namespace: "vela-system", AWS: true,
-			AWSRegion: "us-west-2", AWSRoleARN: "arn:aws:iam::111122223333:role/spokecluster-prod-east",
-			AWSExternalID: "us-west-2/111122223333/hub/vela-system/vela-core-cluster-core",
+			Name: "prod-east", Namespace: "vela-system", Provider: "aws",
+			Config: []string{"clusterName=prod-east", "region=us-west-2", "roleArn=arn:aws:iam::111122223333:role/a=b"},
 		})).To(Succeed())
 		Expect(buf.String()).ToNot(ContainSubstring("Created Secret"))
 		Expect(buf.String()).To(ContainSubstring("Created SpokeCluster vela-system/prod-east"))
@@ -639,46 +638,86 @@ var _ = Describe("vela cluster spokes create", func() {
 		Expect(cli.Get(ctx, client.ObjectKey{Namespace: "vela-system", Name: "prod-east"}, &sc)).To(Succeed())
 		Expect(sc.Spec.Credential.Type).To(Equal(v1beta1.CredentialTypeCredentialProvider))
 		Expect(sc.Spec.Credential.Kubeconfig).To(BeNil())
-		Expect(sc.Spec.Credential.CredentialProvider).ToNot(BeNil())
 		Expect(sc.Spec.Credential.CredentialProvider.Name).To(Equal("aws"))
+		Expect(sc.Spec.Credential.CredentialProvider.ConfigFrom).To(BeEmpty())
 		Expect(sc.Spec.Credential.CredentialProvider.Config.Raw).To(MatchJSON(
-			`{"clusterName":"prod-east","region":"us-west-2","roleArn":"arn:aws:iam::111122223333:role/spokecluster-prod-east","externalId":"us-west-2/111122223333/hub/vela-system/vela-core-cluster-core"}`))
+			`{"clusterName":"prod-east","region":"us-west-2","roleArn":"arn:aws:iam::111122223333:role/a=b"}`))
 	})
 
-	It("honors --aws-cluster-name", func() {
+	It("reads --config-file and lets --config override its keys", func() {
+		dir := GinkgoT().TempDir()
+		path := dir + "/config.yaml"
+		Expect(os.WriteFile(path, []byte("region: us-west-2\nclusterName: from-file\naccount: 222222222222\ntags:\n  team: a\n"), 0o600)).To(Succeed())
 		cli := fakeClientWith()
 		Expect(runSpokeClusterCreate(ctx, cli, &bytes.Buffer{}, spokeClusterCreateOpts{
-			Name: "alias", Namespace: "vela-system", AWS: true,
-			AWSClusterName: "prod-west",
-			AWSRegion:      "us-east-1", AWSRoleARN: "arn:aws:iam::1:role/scoped",
-			AWSExternalID: "us-east-1/1/hub/vela-system/vela-core-cluster-core",
+			Name: "demo", Namespace: "vela-system", Provider: "aws",
+			ConfigFile: path, Config: []string{"clusterName=from-flag"},
 		})).To(Succeed())
 		var sc v1beta1.SpokeCluster
-		Expect(cli.Get(ctx, client.ObjectKey{Namespace: "vela-system", Name: "alias"}, &sc)).To(Succeed())
-		Expect(string(sc.Spec.Credential.CredentialProvider.Config.Raw)).To(ContainSubstring(`"clusterName":"prod-west"`))
+		Expect(cli.Get(ctx, client.ObjectKey{Namespace: "vela-system", Name: "demo"}, &sc)).To(Succeed())
+		Expect(sc.Spec.Credential.CredentialProvider.Config.Raw).To(MatchJSON(
+			`{"region":"us-west-2","clusterName":"from-flag","account":222222222222,"tags":{"team":"a"}}`))
 	})
 
-	It("rejects --aws mixed with --kubeconfig or --secret", func() {
-		err := runSpokeClusterCreate(ctx, fakeClientWith(), &bytes.Buffer{}, spokeClusterCreateOpts{
-			Name: "demo", AWS: true, SecretName: "existing",
-			AWSRegion: "us-west-2", AWSRoleARN: "arn:aws:iam::1:role/x",
-		})
-		Expect(err).To(MatchError(ContainSubstring("--aws cannot be used with --kubeconfig or --secret")))
+	It("turns --config-from into configFrom references in order, with no inline config", func() {
+		cli := fakeClientWith()
+		Expect(runSpokeClusterCreate(ctx, cli, &bytes.Buffer{}, spokeClusterCreateOpts{
+			Name: "demo", Namespace: "vela-system", Provider: "aws",
+			ConfigFrom: []string{"configmap/account-a", "secret/shared:aws"},
+		})).To(Succeed())
+		var sc v1beta1.SpokeCluster
+		Expect(cli.Get(ctx, client.ObjectKey{Namespace: "vela-system", Name: "demo"}, &sc)).To(Succeed())
+		p := sc.Spec.Credential.CredentialProvider
+		Expect(p.Config).To(BeNil())
+		Expect(p.ConfigFrom).To(Equal([]v1beta1.ConfigSource{
+			{ConfigMapRef: &v1beta1.ConfigKeyRef{Name: "account-a"}},
+			{SecretRef: &v1beta1.ConfigKeyRef{Name: "shared", Key: "aws"}},
+		}))
 	})
 
-	It("rejects --aws without region or role", func() {
+	DescribeTable("rejects bad provider flags",
+		func(opts spokeClusterCreateOpts, want string) {
+			opts.Name = "demo"
+			err := runSpokeClusterCreate(ctx, fakeClientWith(), &bytes.Buffer{}, opts)
+			Expect(err).To(MatchError(ContainSubstring(want)))
+		},
+		Entry("provider with a kubeconfig Secret",
+			spokeClusterCreateOpts{Provider: "aws", SecretName: "existing"}, "--provider cannot be used with --kubeconfig or --secret"),
+		Entry("config without a provider",
+			spokeClusterCreateOpts{SecretName: "existing", Config: []string{"a=b"}}, "need --provider"),
+		Entry("config-from without a provider",
+			spokeClusterCreateOpts{ConfigFrom: []string{"configmap/a"}}, "need --provider"),
+		Entry("config without =",
+			spokeClusterCreateOpts{Provider: "aws", Config: []string{"region"}}, `--config "region": want key=value`),
+		Entry("config with an empty key",
+			spokeClusterCreateOpts{Provider: "aws", Config: []string{"=x"}}, "want key=value"),
+		Entry("config-from of another kind",
+			spokeClusterCreateOpts{Provider: "aws", ConfigFrom: []string{"pod/a"}}, "want configmap/<name>[:key] or secret/<name>[:key]"),
+		Entry("config-from without a name",
+			spokeClusterCreateOpts{Provider: "aws", ConfigFrom: []string{"secret/:key"}}, "want configmap/<name>[:key] or secret/<name>[:key]"),
+		Entry("missing config file",
+			spokeClusterCreateOpts{Provider: "aws", ConfigFile: "/nonexistent/config.yaml"}, "failed to read --config-file"),
+	)
+
+	It("rejects a --config-file that is not an object", func() {
+		path := GinkgoT().TempDir() + "/config.yaml"
+		Expect(os.WriteFile(path, []byte("- a\n- b\n"), 0o600)).To(Succeed())
 		err := runSpokeClusterCreate(ctx, fakeClientWith(), &bytes.Buffer{}, spokeClusterCreateOpts{
-			Name: "demo", AWS: true,
+			Name: "demo", Provider: "aws", ConfigFile: path,
 		})
-		Expect(err).To(MatchError(ContainSubstring("--aws requires --aws-region and --aws-role-arn")))
+		Expect(err).To(MatchError(ContainSubstring("must hold a YAML or JSON object")))
 	})
 
-	It("rejects --aws without external id", func() {
-		err := runSpokeClusterCreate(ctx, fakeClientWith(), &bytes.Buffer{}, spokeClusterCreateOpts{
-			Name: "demo", AWS: true,
-			AWSRegion: "us-west-2", AWSRoleARN: "arn:aws:iam::1:role/x",
-		})
-		Expect(err).To(MatchError(ContainSubstring("--aws requires --aws-external-id")))
+	It("registers the provider flags and no --aws flags", func() {
+		cmd := newSpokeClusterCreateCommand(&common.Args{})
+		for _, name := range []string{"provider", "config", "config-file", "config-from"} {
+			Expect(cmd.Flags().Lookup(name)).ToNot(BeNil(), name)
+		}
+		for _, name := range []string{"aws", "aws-region", "aws-role-arn", "aws-cluster-name", "aws-external-id"} {
+			Expect(cmd.Flags().Lookup(name)).To(BeNil(), name)
+		}
+		Expect(cmd.Flags().Set("config", "a=1,b=2")).To(Succeed())
+		Expect(cmd.Flags().GetStringArray("config")).To(Equal([]string{"a=1,b=2"}))
 	})
 
 	It("rejects --kubeconfig when the target Secret already exists", func() {
@@ -715,14 +754,22 @@ var _ = Describe("vela cluster spokes create", func() {
 		Expect(spokeUsesKubeconfigSecret(provider, "demo-kubeconfig")).To(BeFalse())
 	})
 
-	It("shows the provider name as the auth of a provider spoke", func() {
-		for name, want := range map[string]string{"aws": "aws", "test": "test"} {
-			sc := newSpokeCluster("demo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
-			sc.Spec.Credential.CredentialProvider = &v1beta1.CredentialProviderCredential{Name: name}
-			var buf bytes.Buffer
-			printSpokeCluster(sc, &buf)
-			Expect(buf.String()).To(ContainSubstring("Auth:       " + want + "\n"))
-		}
+	It("shows kubeconfig or provider:<name> as the auth", func() {
+		kc := newSpokeCluster("kc", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeKubeconfig)
+		var buf bytes.Buffer
+		printSpokeCluster(kc, &buf)
+		Expect(buf.String()).To(ContainSubstring("Auth:       kubeconfig\n"))
+
+		sc := newSpokeCluster("demo", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeCredentialProvider)
+		sc.Spec.Credential.CredentialProvider = &v1beta1.CredentialProviderCredential{Name: "aws"}
+		buf.Reset()
+		printSpokeCluster(sc, &buf)
+		Expect(buf.String()).To(ContainSubstring("Auth:       provider:aws\n"))
+
+		buf.Reset()
+		Expect(runSpokeClusterList(ctx, fakeClientWith(kc, sc), "vela-system", false, &buf, "table")).To(Succeed())
+		Expect(buf.String()).To(MatchRegexp(`demo\s+vela-system\s+connect\s+provider:aws\s`))
+		Expect(buf.String()).To(MatchRegexp(`kc\s+vela-system\s+connect\s+kubeconfig\s`))
 	})
 
 	It("rejects an unknown deletion policy", func() {

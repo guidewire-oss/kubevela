@@ -17,6 +17,7 @@ limitations under the License.
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -39,7 +40,6 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
-	"github.com/oam-dev/kubevela/pkg/spokecluster/credential"
 	"github.com/oam-dev/kubevela/pkg/utils/common"
 )
 
@@ -185,7 +185,7 @@ func renderSpokeClusterTable(list *v1beta1.SpokeClusterList, out io.Writer, wide
 			sc.Name,
 			sc.Namespace,
 			string(sc.Spec.Mode),
-			credential.ProviderName(sc.Spec.Credential),
+			authField(sc.Spec.Credential),
 			clusterInfoField(sc, func(ci *v1beta1.SpokeClusterInfo) string { return ci.KubernetesVersion }),
 			nodesField(sc),
 			clusterInfoField(sc, func(ci *v1beta1.SpokeClusterInfo) string { return ci.Platform }),
@@ -400,7 +400,7 @@ func printSpokeCluster(sc *v1beta1.SpokeCluster, out io.Writer) {
 	fmt.Fprintf(out, "Name:       %s\n", sc.Name)
 	fmt.Fprintf(out, "Namespace:  %s\n", sc.Namespace)
 	fmt.Fprintf(out, "Mode:       %s\n", string(sc.Spec.Mode))
-	fmt.Fprintf(out, "Auth:       %s\n", credential.ProviderName(sc.Spec.Credential))
+	fmt.Fprintf(out, "Auth:       %s\n", authField(sc.Spec.Credential))
 	fmt.Fprintf(out, "Connection: %s\n", connectionString(sc))
 
 	if ci := sc.Status.ClusterInfo; ci != nil {
@@ -425,6 +425,14 @@ func printSpokeCluster(sc *v1beta1.SpokeCluster, out io.Writer) {
 	}
 }
 
+// authField is the AUTH column: kubeconfig, or provider:<name> for a provider spoke.
+func authField(cred v1beta1.CredentialSpec) string {
+	if cred.CredentialProvider != nil {
+		return "provider:" + cred.CredentialProvider.Name
+	}
+	return string(cred.Type)
+}
+
 // orDash returns s, or "-" when s is empty.
 func orDash(s string) string {
 	if s == "" {
@@ -442,33 +450,36 @@ type spokeClusterCreateOpts struct {
 	KubeconfigPath string
 	SecretName     string
 	DeletionPolicy v1beta1.SpokeDeletionPolicy
-	AWS            bool
-	AWSClusterName string
-	AWSRegion      string
-	AWSRoleARN     string
-	AWSExternalID  string
+	Provider       string
+	Config         []string
+	ConfigFile     string
+	ConfigFrom     []string
 }
 
 // newSpokeClusterCreateCommand creates a SpokeCluster from a kubeconfig file,
-// an existing Secret, or AWS cloud-native identity.
+// an existing Secret, or a credential provider.
 func newSpokeClusterCreateCommand(c *common.Args) *cobra.Command {
-	var kubeconfigPath, secretName, deletionPolicy, namespace string
-	var awsClusterName, awsRegion, awsRoleARN, awsExternalID string
-	var aws bool
+	var kubeconfigPath, secretName, deletionPolicy, namespace, provider, configFile string
+	var config, configFrom []string
 	var timeout time.Duration
 	cmd := &cobra.Command{
 		Use:   "create <name>",
-		Short: "Create a SpokeCluster from a kubeconfig, an existing Secret, or AWS.",
+		Short: "Create a SpokeCluster from a kubeconfig, an existing Secret, or a credential provider.",
 		Long: "Create a SpokeCluster in connect mode. With --kubeconfig, writes a Secret " +
-			"unless --secret names an existing one. With --aws, writes no Secret; the " +
-			"aws credential provider assumes --aws-role-arn and mints an EKS token on request.",
+			"unless --secret names an existing one. With --provider, writes no Secret; the named " +
+			"credential provider gets the spoke's credential through cluster-gateway on request, " +
+			"and the provider's registration schema defines what --config may hold.",
 		Example: "# Create from a kubeconfig file (writes Secret <name>-kubeconfig)\n" +
 			"> vela cluster spokes create my-spoke --kubeconfig ./spoke.kubeconfig\n" +
 			"# Point at an existing Secret in the same namespace\n" +
 			"> vela cluster spokes create my-spoke --secret my-kubeconfig\n" +
-			"# EKS via Pod Identity (no Secret). clusterName defaults to <name>.\n" +
-			"> vela cluster spokes create prod-east --aws --aws-region us-west-2 \\\n" +
-			"    --aws-role-arn arn:aws:iam::111122223333:role/spokecluster-prod-east",
+			"# A credential provider, config given inline (no Secret)\n" +
+			"> vela cluster spokes create prod-east --provider aws --config clusterName=prod-east \\\n" +
+			"    --config region=us-west-2 --config roleArn=arn:aws:iam::111122223333:role/vela-prod-east \\\n" +
+			"    --config externalId=us-west-2/111111111111/hub1/vela-system/credential-provider-aws\n" +
+			"# Shared settings from a ConfigMap, the rest from a file\n" +
+			"> vela cluster spokes create prod-west --provider aws \\\n" +
+			"    --config-from configmap/aws-account-111122223333 --config-file ./prod-west.yaml",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			policy, err := parseSpokeDeletionPolicy(deletionPolicy)
@@ -487,11 +498,10 @@ func newSpokeClusterCreateCommand(c *common.Args) *cobra.Command {
 				KubeconfigPath: kubeconfigPath,
 				SecretName:     secretName,
 				DeletionPolicy: policy,
-				AWS:            aws,
-				AWSClusterName: awsClusterName,
-				AWSRegion:      awsRegion,
-				AWSRoleARN:     awsRoleARN,
-				AWSExternalID:  awsExternalID,
+				Provider:       provider,
+				Config:         config,
+				ConfigFile:     configFile,
+				ConfigFrom:     configFrom,
 			})
 		},
 	}
@@ -501,16 +511,15 @@ func newSpokeClusterCreateCommand(c *common.Args) *cobra.Command {
 		"Path to a kubeconfig file. Creates a Secret from it unless --secret names an existing one.")
 	cmd.Flags().StringVar(&secretName, "secret", "",
 		"Existing Secret name, or the name to write when --kubeconfig is also set. Defaults to <name>-kubeconfig.")
-	cmd.Flags().BoolVar(&aws, "aws", false,
-		"Create an AWS/EKS SpokeCluster. No Secret is written. Requires --aws-region, --aws-role-arn, and --aws-external-id.")
-	cmd.Flags().StringVar(&awsRegion, "aws-region", "",
-		"EKS region. Required with --aws.")
-	cmd.Flags().StringVar(&awsRoleARN, "aws-role-arn", "",
-		"IAM role the aws credential provider assumes to reach the spoke. Required with --aws.")
-	cmd.Flags().StringVar(&awsClusterName, "aws-cluster-name", "",
-		"EKS cluster name. Defaults to the SpokeCluster name.")
-	cmd.Flags().StringVar(&awsExternalID, "aws-external-id", "",
-		"STS external ID for the role assumption. Required with --aws; must match the role trust policy Condition.")
+	cmd.Flags().StringVar(&provider, "provider", "",
+		"Name of the credential provider that resolves the spoke's credential. No Secret is written.")
+	cmd.Flags().StringArrayVar(&config, "config", nil,
+		"Provider config entry as key=value; the value is a string. Repeatable. Wins over --config-file.")
+	cmd.Flags().StringVar(&configFile, "config-file", "",
+		"Path to a YAML or JSON object used as the provider config.")
+	cmd.Flags().StringArrayVar(&configFrom, "config-from", nil,
+		"Shared provider config from configmap/<name>[:key] or secret/<name>[:key] in the SpokeCluster "+
+			"namespace (key defaults to config). Repeatable; merged in order, then the inline config.")
 	cmd.Flags().StringVar(&deletionPolicy, "deletion-policy", string(v1beta1.SpokeDeletionPolicyDetach),
 		"Fate of the gateway registration on delete. One of: detach, orphan.")
 	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Second,
@@ -606,41 +615,93 @@ func runSpokeClusterCreate(ctx context.Context, k8sClient client.Client, out io.
 // buildCreateCredential picks the credential arm from create flags.
 func buildCreateCredential(opts spokeClusterCreateOpts) (v1beta1.CredentialSpec, error) {
 	kubeconfigMode := opts.KubeconfigPath != "" || opts.SecretName != ""
-	if opts.AWS && kubeconfigMode {
-		return v1beta1.CredentialSpec{}, errors.New("--aws cannot be used with --kubeconfig or --secret")
-	}
-	if !opts.AWS && !kubeconfigMode {
-		return v1beta1.CredentialSpec{}, errors.New("provide --kubeconfig, --secret, or --aws")
-	}
-	if !opts.AWS {
+	providerConfigSet := len(opts.Config) > 0 || opts.ConfigFile != "" || len(opts.ConfigFrom) > 0
+	switch {
+	case opts.Provider != "" && kubeconfigMode:
+		return v1beta1.CredentialSpec{}, errors.New("--provider cannot be used with --kubeconfig or --secret")
+	case opts.Provider == "" && providerConfigSet:
+		return v1beta1.CredentialSpec{}, errors.New("--config, --config-file and --config-from need --provider")
+	case opts.Provider == "" && !kubeconfigMode:
+		return v1beta1.CredentialSpec{}, errors.New("provide --kubeconfig, --secret, or --provider")
+	case opts.Provider == "":
 		return v1beta1.CredentialSpec{Type: v1beta1.CredentialTypeKubeconfig}, nil
 	}
-	if opts.AWSRegion == "" || opts.AWSRoleARN == "" {
-		return v1beta1.CredentialSpec{}, errors.New("--aws requires --aws-region and --aws-role-arn")
+	config, err := providerConfig(opts.ConfigFile, opts.Config)
+	if err != nil {
+		return v1beta1.CredentialSpec{}, err
 	}
-	if opts.AWSExternalID == "" {
-		return v1beta1.CredentialSpec{}, errors.New("--aws requires --aws-external-id (must match the role trust policy Condition)")
-	}
-	clusterName := opts.AWSClusterName
-	if clusterName == "" {
-		clusterName = opts.Name
-	}
-	config, err := json.Marshal(map[string]string{
-		"clusterName": clusterName,
-		"region":      opts.AWSRegion,
-		"roleArn":     opts.AWSRoleARN,
-		"externalId":  opts.AWSExternalID,
-	})
+	configFrom, err := parseConfigFrom(opts.ConfigFrom)
 	if err != nil {
 		return v1beta1.CredentialSpec{}, err
 	}
 	return v1beta1.CredentialSpec{
 		Type: v1beta1.CredentialTypeCredentialProvider,
 		CredentialProvider: &v1beta1.CredentialProviderCredential{
-			Name:   "aws",
-			Config: &runtime.RawExtension{Raw: config},
+			Name:       opts.Provider,
+			Config:     config,
+			ConfigFrom: configFrom,
 		},
 	}, nil
+}
+
+// providerConfig builds the inline provider config from --config-file, then the
+// --config pairs on top. It returns nil when neither is given.
+func providerConfig(file string, pairs []string) (*runtime.RawExtension, error) {
+	if file == "" && len(pairs) == 0 {
+		return nil, nil
+	}
+	config := map[string]any{}
+	if file != "" {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to read --config-file")
+		}
+		data, err = yaml.YAMLToJSON(data)
+		if err != nil {
+			return nil, errors.Wrapf(err, "--config-file %s must hold a YAML or JSON object", file)
+		}
+		// UseNumber keeps numbers such as account IDs exactly as written.
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		if err := dec.Decode(&config); err != nil {
+			return nil, errors.Wrapf(err, "--config-file %s must hold a YAML or JSON object", file)
+		}
+		if config == nil {
+			config = map[string]any{}
+		}
+	}
+	for _, pair := range pairs {
+		key, value, ok := strings.Cut(pair, "=")
+		if !ok || key == "" {
+			return nil, errors.Errorf("--config %q: want key=value", pair)
+		}
+		config[key] = value
+	}
+	raw, err := json.Marshal(config)
+	if err != nil {
+		return nil, err
+	}
+	return &runtime.RawExtension{Raw: raw}, nil
+}
+
+// parseConfigFrom turns configmap/<name>[:key] and secret/<name>[:key] into
+// configFrom items. An empty key is left for the API server to default.
+func parseConfigFrom(refs []string) ([]v1beta1.ConfigSource, error) {
+	var sources []v1beta1.ConfigSource
+	for _, ref := range refs {
+		kind, rest, _ := strings.Cut(ref, "/")
+		name, key, _ := strings.Cut(rest, ":")
+		keyRef := &v1beta1.ConfigKeyRef{Name: name, Key: key}
+		switch {
+		case name != "" && kind == "configmap":
+			sources = append(sources, v1beta1.ConfigSource{ConfigMapRef: keyRef})
+		case name != "" && kind == "secret":
+			sources = append(sources, v1beta1.ConfigSource{SecretRef: keyRef})
+		default:
+			return nil, errors.Errorf("--config-from %q: want configmap/<name>[:key] or secret/<name>[:key]", ref)
+		}
+	}
+	return sources, nil
 }
 
 // spokeUsesKubeconfigSecret reports whether sc's kubeconfig credential names secretName.
