@@ -324,11 +324,6 @@ func resolveGatewaySecretNamespace(discovered, configured string) string {
 	return types.DefaultKubeVelaNS
 }
 
-// stripNonCredentialSecretData drops Secret.Data for objects that are not
-// cluster-gateway credentials. Admission and cluster-gateway TLS Secrets share
-// the gateway namespace with connect Secrets; caching their payloads would keep
-// those keys in process memory for the life of the informer. Metadata is kept
-// so source-kubeconfig watches still enqueue.
 // stripConfigMapMetadata drops labels, annotations and managed fields from a cached
 // ConfigMap: a hub can hold many ConfigMaps, and the configFrom watch maps one to the
 // SpokeClusters that refer to it by namespace and name alone.
@@ -347,6 +342,11 @@ func stripConfigMapMetadata(obj interface{}) (interface{}, error) {
 	return out, nil
 }
 
+// stripNonCredentialSecretData drops Secret.Data for objects that are not
+// cluster-gateway credentials. Admission and cluster-gateway TLS Secrets share
+// the gateway namespace with connect Secrets; caching their payloads would keep
+// those keys in process memory for the life of the informer. Metadata is kept
+// so source-kubeconfig watches still enqueue.
 func stripNonCredentialSecretData(obj interface{}) (interface{}, error) {
 	secret, ok := obj.(*corev1.Secret)
 	if !ok {
