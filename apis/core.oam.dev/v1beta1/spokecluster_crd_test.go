@@ -171,6 +171,16 @@ var _ = It("SpokeClusterCRD RequiredFields", func() {
 	r.JSONEq(`"connect"`, string(mode.Default.Raw))
 })
 
+// SpokeClusterCRD ProbeTimeoutDefault asserts the schema defaults
+// spec.probeTimeoutSeconds to 10, the same value the controller falls back to.
+var _ = It("SpokeClusterCRD ProbeTimeoutDefault", func() {
+	t := GinkgoT()
+	r := require.New(t)
+	timeout := v1beta1Schema(t, loadSpokeClusterCRD(t)).Properties["spec"].Properties["probeTimeoutSeconds"]
+	r.NotNil(timeout.Default)
+	r.JSONEq(`10`, string(timeout.Default.Raw))
+})
+
 // TestSpokeClusterCRD_AuthColumnFromSpec asserts the wide AUTH column reads the
 // credential type from spec, not a status field (there is no status.authMethod).
 var _ = It("SpokeClusterCRD AuthColumnFromSpec", func() {

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -135,10 +136,10 @@ var _ = It("DescribeProbeFailureWithoutEndpoint", func() {
 	}
 })
 
-var _ = It("ProbeTimeoutFallsBackToDefault", func() {
+var _ = It("ProbeTimeoutFallsBackToTenSeconds", func() {
 	t := GinkgoT()
 	sc := &v1beta1.SpokeCluster{ObjectMeta: metav1.ObjectMeta{Name: "no-timeout"}}
-	if got := probeTimeout(sc); got != defaultProbeTimeout {
-		t.Errorf("probeTimeout() = %v, want the default %v", got, defaultProbeTimeout)
+	if got := probeTimeout(sc); got != 10*time.Second {
+		t.Errorf("probeTimeout() = %v, want the 10s default", got)
 	}
 })
