@@ -327,6 +327,65 @@ var _ = Describe("ValidatingHandler", func() {
 			gomega.Expect(resp.Result.Message).To(gomega.ContainSubstring("roleArn"))
 		})
 
+		Context("identity", func() {
+			const schema = `{"type":"object","properties":{"clusterName":{"type":"string"},
+			 "identity":{"type":"string","enum":["podIdentity","irsa"]}}}`
+			withIdentities := func(identities string) *corev1.Secret {
+				reg := registration("cluster-credential-provider-aws", "aws", schema)
+				reg.Data["identities"] = []byte(identities)
+				return reg
+			}
+			spokeAsking := func(config string) *v1beta1.SpokeCluster {
+				sc := validProviderSpoke()
+				sc.Spec.Credential.CredentialProvider.Config = &runtime.RawExtension{Raw: []byte(config)}
+				return sc
+			}
+
+			It("admits with a warning a config that asks for an identity the registration does not list", func() {
+				resp := handle(handlerWith(withIdentities("podIdentity")), spokeAsking(`{"clusterName":"spoke-b","identity":"irsa"}`))
+				gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
+				gomega.Expect(resp.Warnings).To(gomega.HaveLen(1))
+				gomega.Expect(resp.Warnings[0]).To(gomega.ContainSubstring(`identity "irsa"`))
+				gomega.Expect(resp.Warnings[0]).To(gomega.ContainSubstring("podIdentity"))
+				gomega.Expect(resp.Warnings[0]).To(gomega.ContainSubstring("ConfigInvalid"))
+			})
+
+			It("warns about an identity that comes from configFrom", func() {
+				sc := spokeAsking(`{"clusterName":"spoke-b"}`)
+				sc.Spec.Credential.CredentialProvider.ConfigFrom = []v1beta1.ConfigSource{
+					{ConfigMapRef: &v1beta1.ConfigKeyRef{Name: "shared", Key: "config"}},
+				}
+				shared := &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: sc.Namespace},
+					Data:       map[string]string{"config": `{"identity":"irsa"}`},
+				}
+				resp := handle(handlerWith(withIdentities("podIdentity"), shared), sc)
+				gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
+				gomega.Expect(resp.Warnings).To(gomega.HaveLen(1))
+				gomega.Expect(resp.Warnings[0]).To(gomega.ContainSubstring(`identity "irsa"`))
+			})
+
+			It("does not warn for a listed identity, an unset identity, or a registration without identities", func() {
+				listed := handle(handlerWith(withIdentities("podIdentity,irsa")), spokeAsking(`{"clusterName":"spoke-b","identity":"irsa"}`))
+				gomega.Expect(listed.Allowed).To(gomega.BeTrue(), "response: %+v", listed.Result)
+				gomega.Expect(listed.Warnings).To(gomega.BeEmpty())
+
+				unset := handle(handlerWith(withIdentities("podIdentity")), spokeAsking(`{"clusterName":"spoke-b"}`))
+				gomega.Expect(unset.Allowed).To(gomega.BeTrue(), "response: %+v", unset.Result)
+				gomega.Expect(unset.Warnings).To(gomega.BeEmpty())
+
+				unlisted := handle(handlerWith(registration("cluster-credential-provider-aws", "aws", schema)), spokeAsking(`{"clusterName":"spoke-b","identity":"irsa"}`))
+				gomega.Expect(unlisted.Allowed).To(gomega.BeTrue(), "response: %+v", unlisted.Result)
+				gomega.Expect(unlisted.Warnings).To(gomega.BeEmpty())
+			})
+
+			It("denies an identity outside the schema's enum before looking at the list", func() {
+				resp := handle(handlerWith(withIdentities("podIdentity")), spokeAsking(`{"clusterName":"spoke-b","identity":"static"}`))
+				gomega.Expect(resp.Allowed).To(gomega.BeFalse())
+				gomega.Expect(resp.Result.Message).To(gomega.ContainSubstring("identity"))
+			})
+		})
+
 		It("does not look up a registration for a kubeconfig spoke", func() {
 			resp := handle(handlerWith(kubeconfigSecret(tokenKubeconfig)), validKubeconfigSpoke())
 			gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)

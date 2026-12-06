@@ -18,8 +18,10 @@ package spokecluster
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 
@@ -206,7 +208,30 @@ func (h *ValidatingHandler) checkProviderConfig(ctx context.Context, provider st
 		path := field.NewPath("spec", "credential", "credentialProvider", "config")
 		return nil, fmt.Errorf("%s: does not match the schema of provider %q: %w", path, provider, configErr)
 	}
-	return nil, nil
+	return unlistedIdentity(registration, config), nil
+}
+
+// unlistedIdentity warns when the config asks for an identity that the
+// registration's identities key does not list. The provider refuses such a
+// call with ConfigInvalid; the warning says so at apply time. A registration
+// without the key does not say which identities it has, and a config without
+// identity takes the provider's default, which the webhook does not know.
+func unlistedIdentity(registration *corev1.Secret, config []byte) []string {
+	listed, ok := registration.Data[credential.RegistrationKeyIdentities]
+	if !ok {
+		return nil
+	}
+	var c struct {
+		Identity string `json:"identity"`
+	}
+	if err := json.Unmarshal(config, &c); err != nil || c.Identity == "" {
+		return nil
+	}
+	if slices.Contains(strings.Split(string(listed), ","), c.Identity) {
+		return nil
+	}
+	return []string{fmt.Sprintf("provider %q has no identity %q (registration %s/%s lists %q); the SpokeCluster will report ConfigInvalid",
+		registration.Labels[credential.LabelKeyProviderRegistration], c.Identity, registration.Namespace, registration.Name, string(listed))}
 }
 
 // validateClusterScopedUniqueness enforces the identity constraint that spans

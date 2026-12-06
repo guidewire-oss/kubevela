@@ -61,6 +61,10 @@ const (
 	// RegistrationKeySchema is the registration Secret data key holding the
 	// provider's config schema (see CheckProviderConfig).
 	RegistrationKeySchema = "schema.json"
+	// RegistrationKeyIdentities is the registration Secret data key listing,
+	// comma-separated, the identities the provider pod has. The webhook warns
+	// when a config asks for an identity it does not list.
+	RegistrationKeyIdentities = "identities"
 
 	// ProviderNameKubeconfig is reserved: a kubeconfig spoke uses type
 	// kubeconfig, never a credential provider of this name.
