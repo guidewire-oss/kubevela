@@ -25,6 +25,7 @@ import (
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -70,6 +71,17 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 		}
 		if errs := h.validateClusterScopedUniqueness(ctx, sc); len(errs) > 0 {
 			return admission.Denied(errs.ToAggregate().Error())
+		}
+		// The credential checks read objects that can change after admission.
+		// An update that leaves the credential alone, such as the controller
+		// releasing its finalizer, must not fail on them; reconcile reports
+		// such a change instead.
+		if req.Operation == admissionv1.Update {
+			old := &v1beta1.SpokeCluster{}
+			if err := h.Decoder.DecodeRaw(req.OldObject, old); err == nil &&
+				apiequality.Semantic.DeepEqual(old.Spec.Credential, sc.Spec.Credential) {
+				return admission.ValidationResponse(true, "")
+			}
 		}
 		validateArm := h.validateProviderConfig
 		if sc.Spec.Credential.Type == v1beta1.CredentialTypeKubeconfig {

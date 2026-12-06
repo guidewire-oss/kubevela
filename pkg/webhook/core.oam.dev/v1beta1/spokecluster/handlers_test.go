@@ -384,6 +384,35 @@ var _ = Describe("ValidatingHandler kubeconfig credential", func() {
 		Entry("no credential", "    username: admin\n", "has no embedded token or client cert/key"),
 	)
 
+	Context("on update", func() {
+		update := func(old, sc *v1beta1.SpokeCluster, objs ...client.Object) admission.Response {
+			h := &ValidatingHandler{Decoder: decoder, Client: fake.NewClientBuilder().WithScheme(testScheme).WithObjects(objs...).Build()}
+			req := newSpokeClusterRequest(sc, admissionv1.Update)
+			raw, err := json.Marshal(old)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			req.OldObject = runtime.RawExtension{Raw: raw}
+			return h.Handle(context.Background(), req)
+		}
+		execSecret := func() *corev1.Secret {
+			return kubeconfigSecret(userKubeconfig("    exec:\n      apiVersion: client.authentication.k8s.io/v1beta1\n      command: aws\n"))
+		}
+
+		It("does not check again when the credential is unchanged, so a finalizer can be released", func() {
+			old := validKubeconfigSpoke()
+			old.Finalizers = []string{"spokecluster.core.oam.dev/finalizer"}
+			resp := update(old, validKubeconfigSpoke(), execSecret())
+			gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
+		})
+
+		It("checks when the credential changes", func() {
+			old := validKubeconfigSpoke()
+			old.Spec.Credential.Kubeconfig.SecretRef.Name = "previous"
+			resp := update(old, validKubeconfigSpoke(), execSecret())
+			gomega.Expect(resp.Allowed).To(gomega.BeFalse())
+			gomega.Expect(resp.Result.Message).To(gomega.ContainSubstring(`with provider "aws" instead`))
+		})
+	})
+
 	It("admits with a warning when the Secret does not exist yet", func() {
 		resp := handle(validKubeconfigSpoke())
 		gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)
