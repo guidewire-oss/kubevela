@@ -78,6 +78,19 @@ var _ = Describe("CheckProviderConfig", func() {
 		Expect(configErr.Error()).NotTo(ContainSubstring("do-not-echo"))
 	})
 
+	DescribeTable("names the field and the error type, never the value",
+		func(schema, config string) {
+			schemaErr, configErr := check(schema, config)
+			Expect(schemaErr).NotTo(HaveOccurred())
+			Expect(configErr).To(MatchError(ContainSubstring("config.a")))
+			Expect(configErr.Error()).NotTo(ContainSubstring("secret-thing"))
+		},
+		Entry("format error", `{"type":"object","properties":{"a":{"type":"string","format":"uuid"}}}`, `{"a":"secret-thing"}`),
+		Entry("messageExpression", `{"type":"object","properties":{"a":{"type":"string",
+		  "x-kubernetes-validations":[{"rule":"self == 'ok'","messageExpression":"'bad value ' + self"}]}}}`, `{"a":"secret-thing"}`),
+		Entry("pattern", `{"type":"object","properties":{"a":{"type":"string","pattern":"^ok$"}}}`, `{"a":"secret-thing"}`),
+	)
+
 	It("gives the same message for the same config", func() {
 		config := `{"clusterName":"","region":"","roleArn":"x","externalId":""}`
 		_, first := check(awsSchema, config)

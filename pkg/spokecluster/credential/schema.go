@@ -56,7 +56,9 @@ import (
 // any depth, a CEL rule under allOf, anyOf, oneOf or not, a CEL rule or
 // message using oldSelf) is a schemaErr, never a silent pass.
 //
-// configErr names the failing fields but not their values.
+// configErr names the failing fields and the error types but not their values,
+// which may come from a Secret. The one text it keeps is a CEL rule's static
+// message.
 func CheckProviderConfig(schema, config []byte) (schemaErr, configErr error) {
 	s, err := compileSchema(schema)
 	if err != nil {
@@ -69,6 +71,9 @@ type providerSchema struct {
 	schema     validation.SchemaValidator
 	structural *structuralschema.Structural
 	cel        *cel.Validator
+	// messages are the static messages of the CEL rules that have no
+	// messageExpression: the only error detail that is known to hold no value.
+	messages map[string]bool
 }
 
 func compileSchema(schemaJSON []byte) (*providerSchema, error) {
@@ -100,19 +105,21 @@ func compileSchema(schemaJSON []byte) (*providerSchema, error) {
 	}
 	// cel.NewValidator keeps compile errors to itself until it runs, so
 	// compile the rules here to fail on a broken one.
-	if err := compileRules(structural, field.NewPath("schema")); err != nil {
+	messages := map[string]bool{}
+	if err := compileRules(structural, field.NewPath("schema"), messages); err != nil {
 		return nil, err
 	}
 	return &providerSchema{
 		schema:     sv,
 		structural: structural,
 		cel:        cel.NewValidator(structural, false, celconfig.PerCallLimit),
+		messages:   messages,
 	}, nil
 }
 
 // compileRules compiles each node's CEL rules with isResourceRoot=false, as
-// cel.NewValidator does.
-func compileRules(s *structuralschema.Structural, path *field.Path) error {
+// cel.NewValidator does, and collects the static rule messages into messages.
+func compileRules(s *structuralschema.Structural, path *field.Path, messages map[string]bool) error {
 	// The validator neither compiles nor runs rules under allOf, anyOf, oneOf
 	// or not.
 	if junctorHasRules(s.ValueValidation) {
@@ -137,20 +144,23 @@ func compileRules(s *structuralschema.Structural, path *field.Path) error {
 		if usesOldSelf(r.Rule) || usesOldSelf(r.MessageExpression) {
 			return fmt.Errorf("%s: CEL rule %d uses oldSelf, which is not supported", rulesPath, i)
 		}
+		if r.MessageExpression == "" && r.Message != "" {
+			messages[r.Message] = true
+		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(s.Properties)) {
 		p := s.Properties[k]
-		if err := compileRules(&p, path.Child("properties", k)); err != nil {
+		if err := compileRules(&p, path.Child("properties", k), messages); err != nil {
 			return err
 		}
 	}
 	if s.Items != nil {
-		if err := compileRules(s.Items, path.Child("items")); err != nil {
+		if err := compileRules(s.Items, path.Child("items"), messages); err != nil {
 			return err
 		}
 	}
 	if s.AdditionalProperties != nil && s.AdditionalProperties.Structural != nil {
-		return compileRules(s.AdditionalProperties.Structural, path.Child("additionalProperties"))
+		return compileRules(s.AdditionalProperties.Structural, path.Child("additionalProperties"), messages)
 	}
 	return nil
 }
@@ -269,6 +279,10 @@ func nestedHasRules(n *structuralschema.NestedValueValidation) bool {
 	return false
 }
 
+// forbiddenPropertySuffix ends the detail the schema validator gives for a key
+// that additionalProperties: false does not allow, after ".<key>".
+const forbiddenPropertySuffix = " in body is a forbidden property"
+
 // validate checks config against the schema and then its CEL rules.
 func (s *providerSchema) validate(config []byte) error {
 	var obj any
@@ -285,13 +299,19 @@ func (s *providerSchema) validate(config []byte) error {
 	if len(errs) == 0 {
 		return nil
 	}
-	// Each error without its value, which may come from a Secret, sorted so
-	// the same config always yields the same message.
+	// Each error as its field and type, sorted so the same config always
+	// yields the same message. Detail is dropped, because a format error and an
+	// evaluated messageExpression quote the value, except a static rule message.
 	msgs := make([]string, 0, len(errs))
 	for _, e := range errs {
-		msg := e.Field + ": " + string(e.Type)
-		if e.Detail != "" {
+		msg := e.Field + ": " + e.Type.String()
+		switch {
+		case s.messages[e.Detail]:
 			msg += ": " + e.Detail
+		case strings.HasSuffix(e.Detail, forbiddenPropertySuffix):
+			// An unknown key is reported on its parent with the key in the detail.
+			// The key is a name, not a value; it is the field path to report.
+			msg = e.Field + strings.TrimSuffix(e.Detail, forbiddenPropertySuffix) + ": forbidden property"
 		}
 		msgs = append(msgs, msg)
 	}
