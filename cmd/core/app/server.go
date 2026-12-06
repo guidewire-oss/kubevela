@@ -215,10 +215,8 @@ func run(ctx context.Context, coreOptions *options.CoreOptions) error {
 			"metricsInterval", coreOptions.MultiCluster.ClusterMetricsInterval)
 		// The direct-mode client reads the cluster-gateway CA once, and cluster-gateway
 		// replaces its CA on its own: restart to trust a new one.
-		if gw := pkgmulticluster.DefaultClusterGatewayClientOptions; gw.URL != "" && gw.CAFile != "" {
-			if err := watchCAFile(ctx, gw.CAFile, servingCertResyncPeriod, stop); err != nil {
-				return err
-			}
+		if _, err := startGatewayCAWatcher(ctx, pkgmulticluster.DefaultClusterGatewayClientOptions, stop); err != nil {
+			return err
 		}
 		if err := setupMultiCluster(ctx, kubeConfig, coreOptions.MultiCluster); err != nil {
 			klog.ErrorS(err, "Failed to setup multi-cluster")
@@ -487,6 +485,19 @@ func retryStartup(ctx context.Context, name string, fn func(context.Context) err
 		return lastErr
 	}
 	return err
+}
+
+// startGatewayCAWatcher restarts the process through stop when the CA file of the
+// direct-mode cluster-gateway client changes. It reports whether it started: only
+// a client with both a gateway URL and a CA file reads the CA.
+func startGatewayCAWatcher(ctx context.Context, opts pkgmulticluster.ClusterGatewayClientOptions, stop func()) (bool, error) {
+	if opts.URL == "" || opts.CAFile == "" {
+		return false, nil
+	}
+	if err := watchCAFile(ctx, opts.CAFile, servingCertResyncPeriod, stop); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // watchCAFile reads file now and calls restart when its content changes later.
