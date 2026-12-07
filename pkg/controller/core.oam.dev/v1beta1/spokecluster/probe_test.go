@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"time"
 
@@ -27,6 +29,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 )
@@ -141,5 +145,24 @@ var _ = It("ProbeTimeoutFallsBackToTenSeconds", func() {
 	sc := &v1beta1.SpokeCluster{ObjectMeta: metav1.ObjectMeta{Name: "no-timeout"}}
 	if got := probeTimeout(sc); got != 10*time.Second {
 		t.Errorf("probeTimeout() = %v, want the 10s default", got)
+	}
+})
+
+var _ = It("ProbeDoesNotMutateTheSharedRestConfig", func() {
+	t := GinkgoT()
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	sc := spoke("spoke-probe", v1beta1.SpokeDeletionPolicyDetach)
+	r := newTestReconciler(t, sc)
+	gv := schema.GroupVersion{Group: "g", Version: "v"}
+	r.Config = &rest.Config{Host: srv.URL, GroupVersion: &gv, NegotiatedSerializer: scheme.Codecs.WithoutConversion()}
+
+	_, _ = r.probe(context.Background(), sc)
+
+	if r.Config.GroupVersion == nil || *r.Config.GroupVersion != gv {
+		t.Errorf("shared config GroupVersion = %v, want %v", r.Config.GroupVersion, gv)
+	}
+	if r.Config.NegotiatedSerializer == nil {
+		t.Error("shared config NegotiatedSerializer was cleared by the probe")
 	}
 })

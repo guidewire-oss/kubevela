@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
@@ -1078,5 +1079,53 @@ var _ = It("SourceKubeconfigSecretPredicateIgnoresGatewaySecrets", func() {
 	labeled.Labels = map[string]string{clustercommon.LabelKeyClusterCredentialType: "ServiceAccountToken"}
 	if sourceKubeconfigSecretPredicate.Update(event.UpdateEvent{ObjectNew: labeled}) {
 		t.Fatal("credential-type labeled gateway Secret should not enqueue")
+	}
+})
+
+var _ = It("UpdateStatusRetriesOnConflict", func() {
+	t := GinkgoT()
+	sc := connectableSpoke("spoke-conflict")
+	r := newTestReconciler(t, sc)
+	attempts := 0
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			attempts++
+			if attempts == 1 {
+				return apierrors.NewConflict(schema.GroupResource{Group: "core.oam.dev", Resource: "spokeclusters"}, obj.GetName(), errors.New("stale"))
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+
+	want := &v1beta1.SpokeClusterStatus{Connection: v1beta1.ConnectionStateConnected}
+	if err := r.updateStatus(context.Background(), sc, want); err != nil {
+		t.Fatalf("updateStatus: %v", err)
+	}
+
+	if attempts != 2 {
+		t.Errorf("status update attempts = %d, want 2 (one conflict, one retry)", attempts)
+	}
+	if got := readSpoke(t, r, sc).Status.Connection; got != v1beta1.ConnectionStateConnected {
+		t.Errorf("persisted status.connection = %q, want %q", got, v1beta1.ConnectionStateConnected)
+	}
+})
+
+var _ = It("ReconcileFailedFinalizerAddWritesNoSecret", func() {
+	t := GinkgoT()
+	sc := connectableSpoke("spoke-nofinalizer")
+	r := connectedReconciler(t, sc)
+	boom := errors.New("update refused")
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+			return boom
+		},
+	})
+
+	if _, err := reconcileOnce(t, r, sc); !errors.Is(err, boom) {
+		t.Fatalf("Reconcile error = %v, want the finalizer update error", err)
+	}
+
+	if secretExists(t, r.Client, sc.Name) {
+		t.Error("gateway secret was written although the finalizer was never persisted")
 	}
 })
