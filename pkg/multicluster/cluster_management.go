@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
+	"github.com/oam-dev/kubevela/pkg/spokecluster/credential"
 	"github.com/oam-dev/kubevela/pkg/utils"
 	cmdutil "github.com/oam-dev/kubevela/pkg/utils/util"
 )
@@ -585,6 +586,18 @@ func DetachCluster(ctx context.Context, cli client.Client, clusterName string, o
 		// explicit about tearing the registration down.
 		uid := clusterSecret.UID
 		if err := cli.Delete(ctx, clusterSecret, client.Preconditions{UID: &uid}); err != nil {
+			return errors.Wrapf(err, "failed to detach cluster %s", clusterName)
+		}
+	case clusterv1alpha1.CredentialType(credential.GatewayCredentialTypeProvider):
+		clusterSecret, err := getMutableClusterSecret(ctx, cli, clusterName)
+		if err != nil {
+			return errors.Wrapf(err, "cluster %s is not mutable now", clusterName)
+		}
+		if _, ok := clusterSecret.Labels[credential.LabelKeyProviderRegistration]; ok {
+			return fmt.Errorf("secret %s is a credential provider registration, not a cluster", clusterName)
+		}
+		uid, rv := clusterSecret.UID, clusterSecret.ResourceVersion
+		if err := cli.Delete(ctx, clusterSecret, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil {
 			return errors.Wrapf(err, "failed to detach cluster %s", clusterName)
 		}
 	case clusterv1alpha1.CredentialTypeOCMManagedCluster:

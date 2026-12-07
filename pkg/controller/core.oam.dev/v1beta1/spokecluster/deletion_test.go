@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 
+	clustercommon "github.com/oam-dev/cluster-gateway/pkg/common"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/pkg/multicluster"
+	"github.com/oam-dev/kubevela/pkg/spokecluster/credential"
 )
 
 // gatewaySecret builds a gateway Secret standing in for one this spoke registered itself:
@@ -197,6 +199,45 @@ var _ = It("ReconcileDeleteUnsetPolicyDetaches", func() {
 	}
 	if containsFinalizer(sc) {
 		t.Error("finalizer was not released")
+	}
+})
+
+func providerGatewaySecret(name string) *corev1.Secret {
+	s := gatewaySecret(name)
+	s.Labels[credentialTypeLabel] = credential.GatewayCredentialTypeProvider
+	s.Labels[clustercommon.LabelKeyClusterEndpointType] = credential.GatewayEndpointTypeConst
+	s.Data = map[string][]byte{credential.GatewaySecretKeyProvider: []byte("aws")}
+	return s
+}
+
+var _ = It("ReconcileDeleteDetachRemovesProviderSecret", func() {
+	t := GinkgoT()
+	sc := deletingSpoke("spoke", v1beta1.SpokeDeletionPolicyDetach)
+	r := newTestReconciler(t, sc, providerGatewaySecret(sc.Name))
+
+	if _, err := r.reconcileDelete(context.Background(), sc); err != nil {
+		t.Fatalf("reconcileDelete returned an unexpected error: %v", err)
+	}
+
+	if secretExists(t, r.Client, sc.Name) {
+		t.Error("provider gateway secret survived a detach deletion, want it removed")
+	}
+	if containsFinalizer(sc) {
+		t.Error("finalizer was not released")
+	}
+})
+
+var _ = It("ReconcileDeleteOrphanKeepsProviderSecret", func() {
+	t := GinkgoT()
+	sc := deletingSpoke("spoke", v1beta1.SpokeDeletionPolicyOrphan)
+	r := newTestReconciler(t, sc, providerGatewaySecret(sc.Name))
+
+	if _, err := r.reconcileDelete(context.Background(), sc); err != nil {
+		t.Fatalf("reconcileDelete returned an unexpected error: %v", err)
+	}
+
+	if !secretExists(t, r.Client, sc.Name) {
+		t.Error("provider gateway secret was removed under the orphan policy, want it kept")
 	}
 })
 
