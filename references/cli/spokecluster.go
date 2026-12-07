@@ -322,6 +322,14 @@ func lastProbeAge(sc *v1beta1.SpokeCluster) string {
 	return duration.HumanDuration(time.Since(sc.Status.LastProbeTime.Time))
 }
 
+// lastSyncedAge renders the age since the inventory was last discovered, "-" when unset.
+func lastSyncedAge(ci *v1beta1.SpokeClusterInfo) string {
+	if ci.LastSyncedTime == nil || ci.LastSyncedTime.IsZero() {
+		return dash
+	}
+	return duration.HumanDuration(time.Since(ci.LastSyncedTime.Time))
+}
+
 // connectionString renders the observed connectivity state, defaulting to Unknown.
 func connectionString(sc *v1beta1.SpokeCluster) string {
 	if sc.Status.Connection == "" {
@@ -472,6 +480,7 @@ func printSpokeCluster(sc *v1beta1.SpokeCluster, out io.Writer) {
 		}
 		fmt.Fprintf(out, "  Endpoint:           %s\n", orDash(ci.APIServerEndpoint))
 		fmt.Fprintf(out, "  Latency:            %s\n", latencyField(sc))
+		fmt.Fprintf(out, "  Last Synced:        %s\n", lastSyncedAge(ci))
 	}
 
 	if len(sc.Status.Conditions) > 0 {

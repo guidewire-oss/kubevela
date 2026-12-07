@@ -330,6 +330,15 @@ var _ = Describe("vela cluster spokes show", func() {
 		Expect(out).To(ContainSubstring("Connected"))
 	})
 
+	It("prints how long ago the inventory was last synced", func() {
+		synced := newSpokeCluster("synced", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeKubeconfig)
+		at := metav1.NewTime(time.Now().Add(-5 * time.Minute))
+		synced.Status.ClusterInfo = &v1beta1.SpokeClusterInfo{ClusterID: "4f6c0d1e", LastSyncedTime: &at}
+		var buf bytes.Buffer
+		Expect(runSpokeClusterShow(ctx, fakeClientWith(synced), "vela-system", "synced", &buf, "table")).To(Succeed())
+		Expect(buf.String()).To(MatchRegexp(`Last Synced:\s+5m`))
+	})
+
 	It("defaults the connection to Unknown when unset", func() {
 		sc := newSpokeCluster("prod", "vela-system", v1beta1.SpokeClusterModeConnect, v1beta1.CredentialTypeKubeconfig)
 		var buf bytes.Buffer
