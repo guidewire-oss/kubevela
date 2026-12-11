@@ -45,3 +45,13 @@ The scripts now run against `atmos-scratch-chub`, the hub that carries the Conne
 Run order on resume (nothing has been run yet after the retarget): `02-iam.sh`, provider values
 upgrade, `01-image.sh`, `03-capi.sh` (jsPolicies on `chub` to Warn first), `04-hub.sh`, `05-defs.sh`,
 `06-spoke.sh`, then 07 and the later slices as in the table above.
+
+### One blueprintRef per SpokeCluster (2026-12-11)
+
+`spec.infraProvisioning` is gone. A SpokeCluster names one blueprint in `spec.blueprintRef`. The
+blueprint has two lists: `provisioning`, the hub-side planes run in list order before the spoke
+exists (the CAPA plane, later the runtime plane), and `planes`, the spoke-side planes dispatched
+once Connected. `05-defs.sh` creates `<spoke>-platform` with the provisioning arm only;
+`13-planes-clusterinit.sh` re-applies the same blueprint with the spoke planes added. `07-mode-harmony.sh`
+patches only `spec.mode`. `24-scenario6-release-restore.sh` is outdated: an adopt SpokeCluster can no
+longer clear `blueprintRef`.

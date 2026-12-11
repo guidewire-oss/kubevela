@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -139,36 +140,45 @@ func (r *Reconciler) reconcileProvision(ctx context.Context, sc *v1beta1.SpokeCl
 	return r.reconcileConnect(ctx, sc, app, render)
 }
 
-// resolveInfraComponents turns the blueprint and its planes into Application components.
-// Component names are prefixed with the plane name so two planes may both have a
-// component called "cluster". Plane-level dependsOn and revision pins are refused rather
-// than ignored: ClusterPlane has no revisions yet and plane ordering is a later slice.
+// resolveInfraComponents turns the blueprint's provisioning planes into Application
+// components. Component names are prefixed with the plane name so two planes may both have
+// a component called "cluster". The planes run in list order: every component of a plane
+// depends on every component of the plane before it, so the substrate plane finishes
+// before the runtime plane applies. Revision pins are refused rather than ignored, because
+// ClusterPlane has no revisions yet.
 func (r *Reconciler) resolveInfraComponents(ctx context.Context, sc *v1beta1.SpokeCluster) ([]common.ApplicationComponent, error) {
-	ip := sc.Spec.InfraProvisioning
-	if ip == nil || ip.BlueprintRef == nil || ip.BlueprintRef.Name == "" {
-		return nil, fmt.Errorf("spec.infraProvisioning.blueprintRef.name is required in mode provision")
+	ref := sc.Spec.BlueprintRef
+	if ref == nil || ref.Name == "" {
+		return nil, fmt.Errorf("spec.blueprintRef.name is required in mode %s", sc.Spec.Mode)
 	}
 	bp := &v1beta1.ClusterBlueprint{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: sc.Namespace, Name: ip.BlueprintRef.Name}, bp); err != nil {
-		return nil, fmt.Errorf("reading ClusterBlueprint %s/%s: %w", sc.Namespace, ip.BlueprintRef.Name, err)
+	if err := r.Get(ctx, client.ObjectKey{Namespace: sc.Namespace, Name: ref.Name}, bp); err != nil {
+		return nil, fmt.Errorf("reading ClusterBlueprint %s/%s: %w", sc.Namespace, ref.Name, err)
+	}
+	if len(bp.Spec.Provisioning) == 0 {
+		return nil, fmt.Errorf("ClusterBlueprint %s has no provisioning planes; mode %s needs the plane that creates the cluster", bp.Name, sc.Spec.Mode)
 	}
 
 	var comps []common.ApplicationComponent
-	for _, p := range bp.Spec.Planes {
-		if len(p.DependsOn) > 0 {
-			return nil, fmt.Errorf("plane %q sets dependsOn; plane-level ordering is not supported for infraProvisioning yet", p.Name)
-		}
+	var previous []string
+	for _, p := range bp.Spec.Provisioning {
 		if p.Ref.Revision != "" {
-			return nil, fmt.Errorf("plane %q pins ref.revision %q; ClusterPlane has no revisions yet", p.Name, p.Ref.Revision)
+			return nil, fmt.Errorf("provisioning plane %q pins ref.revision %q; ClusterPlane has no revisions yet", p.Name, p.Ref.Revision)
 		}
 		plane := &v1beta1.ClusterPlane{}
 		if err := r.Get(ctx, client.ObjectKey{Namespace: sc.Namespace, Name: p.Ref.Name}, plane); err != nil {
-			return nil, fmt.Errorf("reading ClusterPlane %s/%s for plane %q: %w", sc.Namespace, p.Ref.Name, p.Name, err)
+			return nil, fmt.Errorf("reading ClusterPlane %s/%s for provisioning plane %q: %w", sc.Namespace, p.Ref.Name, p.Name, err)
 		}
-		comps = append(comps, planeComponents(plane, p.Name+"-")...)
-	}
-	if len(comps) == 0 {
-		return nil, fmt.Errorf("ClusterBlueprint %s resolves to no components", bp.Name)
+		planeComps := planeComponents(plane, p.Name+"-")
+		for i := range planeComps {
+			for _, dep := range previous {
+				if !slices.Contains(planeComps[i].DependsOn, dep) {
+					planeComps[i].DependsOn = append(planeComps[i].DependsOn, dep)
+				}
+			}
+		}
+		comps = append(comps, planeComps...)
+		previous = componentNames(planeComps)
 	}
 	return comps, nil
 }

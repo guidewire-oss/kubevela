@@ -28,10 +28,12 @@ spec:
     planeRef:
       name: foundation-runtime
   credential:
-    type: aws
-    aws:
-      authMode: podIdentity
-      clusterName: existing-east
-      region: us-west-2
-      roleArn: arn:aws:iam::111122223333:role/spokecluster-existing-east
-      externalId: us-west-2/111122223333/hub-cluster/vela-system/vela-core-cluster-core
+    type: credentialProvider
+    credentialProvider:
+      name: aws
+      config:
+        clusterName: tenant-example-spoke-a
+        region: us-west-2
+        roleArn: arn:aws:iam::111122223333:role/tenant-example-spoke-spoke-a
+        externalId: us-west-2/111122223333/hub-cluster/vela-system/credential-provider-aws
+        identity: podIdentity

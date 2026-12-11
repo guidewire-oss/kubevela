@@ -7,7 +7,13 @@ metadata:
   name: platform-baseline
   namespace: vela-system
 spec:
-  description: clusterInit planes for every spoke, policy and certificates
+  description: CAPA in the provisioning arm; clusterInit planes for every spoke, policy and certificates
+  # Hub-side, in order, before the spoke exists. A connect SpokeCluster that names this
+  # blueprint ignores this arm; a provision or adopt SpokeCluster requires it.
+  provisioning:
+  - name: eks
+    ref:
+      name: eks-capi-foundation
   planes:
   - name: foundation-policy
     ref:

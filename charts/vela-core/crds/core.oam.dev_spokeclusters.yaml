@@ -125,11 +125,13 @@ spec:
             properties:
               blueprintRef:
                 description: |-
-                  BlueprintRef references the ClusterBlueprint revision to dispatch to the
-                  cluster.
-
-                  Phase 2 stub: accepted by admission and ignored. No Phase 1 controller
-                  dispatches it.
+                  BlueprintRef names the one ClusterBlueprint of this spoke, in the SpokeCluster's
+                  namespace. Its provisioning planes are rendered on the hub, in order, to create
+                  (mode provision) or take over (mode adopt) the cluster; its planes are snapshotted
+                  into a ClusterBlueprintRevision and dispatched to the spoke once it is Connected.
+                  Required in modes provision and adopt. In mode connect it is optional and only the
+                  spoke-side planes are used. A revision pins an exact ClusterBlueprintRevision for the
+                  dispatch; the provisioning planes always render from the live blueprint.
                 properties:
                   name:
                     description: Name of the referenced object.
@@ -305,28 +307,6 @@ spec:
                 - retain
                 - delete
                 type: string
-              infraProvisioning:
-                description: |-
-                  InfraProvisioning references the ClusterBlueprint the hub renders into an
-                  Application on itself to create (provision) or claim (adopt) the cluster.
-                  Rejected in connect mode by the CRD's CEL rules and the admission webhook.
-                properties:
-                  blueprintRef:
-                    description: |-
-                      BlueprintRef names the ClusterBlueprint, in the SpokeCluster's namespace,
-                      whose components the hub renders into the infra Application.
-                    properties:
-                      name:
-                        description: Name of the referenced object.
-                        type: string
-                      revision:
-                        description: Revision pins an immutable revision of the referenced
-                          object.
-                        type: string
-                    required:
-                    - name
-                    type: object
-                type: object
               mode:
                 default: connect
                 description: Mode is the cluster lifecycle mode. Defaults to connect
@@ -769,17 +749,15 @@ spec:
           rule: '!self.metadata.name.startsWith(''cluster-credential-provider-'')'
         - message: mode must be 'connect', 'provision' or 'adopt'
           rule: self.spec.mode in ['connect', 'provision', 'adopt']
-        - message: modes 'provision' and 'adopt' require infraProvisioning.blueprintRef
-          rule: self.spec.mode == 'connect' || (has(self.spec.infraProvisioning) &&
-            has(self.spec.infraProvisioning.blueprintRef))
+        - message: modes 'provision' and 'adopt' require blueprintRef; its blueprint
+            carries the provisioning planes
+          rule: self.spec.mode == 'connect' || has(self.spec.blueprintRef)
         - message: mode may only change connect to adopt, provision to adopt, or provision/adopt
             to connect (release)
           rule: self.spec.mode == oldSelf.spec.mode || (oldSelf.spec.mode == 'connect'
             && self.spec.mode == 'adopt') || (oldSelf.spec.mode == 'provision' &&
             self.spec.mode == 'adopt') || (oldSelf.spec.mode in ['provision', 'adopt']
             && self.spec.mode == 'connect')
-        - message: infraProvisioning is only read in modes 'provision' and 'adopt'
-          rule: self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)
     served: true
     storage: true
     subresources:

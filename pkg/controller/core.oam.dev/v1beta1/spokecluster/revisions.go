@@ -89,6 +89,10 @@ func (r *Reconciler) ensureRevisions(ctx context.Context, sc *v1beta1.SpokeClust
 	if err := r.Get(ctx, client.ObjectKey{Namespace: sc.Namespace, Name: ref.Name}, bp); err != nil {
 		return nil, fmt.Errorf("%w: reading ClusterBlueprint %s/%s: %v", errBlueprintUnresolved, sc.Namespace, ref.Name, err)
 	}
+	if len(bp.Spec.Planes) == 0 {
+		// A provisioning-only blueprint: nothing to snapshot or dispatch to the spoke.
+		return nil, nil
+	}
 	bundle := &dispatchBundle{}
 	planes := make([]v1beta1.BlueprintPlaneRevision, 0, len(bp.Spec.Planes))
 	for _, p := range bp.Spec.Planes {

@@ -330,15 +330,6 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 					}},
 				},
 			},
-			{
-				name: "phase-2-provisioning-in-connect-mode",
-				want: "infraProvisioning is only read in modes 'provision' and 'adopt'",
-				spec: SpokeClusterSpec{
-					Mode:              SpokeClusterModeConnect,
-					Credential:        CredentialSpec{Type: CredentialTypeKubeconfig, Kubeconfig: kubeconfigArm()},
-					InfraProvisioning: &InfraProvisioning{BlueprintRef: &BlueprintReference{Name: "infra"}},
-				},
-			},
 		}
 
 		for _, tc := range cases {
@@ -418,7 +409,7 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 
 		By("still admitting the Phase 2 stubs that are deliberately accepted", func() {
 			// blueprintRef and rolloutStrategyRef are inert in Phase 1 but accepted, so
-			// GitOps can land the Phase 2 shape early. Only infraProvisioning is refused.
+			// GitOps can land the Phase 2 shape early.
 			r.NoError(k8sClient.Create(ctx, &SpokeCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "accepted-stubs", Namespace: "vela-system"},
 				Spec: SpokeClusterSpec{
@@ -440,7 +431,7 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 			}
 			r.NoError(k8sClient.Create(ctx, spoke))
 			spoke.Spec.Mode = SpokeClusterModeProvision
-			spoke.Spec.InfraProvisioning = &InfraProvisioning{BlueprintRef: &BlueprintReference{Name: "infra"}}
+			spoke.Spec.BlueprintRef = &BlueprintReference{Name: "infra"}
 			err := k8sClient.Update(ctx, spoke)
 			r.Error(err, "connect to provision is not an allowed mode transition")
 			r.Contains(err.Error(), "release", "the rejection has to spell out the allowed transitions")
@@ -456,7 +447,7 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 			}
 			r.NoError(k8sClient.Create(ctx, spoke))
 			spoke.Spec.Mode = SpokeClusterModeAdopt
-			spoke.Spec.InfraProvisioning = &InfraProvisioning{BlueprintRef: &BlueprintReference{Name: "infra"}}
+			spoke.Spec.BlueprintRef = &BlueprintReference{Name: "infra"}
 			r.NoError(k8sClient.Update(ctx, spoke), "connect to adopt is an allowed mode transition")
 		})
 	})

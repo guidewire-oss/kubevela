@@ -1,14 +1,20 @@
-# The blueprint a SpokeCluster's infraProvisioning.blueprintRef names. For infraProvisioning the
-# blueprint is deliberately thin: one plane, no dependsOn (the renderer rejects plane-level
-# dependsOn and ref.revision for infra until plane revisions exist). Component names in the
-# rendered Application are "<plane name>-<component name>", here "foundation-cluster".
+# The one blueprint a provision or adopt SpokeCluster names in spec.blueprintRef. Its
+# provisioning arm lists the hub-side planes, run in list order on the hub before the spoke
+# exists: the substrate that creates the cluster, and later the runtime the hub pushes onto
+# it. Every component of a provisioning plane depends on every component of the plane before
+# it, so no dependsOn is needed. Component names in the rendered Application are
+# "<plane name>-<component name>", here "eks-cluster". ref.revision is refused: ClusterPlane
+# has no revisions yet.
+#
+# The spoke-side planes go under spec.planes (see 09). A blueprint may hold either list or
+# both; one of them must be non-empty.
 apiVersion: core.oam.dev/v1beta1
 kind: ClusterBlueprint
 metadata:
   name: eks-capi
   namespace: vela-system
 spec:
-  description: One-plane blueprint, the CAPI substrate
-  planes:
-    - name: foundation
+  description: Provisioning arm only, the CAPI substrate
+  provisioning:
+    - name: eks
       ref: {name: eks-capi-foundation}

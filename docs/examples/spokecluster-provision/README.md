@@ -45,7 +45,7 @@ cluster; `delete` removes it with the SpokeCluster.
 | File | What it shows |
 |---|---|
 | `01-clusterplane-eks-capi-foundation.yaml` | The substrate plane: one `eks-capi` component carrying the shared parameter contract |
-| `02-clusterblueprint-eks-capi.yaml` | The blueprint that `infraProvisioning.blueprintRef` points at |
+| `02-clusterblueprint-eks-capi.yaml` | The blueprint `spec.blueprintRef` points at; its `provisioning` arm holds the hub-side planes |
 | `03-spokecluster-provision.yaml` | Create an EKS cluster and connect to it |
 | `04-spokecluster-adopt.yaml` | Claim an existing or retained cluster's substrate objects |
 | `05-clusterplane-foundation-runtime.yaml` | The bootstrap plane: namespaces, Flux, vela-core as a Flux HelmRelease from an OCI chart |

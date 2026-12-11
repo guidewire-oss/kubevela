@@ -94,10 +94,14 @@ spec:
 apiVersion: core.oam.dev/v1beta1
 kind: ClusterBlueprint
 metadata:
-  name: cpspoke1-platform
+  name: $SPOKE-platform
   namespace: $NS
 spec:
-  description: clusterInit planes for $SPOKE, policy and certificates
+  description: $SPOKE: CAPA in the provisioning arm, policy and certificates at clusterInit on the spoke
+  provisioning:
+  - name: eks
+    ref:
+      name: eks-capi-foundation
   planes:
   - name: foundation-policy
     ref:

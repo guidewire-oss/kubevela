@@ -149,12 +149,6 @@ type SpokeClusterSpec struct {
 	// +kubebuilder:default=retain
 	InfraDeletionPolicy InfraDeletionPolicy `json:"infraDeletionPolicy,omitempty"`
 
-	// InfraProvisioning references the ClusterBlueprint the hub renders into an
-	// Application on itself to create (provision) or claim (adopt) the cluster.
-	// Rejected in connect mode by the CRD's CEL rules and the admission webhook.
-	// +optional
-	InfraProvisioning *InfraProvisioning `json:"infraProvisioning,omitempty"`
-
 	// Bootstrap, when set, makes the hub install the spoke's runtime (Flux and vela-core)
 	// by rendering the referenced ClusterPlane into an Application targeted at this spoke
 	// through the gateway. It is read in every mode once the spoke is Connected and is
@@ -162,11 +156,13 @@ type SpokeClusterSpec struct {
 	// +optional
 	Bootstrap *BootstrapSpec `json:"bootstrap,omitempty"`
 
-	// BlueprintRef references the ClusterBlueprint revision to dispatch to the
-	// cluster.
-	//
-	// Phase 2 stub: accepted by admission and ignored. No Phase 1 controller
-	// dispatches it.
+	// BlueprintRef names the one ClusterBlueprint of this spoke, in the SpokeCluster's
+	// namespace. Its provisioning planes are rendered on the hub, in order, to create
+	// (mode provision) or take over (mode adopt) the cluster; its planes are snapshotted
+	// into a ClusterBlueprintRevision and dispatched to the spoke once it is Connected.
+	// Required in modes provision and adopt. In mode connect it is optional and only the
+	// spoke-side planes are used. A revision pins an exact ClusterBlueprintRevision for the
+	// dispatch; the provisioning planes always render from the live blueprint.
 	// +optional
 	BlueprintRef *BlueprintReference `json:"blueprintRef,omitempty"`
 
@@ -177,17 +173,6 @@ type SpokeClusterSpec struct {
 	// reads it.
 	// +optional
 	RolloutStrategyRef *BlueprintReference `json:"rolloutStrategyRef,omitempty"`
-}
-
-// InfraProvisioning names the blueprint the hub renders into a per-cluster
-// Application on itself to create the cluster (mode: provision). The hub owns
-// that Application; the SpokeCluster only mirrors its phase and health in
-// status.provisioning.
-type InfraProvisioning struct {
-	// BlueprintRef names the ClusterBlueprint, in the SpokeCluster's namespace,
-	// whose components the hub renders into the infra Application.
-	// +optional
-	BlueprintRef *BlueprintReference `json:"blueprintRef,omitempty"`
 }
 
 // BlueprintReference points at a KubeVela cluster-infrastructure object by name
@@ -676,9 +661,8 @@ type SpokePodsInfo struct {
 // +kubebuilder:validation:XValidation:rule="self.metadata.name != 'local'",message="name must not be the reserved local cluster name"
 // +kubebuilder:validation:XValidation:rule="!self.metadata.name.startsWith('cluster-credential-provider-')",message="name must not start with cluster-credential-provider-, which is reserved for credential provider registrations"
 // +kubebuilder:validation:XValidation:rule="self.spec.mode in ['connect', 'provision', 'adopt']",message="mode must be 'connect', 'provision' or 'adopt'"
-// +kubebuilder:validation:XValidation:rule="self.spec.mode == 'connect' || (has(self.spec.infraProvisioning) && has(self.spec.infraProvisioning.blueprintRef))",message="modes 'provision' and 'adopt' require infraProvisioning.blueprintRef"
+// +kubebuilder:validation:XValidation:rule="self.spec.mode == 'connect' || has(self.spec.blueprintRef)",message="modes 'provision' and 'adopt' require blueprintRef; its blueprint carries the provisioning planes"
 // +kubebuilder:validation:XValidation:rule="self.spec.mode == oldSelf.spec.mode || (oldSelf.spec.mode == 'connect' && self.spec.mode == 'adopt') || (oldSelf.spec.mode == 'provision' && self.spec.mode == 'adopt') || (oldSelf.spec.mode in ['provision', 'adopt'] && self.spec.mode == 'connect')",message="mode may only change connect to adopt, provision to adopt, or provision/adopt to connect (release)"
-// +kubebuilder:validation:XValidation:rule="self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)",message="infraProvisioning is only read in modes 'provision' and 'adopt'"
 // +genclient
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 

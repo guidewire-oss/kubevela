@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# OUTDATED since the single-blueprintRef change (2026-12-11): a provision or adopt SpokeCluster
+# must keep spec.blueprintRef. Rewrite this scenario as "remove the spoke-side planes from the
+# blueprint" before running it.
 # Scenario 6: clearing spec.blueprintRef removes the platform step and the Dispatched condition; spoke objects stay. Then restore it.
 source /workspaces/oam/cluster-provision-poc/scripts/env.sh >/dev/null 2>&1; unset AWS_PROFILE
 H="kubectl --kubeconfig /tmp/cc-chub1.kubeconfig --request-timeout=15s"; S="kubectl --kubeconfig /tmp/cp-spoke.kubeconfig --request-timeout=15s"

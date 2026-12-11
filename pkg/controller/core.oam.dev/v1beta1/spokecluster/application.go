@@ -183,6 +183,8 @@ func (r *Reconciler) renderApplication(ctx context.Context, sc *v1beta1.SpokeClu
 			rd.platformErr, rd.platformReason = err, reasonBlueprintUnresolved
 		case err != nil:
 			rd.platformErr, rd.platformReason = err, reasonDispatchFailed
+		case bundle == nil:
+			// The blueprint has provisioning planes only; there is no platform step.
 		default:
 			defs, err := r.customDefinitionNames(ctx, sc.Namespace, bundle)
 			if err != nil {

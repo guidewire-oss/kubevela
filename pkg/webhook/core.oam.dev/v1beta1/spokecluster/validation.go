@@ -35,8 +35,8 @@ import (
 // Validate checks a SpokeCluster against the admission policy rules that the
 // structural schema cannot express: connect, provision or adopt mode, the reserved
 // cluster name, the credential union's exactly-one-arm and per-provider required
-// fields, same-namespace kubeconfig secretRef, and infraProvisioning required
-// in provision and adopt modes and forbidden in connect, and a bootstrap block
+// fields, same-namespace kubeconfig secretRef, blueprintRef required in provision and
+// adopt modes, and a bootstrap block
 // that names its ClusterPlane. blueprintRef and rolloutStrategyRef are accepted
 // and ignored. It looks at one object only; the
 // mode transition rule on update lives in ValidateTransition. It has no client or
@@ -71,29 +71,16 @@ func Validate(sc *v1beta1.SpokeCluster) field.ErrorList {
 	// kubeconfig spoke that later moves to a provider then carries no invalid value.
 	errs = append(errs, ValidateSettingAnnotations(sc.Annotations)...)
 
-	// infraProvisioning belongs to the modes where the hub manages infrastructure:
-	// provision, where it is the blueprint the hub renders to create the cluster,
-	// and adopt, where it describes a cluster that already exists so the hub can
-	// take it over. In connect it is forbidden, so a stored object never implies
-	// infrastructure management the hub is not going to do.
-	//
-	// The CRD carries the same two rules in CEL so they hold with the webhook
-	// off. The mode and forbidden-in-connect messages match the CEL messages
-	// exactly; the required check is stricter here (it also rejects an empty
-	// name) and its message differs. The error path is deliberately the leaf,
-	// spec.infraProvisioning.blueprintRef.name, whichever level is missing, so
-	// the table test and kubectl output stay uniform.
+	// provision and adopt need a blueprint: its provisioning planes are what the hub
+	// renders to create (provision) or take over (adopt) the cluster. connect may name a
+	// blueprint too, for the spoke-side planes only. The CRD carries the same rule in CEL
+	// so it holds with the webhook off; the check here is stricter (an empty name is
+	// refused too) and names the leaf, spec.blueprintRef.name.
 	switch sc.Spec.Mode {
 	case v1beta1.SpokeClusterModeProvision, v1beta1.SpokeClusterModeAdopt:
-		if sc.Spec.InfraProvisioning == nil || sc.Spec.InfraProvisioning.BlueprintRef == nil ||
-			sc.Spec.InfraProvisioning.BlueprintRef.Name == "" {
-			errs = append(errs, field.Required(field.NewPath("spec", "infraProvisioning", "blueprintRef", "name"),
-				"modes 'provision' and 'adopt' require the blueprint that describes the cluster"))
-		}
-	default:
-		if sc.Spec.InfraProvisioning != nil {
-			errs = append(errs, field.Forbidden(field.NewPath("spec", "infraProvisioning"),
-				"infraProvisioning is only read in modes 'provision' and 'adopt'"))
+		if sc.Spec.BlueprintRef == nil || sc.Spec.BlueprintRef.Name == "" {
+			errs = append(errs, field.Required(field.NewPath("spec", "blueprintRef", "name"),
+				"modes 'provision' and 'adopt' require the blueprint whose provisioning planes describe the cluster"))
 		}
 	}
 

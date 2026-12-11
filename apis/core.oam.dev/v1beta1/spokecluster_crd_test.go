@@ -273,7 +273,7 @@ var _ = It("SpokeClusterCRD AuthColumnFromSpec", func() {
 })
 
 // The dispatch and health fields the hub controller reads and writes:
-// spec.infraProvisioning.blueprintRef is a name/revision reference,
+// spec.blueprintRef is a name/revision reference,
 // status.dispatchedRevision records the last shipped ClusterBlueprintRevision,
 // status.health projects the pulled spoke Cluster status, and
 // status.provisioning mirrors the infra Application.
@@ -285,12 +285,14 @@ var _ = It("SpokeClusterCRD DispatchAndHealthFields", func() {
 	spec := schema.Properties["spec"]
 	status := schema.Properties["status"]
 
-	// spec.infraProvisioning.blueprintRef is a name/revision BlueprintReference.
-	infra := spec.Properties["infraProvisioning"]
-	infraBlueprint := infra.Properties["blueprintRef"]
-	r.Contains(infraBlueprint.Properties, "name")
-	r.Contains(infraBlueprint.Properties, "revision")
-	r.Equal([]string{"name"}, infraBlueprint.Required)
+	// spec.blueprintRef is the one blueprint reference: a name/revision
+	// BlueprintReference. The former infraProvisioning arm is gone; the blueprint's
+	// own provisioning list carries the hub-side planes.
+	r.NotContains(spec.Properties, "infraProvisioning")
+	blueprint := spec.Properties["blueprintRef"]
+	r.Contains(blueprint.Properties, "name")
+	r.Contains(blueprint.Properties, "revision")
+	r.Equal([]string{"name"}, blueprint.Required)
 
 	// status.dispatchedRevision is the ClusterBlueprintRevision name the dispatch
 	// compares against the snapshot of spec.blueprintRef.
@@ -328,11 +330,12 @@ var _ = It("SpokeClusterCRD Phase1CEL", func() {
 	}
 	r.Contains(rules, "self.metadata.name != 'local'")
 	r.Contains(rules, "self.spec.mode in ['connect', 'provision', 'adopt']")
-	r.Contains(rules, "self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)")
-	r.Contains(rules, "self.spec.mode == 'connect' || (has(self.spec.infraProvisioning) && has(self.spec.infraProvisioning.blueprintRef))")
+	r.Contains(rules, "self.spec.mode == 'connect' || has(self.spec.blueprintRef)")
+	for rule := range rules {
+		r.NotContains(rule, "infraProvisioning", "the infraProvisioning arm is gone")
+	}
 	r.Contains(rules, "self.spec.mode == oldSelf.spec.mode || (oldSelf.spec.mode == 'connect' && self.spec.mode == 'adopt') || (oldSelf.spec.mode == 'provision' && self.spec.mode == 'adopt') || (oldSelf.spec.mode in ['provision', 'adopt'] && self.spec.mode == 'connect')")
 	r.NotContains(rules, "self.spec.mode in ['connect', 'provision']")
-	r.NotContains(rules, "self.spec.mode != 'provision' || (has(self.spec.infraProvisioning) && has(self.spec.infraProvisioning.blueprintRef))")
 })
 
 // The credential union is enforced on the credential schema rather than the root,

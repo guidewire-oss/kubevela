@@ -62,8 +62,9 @@ func v1beta1Version(t GinkgoTInterface, crd *apiextv1.CustomResourceDefinition) 
 
 // assertInfraCRDShape checks what ClusterPlane and ClusterBlueprint share: both
 // are namespaced, in the oam category, have no status subresource (POC shape),
-// and require exactly one list whose items carry a DNS-1123 name half.
-func assertInfraCRDShape(t GinkgoTInterface, crd *apiextv1.CustomResourceDefinition, plural, shortName, listField string) *apiextv1.JSONSchemaProps {
+// and carry a list whose items have a DNS-1123 name half; listRequired says whether
+// the schema requires that list (a blueprint may hold provisioning planes only).
+func assertInfraCRDShape(t GinkgoTInterface, crd *apiextv1.CustomResourceDefinition, plural, shortName, listField string, listRequired bool) *apiextv1.JSONSchemaProps {
 	t.Helper()
 	r := require.New(t)
 	r.Equal(apiextv1.NamespaceScoped, crd.Spec.Scope)
@@ -76,10 +77,14 @@ func assertInfraCRDShape(t GinkgoTInterface, crd *apiextv1.CustomResourceDefinit
 	r.Nil(version.Subresources.Status, "POC shape has no status subresource")
 
 	spec := v1beta1Schema(t, crd).Properties["spec"]
-	r.Contains(spec.Required, listField)
 	list := spec.Properties[listField]
-	r.NotNil(list.MinItems)
-	r.Equal(int64(1), *list.MinItems)
+	if listRequired {
+		r.Contains(spec.Required, listField)
+		r.NotNil(list.MinItems)
+		r.Equal(int64(1), *list.MinItems)
+	} else {
+		r.NotContains(spec.Required, listField)
+	}
 
 	item := list.Items.Schema
 	r.Contains(item.Required, "name")
@@ -97,7 +102,7 @@ var _ = It("ClusterPlaneCRD IsNamespacedAndRequiresComponents", func() {
 	t := GinkgoT()
 	r := require.New(t)
 	crd := loadCRD(t, clusterPlaneCRDPath)
-	component := assertInfraCRDShape(t, crd, "clusterplanes", "cplane", "components")
+	component := assertInfraCRDShape(t, crd, "clusterplanes", "cplane", "components", true)
 	r.Contains(component.Required, "type")
 	r.NotContains(component.Required, "dependsOn")
 	r.NotContains(component.Required, "properties")
@@ -109,7 +114,23 @@ var _ = It("ClusterBlueprintCRD IsNamespacedAndRequiresPlanes", func() {
 	t := GinkgoT()
 	r := require.New(t)
 	crd := loadCRD(t, clusterBlueprintCRDPath)
-	plane := assertInfraCRDShape(t, crd, "clusterblueprints", "cbp", "planes")
+	plane := assertInfraCRDShape(t, crd, "clusterblueprints", "cbp", "planes", false)
+	// A blueprint has two lists: provisioning (hub-side, ordered, no phase) and planes
+	// (spoke-side). Neither is required on its own; a CEL rule demands one of them.
+	spec := v1beta1Schema(t, crd).Properties["spec"]
+	r.NotContains(spec.Required, "provisioning")
+	prov := spec.Properties["provisioning"].Items.Schema
+	r.Equal([]string{"name", "ref"}, prov.Required)
+	r.NotContains(prov.Properties, "phase")
+	r.NotContains(prov.Properties, "dependsOn")
+	r.Equal(dns1123LabelPattern, prov.Properties["name"].Pattern)
+	var eitherList bool
+	for _, v := range spec.XValidations {
+		if v.Rule == "(has(self.provisioning) && size(self.provisioning) > 0) || (has(self.planes) && size(self.planes) > 0)" {
+			eitherList = true
+		}
+	}
+	r.True(eitherList, "spec must require a provisioning plane or a plane")
 	r.Contains(plane.Required, "ref")
 	r.NotContains(plane.Required, "dependsOn")
 	r.Contains(plane.Properties["ref"].Required, "name")

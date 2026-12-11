@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Apply the eks-capi ComponentDefinition, then a ClusterPlane whose single component is the
-# EKS cluster, and the ClusterBlueprint that references it. Addon versions are resolved from
+# EKS cluster, and the one ClusterBlueprint of the spoke with that plane in its provisioning arm. Addon versions are resolved from
 # EKS for the target Kubernetes version so the plane never carries stale pins.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
@@ -46,12 +46,12 @@ spec:
 apiVersion: core.oam.dev/v1beta1
 kind: ClusterBlueprint
 metadata:
-  name: eks-capi
+  name: ${SPOKE}-platform
   namespace: ${NS}
 spec:
-  description: One-plane blueprint, the CAPI substrate
-  planes:
-    - name: foundation
+  description: ${SPOKE}: provisioning arm only (CAPA); 13-planes-clusterinit.sh adds the spoke-side planes
+  provisioning:
+    - name: eks
       ref: {name: eks-capi-foundation}
 EOF
 kubectl apply -f $OUT/plane-eks-capi.yaml

@@ -158,7 +158,7 @@ var _ = Describe("ValidatingHandler", func() {
 
 		updated := validKubeconfigSpoke()
 		updated.Spec.Mode = v1beta1.SpokeClusterModeProvision
-		updated.Spec.InfraProvisioning = &v1beta1.InfraProvisioning{BlueprintRef: &v1beta1.BlueprintReference{Name: "eks-capi"}}
+		updated.Spec.BlueprintRef = &v1beta1.BlueprintReference{Name: "eks-capi"}
 		req := newSpokeClusterUpdateRequest(existing, updated)
 		resp := handler.Handle(context.Background(), req)
 		gomega.Expect(resp.Allowed).To(gomega.BeFalse())
@@ -172,7 +172,7 @@ var _ = Describe("ValidatingHandler", func() {
 
 		updated := validKubeconfigSpoke()
 		updated.Spec.Mode = v1beta1.SpokeClusterModeAdopt
-		updated.Spec.InfraProvisioning = &v1beta1.InfraProvisioning{BlueprintRef: &v1beta1.BlueprintReference{Name: "eks-capi"}}
+		updated.Spec.BlueprintRef = &v1beta1.BlueprintReference{Name: "eks-capi"}
 		req := newSpokeClusterUpdateRequest(existing, updated)
 		resp := handler.Handle(context.Background(), req)
 		gomega.Expect(resp.Allowed).To(gomega.BeTrue(), "response: %+v", resp.Result)

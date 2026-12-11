@@ -85,7 +85,7 @@ echo "policies: $policies"
 case " $policies " in *" take-over "*) echo "ok: take-over policy present";; *) echo "FAIL: take-over policy missing"; FAILS=$((FAILS+1));; esac
 
 step "4 release: adopt to connect"
-kubectl patch $SC $SPOKE -n $NS --type merge -p '{"spec":{"mode":"connect","infraProvisioning":null}}'
+kubectl patch $SC $SPOKE -n $NS --type merge -p '{"spec":{"mode":"connect"}}'
 wait_for "status.provisioning empty and still Connected" 180 released
 wait_for "infra Application gone after release" 120 app_gone
 wait_for "label stripped after release" 120 label_empty
@@ -93,7 +93,7 @@ expect "EKS status after release" "$(eks_status)" ACTIVE
 conditions
 
 step "5 forbidden: connect to provision must be refused"
-if kubectl patch $SC $SPOKE -n $NS --type merge -p '{"spec":{"mode":"provision","infraProvisioning":{"blueprintRef":{"name":"eks-capi"}}}}' 2>$OUT/forbidden.err; then
+if kubectl patch $SC $SPOKE -n $NS --type merge -p '{"spec":{"mode":"provision"}}' 2>$OUT/forbidden.err; then
   echo "FAIL: connect to provision was accepted"; conditions; exit 1
 else
   echo "ok: refused"; cut -c1-300 $OUT/forbidden.err
@@ -101,7 +101,7 @@ else
 fi
 
 step "6 adopt again: connect to adopt"
-kubectl patch $SC $SPOKE -n $NS --type merge -p '{"spec":{"mode":"adopt","infraProvisioning":{"blueprintRef":{"name":"eks-capi"}}}}'
+kubectl patch $SC $SPOKE -n $NS --type merge -p '{"spec":{"mode":"adopt"}}'
 wait_for "Connected with CAPI Cluster labelled sc-$SPOKE-infra" 360 adopted
 echo "policies: $(app_policies)"
 

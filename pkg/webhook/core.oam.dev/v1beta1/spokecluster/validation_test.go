@@ -121,20 +121,16 @@ var _ = Describe("Validate", func() {
 			}
 			gomega.Expect(fields).To(gomega.ContainElement(wantField), "errors: %v", errs.ToAggregate())
 		},
-		Entry("provision mode without infraProvisioning", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
+		Entry("provision mode without blueprintRef", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Spec.Mode = v1beta1.SpokeClusterModeProvision
-		}, "spec.infraProvisioning.blueprintRef.name"),
-		Entry("provision mode with infraProvisioning but no blueprintRef", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.Mode = v1beta1.SpokeClusterModeProvision
-			sc.Spec.InfraProvisioning = &v1beta1.InfraProvisioning{}
-		}, "spec.infraProvisioning.blueprintRef.name"),
+		}, "spec.blueprintRef.name"),
 		Entry("provision mode with an empty blueprintRef name", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Spec.Mode = v1beta1.SpokeClusterModeProvision
-			sc.Spec.InfraProvisioning = &v1beta1.InfraProvisioning{BlueprintRef: &v1beta1.BlueprintReference{}}
-		}, "spec.infraProvisioning.blueprintRef.name"),
-		Entry("adopt mode without infraProvisioning", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
+			sc.Spec.BlueprintRef = &v1beta1.BlueprintReference{}
+		}, "spec.blueprintRef.name"),
+		Entry("adopt mode without blueprintRef", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Spec.Mode = v1beta1.SpokeClusterModeAdopt
-		}, "spec.infraProvisioning.blueprintRef.name"),
+		}, "spec.blueprintRef.name"),
 		Entry("unknown mode", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Spec.Mode = "import"
 		}, "spec.mode"),
@@ -197,11 +193,6 @@ var _ = Describe("Validate", func() {
 				{SecretRef: &v1beta1.ConfigKeyRef{}},
 			}
 		}, "spec.credential.credentialProvider.configFrom[1].secretRef.name"),
-		Entry("infraProvisioning set", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
-			sc.Spec.InfraProvisioning = &v1beta1.InfraProvisioning{
-				BlueprintRef: &v1beta1.BlueprintReference{Name: "infra-a"},
-			}
-		}, "spec.infraProvisioning"),
 		Entry("bootstrap without a planeRef name", validKubeconfigSpoke, func(sc *v1beta1.SpokeCluster) {
 			sc.Spec.Bootstrap = &v1beta1.BootstrapSpec{}
 		}, "spec.bootstrap.planeRef.name"),
@@ -305,14 +296,14 @@ var _ = Describe("Default", func() {
 var _ = It("accepts provision mode with a blueprintRef", func() {
 	sc := validProviderSpoke()
 	sc.Spec.Mode = v1beta1.SpokeClusterModeProvision
-	sc.Spec.InfraProvisioning = &v1beta1.InfraProvisioning{BlueprintRef: &v1beta1.BlueprintReference{Name: "eks-capi"}}
+	sc.Spec.BlueprintRef = &v1beta1.BlueprintReference{Name: "eks-capi"}
 	gomega.Expect(Validate(sc)).To(gomega.BeEmpty())
 })
 
 var _ = It("accepts adopt mode with a blueprintRef", func() {
 	sc := validProviderSpoke()
 	sc.Spec.Mode = v1beta1.SpokeClusterModeAdopt
-	sc.Spec.InfraProvisioning = &v1beta1.InfraProvisioning{BlueprintRef: &v1beta1.BlueprintReference{Name: "eks-capi"}}
+	sc.Spec.BlueprintRef = &v1beta1.BlueprintReference{Name: "eks-capi"}
 	gomega.Expect(Validate(sc)).To(gomega.BeEmpty())
 })
 
@@ -323,7 +314,7 @@ func spokeInMode(mode v1beta1.SpokeClusterMode) *v1beta1.SpokeCluster {
 	sc := validProviderSpoke()
 	sc.Spec.Mode = mode
 	if mode != v1beta1.SpokeClusterModeConnect {
-		sc.Spec.InfraProvisioning = &v1beta1.InfraProvisioning{BlueprintRef: &v1beta1.BlueprintReference{Name: "eks-capi"}}
+		sc.Spec.BlueprintRef = &v1beta1.BlueprintReference{Name: "eks-capi"}
 	}
 	return sc
 }
