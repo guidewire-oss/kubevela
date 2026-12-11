@@ -45,7 +45,7 @@ cluster_planes() { cluster_json | jq -r '.status.planes[]? | "  plane \(.name): 
 cpr_json() { # the spoke's ClusterPlaneRevision for the certs plane: the one the dispatched ClusterBlueprintRevision references, else the newest by creationTimestamp; namespaced, then cluster-scoped
   local p want j
   for p in "/apis/core.oam.dev/$CI_VER/namespaces/$NS" "/apis/core.oam.dev/$CI_VER"; do
-    want=$(spoke_get "$p/clusterblueprintrevisions/$(revision)" | jq -r --arg n "$CERTS_PLANE" '.spec.planes[]? | select(.name==$n) | .planeRevision // empty' 2>/dev/null | grep . || true)
+    want=$(spoke_get "$p/clusterblueprintrevisions/$(revision)" | jq -r --arg n "$CERTS_PLANE" '.spec.spokePlanes[]? | select(.name==$n) | .planeRevision // empty' 2>/dev/null | grep . || true)
     if [ -n "$want" ]; then j=$(spoke_get "$p/clusterplanerevisions/$want" | jq -c 'select(.metadata)' 2>/dev/null); [ -n "$j" ] && { echo "$j"; return; }; fi
     j=$(spoke_get "$p/clusterplanerevisions" | jq -c --arg n "$CERTS_PLANE" '[.items[]? | select(.spec.planeName==$n or .metadata.labels["core.oam.dev/plane-name"]==$n)] | sort_by(.metadata.creationTimestamp) | last // empty' 2>/dev/null)
     [ -n "$j" ] && { echo "$j"; return; }
@@ -169,7 +169,7 @@ wait_for "dispatchedRevision changed from $REV2 after the revert" 300 revision_n
 echo "reverted revision: $(revision)"
 wait_for "SpokeReady True after the revert" 300 spoke_ready
 echo "$CERTS_APP steps=$(certs_app_steps)"
-expect "blueprint plane $CERTS_PLANE has no dependsOn after the revert" "$(kubectl get clusterblueprints.core.oam.dev $BLUEPRINT -n $NS -o json | jq -r --arg n "$CERTS_PLANE" '.spec.planes[] | select(.name==$n) | (.dependsOn // []) | length')" 0
+expect "blueprint plane $CERTS_PLANE has no dependsOn after the revert" "$(kubectl get clusterblueprints.core.oam.dev $BLUEPRINT -n $NS -o json | jq -r --arg n "$CERTS_PLANE" '.spec.spokePlanes[] | select(.name==$n) | (.dependsOn // []) | length')" 0
 
 step "4 final"
 kubectl get $SC -n $NS || true

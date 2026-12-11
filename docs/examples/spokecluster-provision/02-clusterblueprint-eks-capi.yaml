@@ -6,7 +6,7 @@
 # "<plane name>-<component name>", here "eks-cluster". ref.revision is refused: ClusterPlane
 # has no revisions yet.
 #
-# The spoke-side planes go under spec.planes (see 09). A blueprint may hold either list or
+# The spoke-side planes go under spec.spokePlanes (see 09). A blueprint may hold either list or
 # both; one of them must be non-empty.
 apiVersion: core.oam.dev/v1beta1
 kind: ClusterBlueprint

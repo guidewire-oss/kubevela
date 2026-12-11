@@ -74,7 +74,7 @@ spec:
                   plane revisions it pins, so a change in any plane yields a new revision.
                 minLength: 1
                 type: string
-              planes:
+              spokePlanes:
                 description: |-
                   Planes are the blueprint's planes at snapshot time, in order, each pinned
                   to a ClusterPlaneRevision.
@@ -123,7 +123,7 @@ spec:
             required:
             - blueprintName
             - hash
-            - planes
+            - spokePlanes
             type: object
         required:
         - spec

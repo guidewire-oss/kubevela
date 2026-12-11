@@ -116,7 +116,7 @@ func orderPlanes(cl *v1beta1.Cluster, revs map[string]*v1beta1.ClusterBlueprintR
 			continue
 		}
 		var current []string
-		for _, plane := range rev.Spec.Planes {
+		for _, plane := range rev.Spec.SpokePlanes {
 			if plane.Phase != phase {
 				continue
 			}

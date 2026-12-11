@@ -1,0 +1,169 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: clusterblueprints.core.oam.dev
+spec:
+  group: core.oam.dev
+  names:
+    categories:
+    - oam
+    kind: ClusterBlueprint
+    listKind: ClusterBlueprintList
+    plural: clusterblueprints
+    shortNames:
+    - cbp
+    singular: clusterblueprint
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.description
+      name: DESCRIPTION
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ClusterBlueprint is a complete cluster specification made of ClusterPlanes.
+          Phase 2 POC shape: no revisions, no publishing; resolved by name.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: ClusterBlueprintSpec composes planes into a complete cluster
+              specification.
+            properties:
+              description:
+                description: Description is free text for operators.
+                type: string
+              hubPlanes:
+                description: |-
+                  HubPlanes are the hub-side planes, run in list order on the hub before the
+                  spoke is reachable: the substrate that creates the cluster, then the runtime the
+                  hub pushes onto it. Each plane's components depend on every component of the
+                  plane before it, so the order needs no dependsOn. Required for SpokeCluster modes
+                  provision and adopt; a connect SpokeCluster never renders them.
+                items:
+                  description: |-
+                    BlueprintHubPlane is one hub-side plane of a blueprint: the substrate that
+                    creates the cluster, or the runtime the hub installs on it through the gateway. The
+                    hub renders these planes into its own Application, in list order, before the spoke
+                    exists; nothing in this list is ever dispatched to the spoke.
+                  properties:
+                    name:
+                      description: |-
+                        Name is the plane's name within the blueprint and the prefix of every
+                        component name the hub renders from it ("<plane>-<component>", a DNS-1123
+                        label, so each half is capped at 31 characters).
+                      maxLength: 31
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    ref:
+                      description: |-
+                        Ref points at the ClusterPlane in the same namespace as the blueprint.
+                        ClusterPlane has no revisions yet, so a non-empty ref.revision is refused.
+                      properties:
+                        name:
+                          description: Name of the referenced object.
+                          type: string
+                        revision:
+                          description: Revision pins an immutable revision of the
+                            referenced object.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                  required:
+                  - name
+                  - ref
+                  type: object
+                type: array
+              spokePlanes:
+                description: |-
+                  SpokePlanes are the spoke-side planes, composed in order. They are snapshotted into a
+                  ClusterBlueprintRevision and dispatched once the spoke is Connected; the spoke
+                  renders them by lifecycle phase.
+                items:
+                  description: BlueprintPlane is one plane in a blueprint's composition.
+                  properties:
+                    dependsOn:
+                      description: |-
+                        DependsOn names planes of the same blueprint that must be healthy first.
+                        Spoke-side only: the hub orders provisioning planes by their list position.
+                      items:
+                        type: string
+                      type: array
+                    name:
+                      description: |-
+                        Name is the plane's name within the blueprint and the prefix of every
+                        component name the hub renders from it. The rendered Application
+                        component is "<plane>-<component>", which must be a DNS-1123 label, so
+                        each half is capped at 31 characters.
+                      maxLength: 31
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    phase:
+                      default: planeProvisioning
+                      description: |-
+                        Phase is the lifecycle stage the plane belongs to on the spoke. Stages run
+                        in order clusterInit, planeProvisioning, healthValidation; a plane that
+                        names none is plane provisioning.
+                      enum:
+                      - clusterInit
+                      - planeProvisioning
+                      - healthValidation
+                      type: string
+                    ref:
+                      description: |-
+                        Ref points at the ClusterPlane in the same namespace as the blueprint.
+                        ClusterPlane has no revisions yet, so a non-empty ref.revision is refused
+                        rather than ignored.
+                      properties:
+                        name:
+                          description: Name of the referenced object.
+                          type: string
+                        revision:
+                          description: Revision pins an immutable revision of the
+                            referenced object.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                  required:
+                  - name
+                  - ref
+                  type: object
+                type: array
+            type: object
+            x-kubernetes-validations:
+            - message: a blueprint needs at least one hub plane or one spoke plane
+              rule: (has(self.hubPlanes) && size(self.hubPlanes) > 0) || (has(self.spokePlanes)
+                && size(self.spokePlanes) > 0)
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources: {}

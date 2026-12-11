@@ -61,7 +61,7 @@ var _ = It("ResolveInfraComponentsOrdersProvisioningPlanes", func() {
 	bp := &v1beta1.ClusterBlueprint{
 		ObjectMeta: metav1.ObjectMeta{Name: "platform", Namespace: sc.Namespace},
 		Spec: v1beta1.ClusterBlueprintSpec{
-			ClusterProvisioning: []v1beta1.BlueprintProvisioningPlane{
+			HubPlanes: []v1beta1.BlueprintHubPlane{
 				{Name: "eks", Ref: v1beta1.BlueprintReference{Name: "eks-capi-foundation"}},
 				{Name: "runtime", Ref: v1beta1.BlueprintReference{Name: "infra-runtime"}},
 			},
@@ -89,7 +89,7 @@ var _ = It("ResolveInfraComponentsRequiresAProvisioningArm", func() {
 	bp := &v1beta1.ClusterBlueprint{
 		ObjectMeta: metav1.ObjectMeta{Name: "spoke-only", Namespace: sc.Namespace},
 		Spec: v1beta1.ClusterBlueprintSpec{
-			Planes: []v1beta1.BlueprintPlane{{Name: "policy", Ref: v1beta1.BlueprintReference{Name: "foundation-policy"}}},
+			SpokePlanes: []v1beta1.BlueprintPlane{{Name: "policy", Ref: v1beta1.BlueprintReference{Name: "foundation-policy"}}},
 		},
 	}
 	r := newTestReconciler(GinkgoT(), sc, bp)
@@ -106,7 +106,7 @@ var _ = It("ResolveInfraComponentsRefusesAPinnedProvisioningPlane", func() {
 	bp := &v1beta1.ClusterBlueprint{
 		ObjectMeta: metav1.ObjectMeta{Name: "pinned", Namespace: sc.Namespace},
 		Spec: v1beta1.ClusterBlueprintSpec{
-			ClusterProvisioning: []v1beta1.BlueprintProvisioningPlane{
+			HubPlanes: []v1beta1.BlueprintHubPlane{
 				{Name: "eks", Ref: v1beta1.BlueprintReference{Name: "eks-capi-foundation", Revision: "eks-capi-foundation-abc12345"}},
 			},
 		},
@@ -125,7 +125,7 @@ var _ = It("EnsureRevisionsSkipsAProvisioningOnlyBlueprint", func() {
 	bp := &v1beta1.ClusterBlueprint{
 		ObjectMeta: metav1.ObjectMeta{Name: "infra-only", Namespace: sc.Namespace},
 		Spec: v1beta1.ClusterBlueprintSpec{
-			ClusterProvisioning: []v1beta1.BlueprintProvisioningPlane{
+			HubPlanes: []v1beta1.BlueprintHubPlane{
 				{Name: "eks", Ref: v1beta1.BlueprintReference{Name: "eks-capi-foundation"}},
 			},
 		},

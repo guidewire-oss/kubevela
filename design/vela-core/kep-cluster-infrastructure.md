@@ -6938,7 +6938,7 @@ The spoke-side, self-reconciling representation. `vela-cluster-core` reconciles 
 
 | Field                    | Type              | Description                    |
 | ------------------------ | ----------------- | ------------------------------ |
-| `spec.planes`            | []PlaneRef        | Referenced planes with patches |
+| `spec.spokePlanes`            | []PlaneRef        | Referenced planes with patches |
 | `spec.policies`          | []BlueprintPolicy | Blueprint-level policies       |
 | `spec.workflow`          | Workflow          | Deployment workflow            |
 | `status.planes`          | []PlaneStatus     | Per-plane status               |

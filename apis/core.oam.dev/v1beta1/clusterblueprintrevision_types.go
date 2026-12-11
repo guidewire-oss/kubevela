@@ -71,10 +71,10 @@ type ClusterBlueprintRevisionSpec struct {
 	// +optional
 	Description string `json:"description,omitempty"`
 
-	// Planes are the blueprint's planes at snapshot time, in order, each pinned
-	// to a ClusterPlaneRevision.
+	// SpokePlanes are the blueprint's spoke-side planes at snapshot time, in order,
+	// each pinned to a ClusterPlaneRevision.
 	// +kubebuilder:validation:MinItems=1
-	Planes []BlueprintPlaneRevision `json:"planes"`
+	SpokePlanes []BlueprintPlaneRevision `json:"spokePlanes"`
 }
 
 // +kubebuilder:object:root=true

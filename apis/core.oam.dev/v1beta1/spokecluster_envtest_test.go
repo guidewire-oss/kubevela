@@ -604,14 +604,14 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 
 		blueprint := &ClusterBlueprint{
 			ObjectMeta: metav1.ObjectMeta{Name: "phase-default", Namespace: "vela-system"},
-			Spec: ClusterBlueprintSpec{Planes: []BlueprintPlane{
+			Spec: ClusterBlueprintSpec{SpokePlanes: []BlueprintPlane{
 				{Name: "network", Ref: BlueprintReference{Name: "network"}},
 			}},
 		}
 		r.NoError(k8sClient.Create(ctx, blueprint))
 		got := &ClusterBlueprint{}
 		r.NoError(k8sClient.Get(ctx, client.ObjectKeyFromObject(blueprint), got))
-		r.Equal(LifecyclePhasePlaneProvisioning, got.Spec.Planes[0].Phase, "a plane without a phase is plane provisioning")
+		r.Equal(LifecyclePhasePlaneProvisioning, got.Spec.SpokePlanes[0].Phase, "a plane without a phase is plane provisioning")
 	})
 
 	// Anything outside the phase enum is a typo and is refused.
@@ -621,7 +621,7 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 
 		err := k8sClient.Create(ctx, &ClusterBlueprint{
 			ObjectMeta: metav1.ObjectMeta{Name: "phase-nonsense", Namespace: "vela-system"},
-			Spec: ClusterBlueprintSpec{Planes: []BlueprintPlane{
+			Spec: ClusterBlueprintSpec{SpokePlanes: []BlueprintPlane{
 				{Name: "network", Ref: BlueprintReference{Name: "network"}, Phase: LifecyclePhase("nonsense")},
 			}},
 		})
@@ -663,7 +663,7 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 			},
 			Spec: ClusterBlueprintRevisionSpec{
 				BlueprintName: "base", Hash: "def67890",
-				Planes: []BlueprintPlaneRevision{
+				SpokePlanes: []BlueprintPlaneRevision{
 					{Name: "network", Phase: LifecyclePhaseClusterInit, PlaneRevision: "network-abc12345"},
 					{Name: "storage", Phase: LifecyclePhasePlaneProvisioning, PlaneRevision: "storage-abc12345", DependsOn: []string{"network"}},
 				},
@@ -687,7 +687,7 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "base-nophase", Namespace: "vela-system"},
 			Spec: ClusterBlueprintRevisionSpec{
 				BlueprintName: "base", Hash: "nophase0",
-				Planes: []BlueprintPlaneRevision{{Name: "network", PlaneRevision: "network-abc12345"}},
+				SpokePlanes: []BlueprintPlaneRevision{{Name: "network", PlaneRevision: "network-abc12345"}},
 			},
 		})
 		r.Error(err, "the phase enum must refuse the empty string a plane without a phase serializes to")
@@ -705,7 +705,7 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "base-badname", Namespace: "vela-system"},
 			Spec: ClusterBlueprintRevisionSpec{
 				BlueprintName: "base", Hash: "badname0",
-				Planes: []BlueprintPlaneRevision{{Name: "Net_Work", Phase: LifecyclePhaseClusterInit, PlaneRevision: "network-abc12345"}},
+				SpokePlanes: []BlueprintPlaneRevision{{Name: "Net_Work", Phase: LifecyclePhaseClusterInit, PlaneRevision: "network-abc12345"}},
 			},
 		})
 		r.Error(err, "the API server must refuse a plane name that is not a DNS-1123 label")

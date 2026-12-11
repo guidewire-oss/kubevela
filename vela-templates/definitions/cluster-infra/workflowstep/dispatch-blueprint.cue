@@ -46,7 +46,7 @@ template: {
 	}
 
 	readPlanes: {
-		for p in readBlueprint.$returns.value.spec.planes {
+		for p in readBlueprint.$returns.value.spec.spokePlanes {
 			"\(p.planeRevision)": kube.#Read & {
 				$params: value: {
 					apiVersion: "core.oam.dev/v1beta1"

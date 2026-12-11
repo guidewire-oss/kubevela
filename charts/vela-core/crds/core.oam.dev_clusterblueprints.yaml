@@ -50,18 +50,22 @@ spec:
           metadata:
             type: object
           spec:
+            description: ClusterBlueprintSpec composes planes into a complete cluster
+              specification.
             properties:
-              clusterProvisioning:
+              description:
+                description: Description is free text for operators.
+                type: string
+              hubPlanes:
                 description: |-
-                  ClusterProvisioning are the hub-side planes, run in list order on the hub before the
+                  HubPlanes are the hub-side planes, run in list order on the hub before the
                   spoke is reachable: the substrate that creates the cluster, then the runtime the
                   hub pushes onto it. Each plane's components depend on every component of the
                   plane before it, so the order needs no dependsOn. Required for SpokeCluster modes
                   provision and adopt; a connect SpokeCluster never renders them.
                 items:
                   description: |-
-                    ClusterBlueprintSpec composes planes into a complete cluster specification.
-                    BlueprintProvisioningPlane is one hub-side plane of a blueprint: the substrate that
+                    BlueprintHubPlane is one hub-side plane of a blueprint: the substrate that
                     creates the cluster, or the runtime the hub installs on it through the gateway. The
                     hub renders these planes into its own Application, in list order, before the spoke
                     exists; nothing in this list is ever dispatched to the spoke.
@@ -95,12 +99,9 @@ spec:
                   - ref
                   type: object
                 type: array
-              description:
-                description: Description is free text for operators.
-                type: string
-              planes:
+              spokePlanes:
                 description: |-
-                  Planes are the spoke-side planes, composed in order. They are snapshotted into a
+                  SpokePlanes are the spoke-side planes, composed in order. They are snapshotted into a
                   ClusterBlueprintRevision and dispatched once the spoke is Connected; the spoke
                   renders them by lifecycle phase.
                 items:
@@ -157,10 +158,9 @@ spec:
                 type: array
             type: object
             x-kubernetes-validations:
-            - message: a blueprint needs at least one cluster provisioning plane or
-                one plane
-              rule: (has(self.clusterProvisioning) && size(self.clusterProvisioning)
-                > 0) || (has(self.planes) && size(self.planes) > 0)
+            - message: a blueprint needs at least one hub plane or one spoke plane
+              rule: (has(self.hubPlanes) && size(self.hubPlanes) > 0) || (has(self.spokePlanes)
+                && size(self.spokePlanes) > 0)
         required:
         - spec
         type: object

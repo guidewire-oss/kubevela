@@ -49,7 +49,7 @@ func dispatchBlueprint(ns string) *v1beta1.ClusterBlueprint {
 		ObjectMeta: metav1.ObjectMeta{Name: dispatchBlueprintName, Namespace: ns},
 		Spec: v1beta1.ClusterBlueprintSpec{
 			Description: "platform blueprint",
-			Planes: []v1beta1.BlueprintPlane{
+			SpokePlanes: []v1beta1.BlueprintPlane{
 				{Name: "cni", Ref: v1beta1.BlueprintReference{Name: cniPlaneName}, Phase: v1beta1.LifecyclePhaseClusterInit},
 				{Name: "infra", Ref: v1beta1.BlueprintReference{Name: infraPlaneName}, DependsOn: []string{"cni"}},
 			},
@@ -133,11 +133,11 @@ var _ = It("EnsureRevisionsSnapshotsBlueprintAndPlanes", func() {
 		Expect(bp.Spec.BlueprintName).To(Equal(dispatchBlueprintName))
 		Expect(bp.Spec.Description).To(Equal("platform blueprint"))
 		Expect(bp.Name).To(HaveSuffix(bp.Spec.Hash))
-		Expect(bp.Spec.Planes).To(HaveLen(2))
-		Expect(bp.Spec.Planes[0]).To(Equal(v1beta1.BlueprintPlaneRevision{
+		Expect(bp.Spec.SpokePlanes).To(HaveLen(2))
+		Expect(bp.Spec.SpokePlanes[0]).To(Equal(v1beta1.BlueprintPlaneRevision{
 			Name: "cni", Phase: v1beta1.LifecyclePhaseClusterInit, PlaneRevision: bundle.planes[0].Name,
 		}))
-		Expect(bp.Spec.Planes[1]).To(Equal(v1beta1.BlueprintPlaneRevision{
+		Expect(bp.Spec.SpokePlanes[1]).To(Equal(v1beta1.BlueprintPlaneRevision{
 			Name: "infra", Phase: v1beta1.LifecyclePhasePlaneProvisioning, PlaneRevision: bundle.planes[1].Name, DependsOn: []string{"cni"},
 		}), "a plane without a phase is recorded as planeProvisioning")
 		Expect(bp.Labels).To(HaveKeyWithValue(v1beta1.LabelBlueprintName, dispatchBlueprintName))
@@ -169,7 +169,7 @@ var _ = It("EnsureRevisionsSnapshotsBlueprintAndPlanes", func() {
 		Expect(next.planes[1].Name).NotTo(Equal(bundle.planes[1].Name))
 		Expect(string(next.planes[1].Spec.Components[1].Properties.Raw)).To(MatchJSON(`{"version":"1.32"}`))
 		Expect(next.blueprint.Name).NotTo(Equal(bundle.blueprint.Name))
-		Expect(next.blueprint.Spec.Planes[1].PlaneRevision).To(Equal(next.planes[1].Name))
+		Expect(next.blueprint.Spec.SpokePlanes[1].PlaneRevision).To(Equal(next.planes[1].Name))
 		Expect(listPlaneRevisions(r, sc.Namespace)).To(HaveLen(3))
 		Expect(listBlueprintRevisions(r, sc.Namespace)).To(HaveLen(2))
 

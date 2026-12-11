@@ -89,13 +89,13 @@ func (r *Reconciler) ensureRevisions(ctx context.Context, sc *v1beta1.SpokeClust
 	if err := r.Get(ctx, client.ObjectKey{Namespace: sc.Namespace, Name: ref.Name}, bp); err != nil {
 		return nil, fmt.Errorf("%w: reading ClusterBlueprint %s/%s: %v", errBlueprintUnresolved, sc.Namespace, ref.Name, err)
 	}
-	if len(bp.Spec.Planes) == 0 {
+	if len(bp.Spec.SpokePlanes) == 0 {
 		// A provisioning-only blueprint: nothing to snapshot or dispatch to the spoke.
 		return nil, nil
 	}
 	bundle := &dispatchBundle{}
-	planes := make([]v1beta1.BlueprintPlaneRevision, 0, len(bp.Spec.Planes))
-	for _, p := range bp.Spec.Planes {
+	planes := make([]v1beta1.BlueprintPlaneRevision, 0, len(bp.Spec.SpokePlanes))
+	for _, p := range bp.Spec.SpokePlanes {
 		rev, err := r.ensurePlaneRevision(ctx, sc.Namespace, p.Ref.Name)
 		if err != nil {
 			return nil, err
@@ -164,7 +164,7 @@ func (r *Reconciler) ensureBlueprintRevision(ctx context.Context, bp *v1beta1.Cl
 	spec := v1beta1.ClusterBlueprintRevisionSpec{
 		BlueprintName: bp.Name,
 		Description:   bp.Spec.Description,
-		Planes:        planes,
+		SpokePlanes:   planes,
 	}
 	spec.Hash = hashSpec(spec)
 	rev := &v1beta1.ClusterBlueprintRevision{
@@ -225,7 +225,7 @@ func (r *Reconciler) readPinnedRevisions(ctx context.Context, ns string, ref *v1
 			errBlueprintUnresolved, ns, revision, bpRev.Spec.BlueprintName, ref.Name)
 	}
 	bundle := &dispatchBundle{blueprint: bpRev}
-	for _, p := range bpRev.Spec.Planes {
+	for _, p := range bpRev.Spec.SpokePlanes {
 		rev := &v1beta1.ClusterPlaneRevision{}
 		if err := r.Get(ctx, client.ObjectKey{Namespace: ns, Name: p.PlaneRevision}, rev); err != nil {
 			return nil, fmt.Errorf("%w: reading ClusterPlaneRevision %s/%s named by %s: %v", errBlueprintUnresolved, ns, p.PlaneRevision, revision, err)

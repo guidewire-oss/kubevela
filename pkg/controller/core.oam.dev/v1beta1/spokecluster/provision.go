@@ -155,13 +155,13 @@ func (r *Reconciler) resolveInfraComponents(ctx context.Context, sc *v1beta1.Spo
 	if err := r.Get(ctx, client.ObjectKey{Namespace: sc.Namespace, Name: ref.Name}, bp); err != nil {
 		return nil, fmt.Errorf("reading ClusterBlueprint %s/%s: %w", sc.Namespace, ref.Name, err)
 	}
-	if len(bp.Spec.ClusterProvisioning) == 0 {
+	if len(bp.Spec.HubPlanes) == 0 {
 		return nil, fmt.Errorf("ClusterBlueprint %s has no provisioning planes; mode %s needs the plane that creates the cluster", bp.Name, sc.Spec.Mode)
 	}
 
 	var comps []common.ApplicationComponent
 	var previous []string
-	for _, p := range bp.Spec.ClusterProvisioning {
+	for _, p := range bp.Spec.HubPlanes {
 		if p.Ref.Revision != "" {
 			return nil, fmt.Errorf("provisioning plane %q pins ref.revision %q; ClusterPlane has no revisions yet", p.Name, p.Ref.Revision)
 		}
