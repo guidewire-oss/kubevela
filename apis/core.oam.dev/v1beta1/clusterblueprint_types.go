@@ -84,19 +84,19 @@ type BlueprintProvisioningPlane struct {
 	Ref BlueprintReference `json:"ref"`
 }
 
-// +kubebuilder:validation:XValidation:rule="(has(self.provisioning) && size(self.provisioning) > 0) || (has(self.planes) && size(self.planes) > 0)",message="a blueprint needs at least one provisioning plane or one plane"
+// +kubebuilder:validation:XValidation:rule="(has(self.clusterProvisioning) && size(self.clusterProvisioning) > 0) || (has(self.planes) && size(self.planes) > 0)",message="a blueprint needs at least one cluster provisioning plane or one plane"
 type ClusterBlueprintSpec struct {
 	// Description is free text for operators.
 	// +optional
 	Description string `json:"description,omitempty"`
 
-	// Provisioning are the hub-side planes, run in list order on the hub before the
+	// ClusterProvisioning are the hub-side planes, run in list order on the hub before the
 	// spoke is reachable: the substrate that creates the cluster, then the runtime the
 	// hub pushes onto it. Each plane's components depend on every component of the
 	// plane before it, so the order needs no dependsOn. Required for SpokeCluster modes
 	// provision and adopt; a connect SpokeCluster never renders them.
 	// +optional
-	Provisioning []BlueprintProvisioningPlane `json:"provisioning,omitempty"`
+	ClusterProvisioning []BlueprintProvisioningPlane `json:"clusterProvisioning,omitempty"`
 
 	// Planes are the spoke-side planes, composed in order. They are snapshotted into a
 	// ClusterBlueprintRevision and dispatched once the spoke is Connected; the spoke

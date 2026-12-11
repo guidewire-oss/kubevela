@@ -1,5 +1,5 @@
 # An adopted (or provisioned, or connected) spoke that has been bootstrapped, pointed at a blueprint
-# of clusterInit planes. In adopt mode that blueprint's provisioning arm must name the substrate
+# of clusterInit planes. In adopt mode that blueprint's cluster provisioning arm must name the substrate
 # plane as well (09 carries both arms), since one SpokeCluster has one blueprintRef. Requires Bootstrapped=True: dispatch waits (Dispatched=False, reason
 # WaitingForBootstrap) until the spoke runs its own vela-core.
 #

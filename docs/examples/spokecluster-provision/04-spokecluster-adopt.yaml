@@ -26,7 +26,7 @@ metadata:
 spec:
   mode: adopt
   infraDeletionPolicy: retain
-  # The one blueprint: its provisioning arm creates the cluster (02), its planes, if any,
+  # The one blueprint: its cluster provisioning arm creates the cluster (02), its planes, if any,
   # are dispatched to the spoke once Connected.
   blueprintRef:
     name: eks-capi

@@ -1,4 +1,4 @@
-# Create an EKS cluster through the provisioning arm of blueprint eks-capi, then connect to it, then bootstrap it.
+# Create an EKS cluster through the cluster provisioning arm of blueprint eks-capi, then connect to it, then bootstrap it.
 #
 # What the controller does with this object:
 #   1. Renders the blueprint's provisioning planes into Application sc-spoke-a-infra-<uid8> in vela-system (owned by
@@ -30,7 +30,7 @@ spec:
   # retain (default): deleting this SpokeCluster leaves the EKS cluster and the CAPI objects in
   # place with their ownership labels stripped. delete: the cluster goes with the SpokeCluster.
   infraDeletionPolicy: retain
-  # The one blueprint: its provisioning arm creates the cluster (02), its planes, if any,
+  # The one blueprint: its cluster provisioning arm creates the cluster (02), its planes, if any,
   # are dispatched to the spoke once Connected.
   blueprintRef:
     name: eks-capi

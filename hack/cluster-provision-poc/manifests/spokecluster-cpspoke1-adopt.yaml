@@ -11,7 +11,7 @@ spec:
   mode: adopt
   infraDeletionPolicy: retain
   blueprintRef:
-    name: cpspoke1-platform      # provisioning arm: eks-capi-foundation; spoke planes added by 13-planes-clusterinit.sh
+    name: cpspoke1-platform      # cluster provisioning arm: eks-capi-foundation; spoke planes added by 13-planes-clusterinit.sh
   credential:
     type: credentialProvider
     credentialProvider:

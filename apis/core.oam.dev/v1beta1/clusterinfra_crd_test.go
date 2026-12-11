@@ -115,22 +115,22 @@ var _ = It("ClusterBlueprintCRD IsNamespacedAndRequiresPlanes", func() {
 	r := require.New(t)
 	crd := loadCRD(t, clusterBlueprintCRDPath)
 	plane := assertInfraCRDShape(t, crd, "clusterblueprints", "cbp", "planes", false)
-	// A blueprint has two lists: provisioning (hub-side, ordered, no phase) and planes
+	// A blueprint has two lists: clusterProvisioning (hub-side, ordered, no phase) and planes
 	// (spoke-side). Neither is required on its own; a CEL rule demands one of them.
 	spec := v1beta1Schema(t, crd).Properties["spec"]
-	r.NotContains(spec.Required, "provisioning")
-	prov := spec.Properties["provisioning"].Items.Schema
+	r.NotContains(spec.Required, "clusterProvisioning")
+	prov := spec.Properties["clusterProvisioning"].Items.Schema
 	r.Equal([]string{"name", "ref"}, prov.Required)
 	r.NotContains(prov.Properties, "phase")
 	r.NotContains(prov.Properties, "dependsOn")
 	r.Equal(dns1123LabelPattern, prov.Properties["name"].Pattern)
 	var eitherList bool
 	for _, v := range spec.XValidations {
-		if v.Rule == "(has(self.provisioning) && size(self.provisioning) > 0) || (has(self.planes) && size(self.planes) > 0)" {
+		if v.Rule == "(has(self.clusterProvisioning) && size(self.clusterProvisioning) > 0) || (has(self.planes) && size(self.planes) > 0)" {
 			eitherList = true
 		}
 	}
-	r.True(eitherList, "spec must require a provisioning plane or a plane")
+	r.True(eitherList, "spec must require a cluster provisioning plane or a plane")
 	r.Contains(plane.Required, "ref")
 	r.NotContains(plane.Required, "dependsOn")
 	r.Contains(plane.Properties["ref"].Required, "name")

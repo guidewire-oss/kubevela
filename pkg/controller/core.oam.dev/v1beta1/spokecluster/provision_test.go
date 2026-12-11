@@ -52,7 +52,7 @@ func provisionSpoke(blueprint string) *v1beta1.SpokeCluster {
 	return sc
 }
 
-// The blueprint's provisioning arm renders in list order: every component of a later plane
+// The blueprint's cluster provisioning arm renders in list order: every component of a later plane
 // depends on every component of the plane before it, on top of the plane's own dependsOn, and
 // names are prefixed with the plane name. This is what keeps the substrate plane ahead of the
 // runtime plane without a dependsOn in the blueprint.
@@ -61,7 +61,7 @@ var _ = It("ResolveInfraComponentsOrdersProvisioningPlanes", func() {
 	bp := &v1beta1.ClusterBlueprint{
 		ObjectMeta: metav1.ObjectMeta{Name: "platform", Namespace: sc.Namespace},
 		Spec: v1beta1.ClusterBlueprintSpec{
-			Provisioning: []v1beta1.BlueprintProvisioningPlane{
+			ClusterProvisioning: []v1beta1.BlueprintProvisioningPlane{
 				{Name: "eks", Ref: v1beta1.BlueprintReference{Name: "eks-capi-foundation"}},
 				{Name: "runtime", Ref: v1beta1.BlueprintReference{Name: "infra-runtime"}},
 			},
@@ -81,7 +81,7 @@ var _ = It("ResolveInfraComponentsOrdersProvisioningPlanes", func() {
 	Expect(comps[2].DependsOn).To(ConsistOf("runtime-crds", "eks-cluster"), "the plane's own dependsOn is kept, prefixed, and the previous plane is added")
 })
 
-// A provision SpokeCluster whose blueprint has no provisioning arm has nothing to create the
+// A provision SpokeCluster whose blueprint has no cluster provisioning arm has nothing to create the
 // cluster with. That is an error on the render, named after the blueprint, not a silent
 // connect.
 var _ = It("ResolveInfraComponentsRequiresAProvisioningArm", func() {
@@ -106,7 +106,7 @@ var _ = It("ResolveInfraComponentsRefusesAPinnedProvisioningPlane", func() {
 	bp := &v1beta1.ClusterBlueprint{
 		ObjectMeta: metav1.ObjectMeta{Name: "pinned", Namespace: sc.Namespace},
 		Spec: v1beta1.ClusterBlueprintSpec{
-			Provisioning: []v1beta1.BlueprintProvisioningPlane{
+			ClusterProvisioning: []v1beta1.BlueprintProvisioningPlane{
 				{Name: "eks", Ref: v1beta1.BlueprintReference{Name: "eks-capi-foundation", Revision: "eks-capi-foundation-abc12345"}},
 			},
 		},
@@ -117,7 +117,7 @@ var _ = It("ResolveInfraComponentsRefusesAPinnedProvisioningPlane", func() {
 	Expect(err).To(MatchError(ContainSubstring("pins ref.revision")))
 })
 
-// A blueprint with a provisioning arm and no spoke planes has nothing to dispatch: the
+// A blueprint with a cluster provisioning arm and no spoke planes has nothing to dispatch: the
 // revision step is skipped (nil bundle, no error) instead of snapshotting an empty revision
 // the CRD would refuse.
 var _ = It("EnsureRevisionsSkipsAProvisioningOnlyBlueprint", func() {
@@ -125,7 +125,7 @@ var _ = It("EnsureRevisionsSkipsAProvisioningOnlyBlueprint", func() {
 	bp := &v1beta1.ClusterBlueprint{
 		ObjectMeta: metav1.ObjectMeta{Name: "infra-only", Namespace: sc.Namespace},
 		Spec: v1beta1.ClusterBlueprintSpec{
-			Provisioning: []v1beta1.BlueprintProvisioningPlane{
+			ClusterProvisioning: []v1beta1.BlueprintProvisioningPlane{
 				{Name: "eks", Ref: v1beta1.BlueprintReference{Name: "eks-capi-foundation"}},
 			},
 		},

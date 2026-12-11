@@ -1,5 +1,5 @@
 # The one blueprint a provision or adopt SpokeCluster names in spec.blueprintRef. Its
-# provisioning arm lists the hub-side planes, run in list order on the hub before the spoke
+# cluster provisioning arm lists the hub-side planes, run in list order on the hub before the spoke
 # exists: the substrate that creates the cluster, and later the runtime the hub pushes onto
 # it. Every component of a provisioning plane depends on every component of the plane before
 # it, so no dependsOn is needed. Component names in the rendered Application are
@@ -14,7 +14,7 @@ metadata:
   name: eks-capi
   namespace: vela-system
 spec:
-  description: Provisioning arm only, the CAPI substrate
-  provisioning:
+  description: Cluster provisioning arm only, the CAPI substrate
+  clusterProvisioning:
     - name: eks
       ref: {name: eks-capi-foundation}

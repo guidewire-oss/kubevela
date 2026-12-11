@@ -97,8 +97,8 @@ metadata:
   name: $SPOKE-platform
   namespace: $NS
 spec:
-  description: $SPOKE: CAPA in the provisioning arm, policy and certificates at clusterInit on the spoke
-  provisioning:
+  description: $SPOKE: CAPA in the cluster provisioning arm, policy and certificates at clusterInit on the spoke
+  clusterProvisioning:
   - name: eks
     ref:
       name: eks-capi-foundation
