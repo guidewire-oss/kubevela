@@ -175,6 +175,7 @@ var _ = It("SpokeClusterCRD Enums", func() {
 	spec := schema.Properties["spec"]
 	r.ElementsMatch([]string{`"connect"`, `"provision"`, `"adopt"`}, enumValues(spec.Properties["mode"]))
 	r.ElementsMatch([]string{`"detach"`, `"orphan"`}, enumValues(spec.Properties["deletionPolicy"]))
+	r.ElementsMatch([]string{`"retain"`, `"delete"`}, enumValues(spec.Properties["infraDeletionPolicy"]))
 
 	credential := spec.Properties["credential"]
 	r.ElementsMatch([]string{`"kubeconfig"`, `"credentialProvider"`}, enumValues(credential.Properties["type"]))
@@ -224,6 +225,12 @@ var _ = It("SpokeClusterCRD RequiredFields", func() {
 	mode := spec.Properties["mode"]
 	r.NotNil(mode.Default)
 	r.JSONEq(`"connect"`, string(mode.Default.Raw))
+
+	// infraDeletionPolicy is optional because it defaults to retain.
+	r.NotContains(spec.Required, "infraDeletionPolicy")
+	infraDeletion := spec.Properties["infraDeletionPolicy"]
+	r.NotNil(infraDeletion.Default)
+	r.JSONEq(`"retain"`, string(infraDeletion.Default.Raw))
 })
 
 // SpokeClusterCRD ProbeTimeoutDefault asserts the schema defaults
@@ -251,20 +258,26 @@ var _ = It("SpokeClusterCRD AuthColumnFromSpec", func() {
 	}
 	r.NotNil(version)
 
-	var authPath string
+	var authPath, provisionPath string
 	for _, c := range version.AdditionalPrinterColumns {
-		if c.Name == "AUTH" {
+		switch c.Name {
+		case "AUTH":
 			authPath = c.JSONPath
+		case "PROVISION":
+			provisionPath = c.JSONPath
 		}
 	}
 	r.Equal(".spec.credential.type", authPath)
+	// PROVISION mirrors the infra Application phase projected into status.
+	r.Equal(".status.provisioning.phase", provisionPath)
 })
 
-// TestSpokeClusterCRD_Phase2Stubs asserts the forward-compatible Phase 2 fields
-// are present in the schema with their intended shape. No Phase 1 controller
-// reconciles them, but they are published now so the dispatch and rollout work
-// in a later phase does not require a breaking CRD change.
-var _ = It("SpokeClusterCRD Phase2Stubs", func() {
+// The dispatch and health fields the hub controller reads and writes:
+// spec.infraProvisioning.blueprintRef is a name/revision reference,
+// status.dispatchedRevision records the last shipped ClusterBlueprintRevision,
+// status.health projects the pulled spoke Cluster status, and
+// status.provisioning mirrors the infra Application.
+var _ = It("SpokeClusterCRD DispatchAndHealthFields", func() {
 	t := GinkgoT()
 	r := require.New(t)
 	schema := v1beta1Schema(t, loadSpokeClusterCRD(t))
@@ -279,30 +292,47 @@ var _ = It("SpokeClusterCRD Phase2Stubs", func() {
 	r.Contains(infraBlueprint.Properties, "revision")
 	r.Equal([]string{"name"}, infraBlueprint.Required)
 
-	// status.dispatchedRevision is the revision the dispatch loop compares against
-	// spec.blueprintRef.revision.
+	// status.dispatchedRevision is the ClusterBlueprintRevision name the dispatch
+	// compares against the snapshot of spec.blueprintRef.
 	r.Contains(status.Properties, "dispatchedRevision")
 	r.Equal("string", status.Properties["dispatchedRevision"].Type)
 
-	// status.health summarizes the blueprint health pulled from the spoke.
+	// status.health summarizes the blueprint health pulled from the spoke Cluster:
+	// the aggregate, the spoke's own phase and a per-plane breakdown.
 	health := status.Properties["health"]
-	for _, field := range []string{"status", "planesHealthy", "planesTotal", "lastPulledAt"} {
+	for _, field := range []string{"status", "phase", "planesHealthy", "planesTotal", "lastPulledAt", "planes"} {
 		r.Contains(health.Properties, field)
 	}
+	planeHealth := health.Properties["planes"].Items.Schema
+	r.ElementsMatch([]string{"name", "healthy"}, planeHealth.Required)
+	r.Contains(planeHealth.Properties, "phase")
+	r.Contains(planeHealth.Properties, "message")
+
+	// status.provisioning mirrors the infra Application: the name and health
+	// flag are always written, phase and message only when known.
+	provisioning := status.Properties["provisioning"]
+	r.Equal([]string{"applicationName", "healthy"}, provisioning.Required)
+	r.Equal("boolean", provisioning.Properties["healthy"].Type)
+	r.Contains(provisioning.Properties, "phase")
+	r.Contains(provisioning.Properties, "message")
 })
 
 var _ = It("SpokeClusterCRD Phase1CEL", func() {
 	t := GinkgoT()
 	r := require.New(t)
 	schema := v1beta1Schema(t, loadSpokeClusterCRD(t))
-	r.GreaterOrEqual(len(schema.XValidations), 3)
+	r.GreaterOrEqual(len(schema.XValidations), 6)
 	rules := map[string]string{}
 	for _, v := range schema.XValidations {
 		rules[v.Rule] = v.Message
 	}
 	r.Contains(rules, "self.metadata.name != 'local'")
-	r.Contains(rules, "self.spec.mode == 'connect'")
+	r.Contains(rules, "self.spec.mode in ['connect', 'provision', 'adopt']")
 	r.Contains(rules, "self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)")
+	r.Contains(rules, "self.spec.mode == 'connect' || (has(self.spec.infraProvisioning) && has(self.spec.infraProvisioning.blueprintRef))")
+	r.Contains(rules, "self.spec.mode == oldSelf.spec.mode || (oldSelf.spec.mode == 'connect' && self.spec.mode == 'adopt') || (oldSelf.spec.mode == 'provision' && self.spec.mode == 'adopt') || (oldSelf.spec.mode in ['provision', 'adopt'] && self.spec.mode == 'connect')")
+	r.NotContains(rules, "self.spec.mode in ['connect', 'provision']")
+	r.NotContains(rules, "self.spec.mode != 'provision' || (has(self.spec.infraProvisioning) && has(self.spec.infraProvisioning.blueprintRef))")
 })
 
 // The credential union is enforced on the credential schema rather than the root,

@@ -25,11 +25,14 @@ import (
 type SpokeClusterMode string
 
 const (
-	// SpokeClusterModeConnect attaches and observes an existing cluster.
+	// SpokeClusterModeConnect attaches to and observes an existing cluster; never
+	// touches its infrastructure.
 	SpokeClusterModeConnect SpokeClusterMode = "connect"
-	// SpokeClusterModeProvision creates the cluster from a blueprint.
+	// SpokeClusterModeProvision creates the cluster from the infraProvisioning
+	// blueprint and owns its substrate objects.
 	SpokeClusterModeProvision SpokeClusterMode = "provision"
-	// SpokeClusterModeAdopt imports an externally provisioned cluster.
+	// SpokeClusterModeAdopt claims an existing cluster's substrate objects without
+	// creating them; behaves like provision afterwards.
 	SpokeClusterModeAdopt SpokeClusterMode = "adopt"
 )
 
@@ -67,7 +70,20 @@ const (
 	SpokeDeletionPolicyOrphan SpokeDeletionPolicy = "orphan"
 )
 
-// SpokeCluster status condition types. The reconcile loop sets all four; the constants live
+// InfraDeletionPolicy controls the fate of cloud infrastructure that a
+// provision-mode SpokeCluster created, when the SpokeCluster is deleted.
+type InfraDeletionPolicy string
+
+const (
+	// InfraDeletionPolicyRetain leaves the substrate objects, and so the cluster, in place.
+	InfraDeletionPolicyRetain InfraDeletionPolicy = "retain"
+	// InfraDeletionPolicyDelete lets the infra Application's garbage collection remove
+	// the substrate objects, which destroys the cluster.
+	InfraDeletionPolicyDelete InfraDeletionPolicy = "delete"
+)
+
+// SpokeCluster status condition types. The connect loop sets the four connect
+// conditions; InfraProvisioned is set only in mode: provision. The constants live
 // here so every consumer, controller, CLI and test alike, shares one spelling.
 const (
 	// SpokeClusterConditionRegistered is true once the hub-side registration exists.
@@ -78,6 +94,18 @@ const (
 	SpokeClusterConditionConnected = "Connected"
 	// SpokeClusterConditionInfoSynced is true once cluster inventory was discovered.
 	SpokeClusterConditionInfoSynced = "InfoSynced"
+	// SpokeClusterConditionInfraProvisioned is true once every component of the
+	// infraProvisioning Application reports healthy (mode: provision only).
+	SpokeClusterConditionInfraProvisioned = "InfraProvisioned"
+	// SpokeClusterConditionBootstrapped is true once every component of the bootstrap
+	// plane is healthy on the spoke.
+	SpokeClusterConditionBootstrapped = "Bootstrapped"
+	// SpokeClusterConditionDispatched is true once the blueprint revision bundle and
+	// the spoke Cluster were applied on the spoke.
+	SpokeClusterConditionDispatched = "Dispatched"
+	// SpokeClusterConditionSpokeReady is true once the pulled spoke Cluster status
+	// reports phase Ready.
+	SpokeClusterConditionSpokeReady = "SpokeReady"
 )
 
 // SpokeClusterSpec is the desired state of a managed cluster on the hub.
@@ -112,17 +140,27 @@ type SpokeClusterSpec struct {
 	// +kubebuilder:default=detach
 	DeletionPolicy SpokeDeletionPolicy `json:"deletionPolicy,omitempty"`
 
-	// InfraProvisioning references the shared cloud infrastructure the hub
-	// reconciles against cloud APIs before the cluster is dispatched to (VPC,
-	// IAM, DNS, and cluster creation when mode is provision).
-	//
-	// Phase 2 stub: defined so the schema is forward-compatible. No Phase 1
-	// controller reconciles it. Rejected in connect mode by both the CRD's CEL
-	// rules and the admission webhook, because provisioning infrastructure is
-	// what mode: provision is for, and accepting the field would imply the hub
-	// was going to act on it.
+	// InfraDeletionPolicy controls what happens to infrastructure created by
+	// infraProvisioning when this SpokeCluster is deleted. retain keeps the
+	// substrate objects (and so the cluster); delete lets vela-core's garbage
+	// collection remove them. Read in modes provision and adopt.
+	// +optional
+	// +kubebuilder:validation:Enum=retain;delete
+	// +kubebuilder:default=retain
+	InfraDeletionPolicy InfraDeletionPolicy `json:"infraDeletionPolicy,omitempty"`
+
+	// InfraProvisioning references the ClusterBlueprint the hub renders into an
+	// Application on itself to create (provision) or claim (adopt) the cluster.
+	// Rejected in connect mode by the CRD's CEL rules and the admission webhook.
 	// +optional
 	InfraProvisioning *InfraProvisioning `json:"infraProvisioning,omitempty"`
+
+	// Bootstrap, when set, makes the hub install the spoke's runtime (Flux and vela-core)
+	// by rendering the referenced ClusterPlane into an Application targeted at this spoke
+	// through the gateway. It is read in every mode once the spoke is Connected and is
+	// re-applied on each pass, so a deleted runtime is repaired; it is never a state sync.
+	// +optional
+	Bootstrap *BootstrapSpec `json:"bootstrap,omitempty"`
 
 	// BlueprintRef references the ClusterBlueprint revision to dispatch to the
 	// cluster.
@@ -141,16 +179,13 @@ type SpokeClusterSpec struct {
 	RolloutStrategyRef *BlueprintReference `json:"rolloutStrategyRef,omitempty"`
 }
 
-// InfraProvisioning is the hub-reconciled shared cloud infrastructure for a
-// SpokeCluster. It is applied on the hub against cloud APIs before any blueprint
-// is dispatched to the spoke, and shared outputs are consumed by every
-// SpokeCluster that references the same blueprint.
-//
-// Phase 2 stub: only the blueprint reference is modeled; provisioning behaviour
-// and shared-output consumption arrive with the dispatch controller.
+// InfraProvisioning names the blueprint the hub renders into a per-cluster
+// Application on itself to create the cluster (mode: provision). The hub owns
+// that Application; the SpokeCluster only mirrors its phase and health in
+// status.provisioning.
 type InfraProvisioning struct {
-	// BlueprintRef references the ClusterBlueprint that describes the shared
-	// infrastructure to reconcile on the hub.
+	// BlueprintRef names the ClusterBlueprint, in the SpokeCluster's namespace,
+	// whose components the hub renders into the infra Application.
 	// +optional
 	BlueprintRef *BlueprintReference `json:"blueprintRef,omitempty"`
 }
@@ -168,6 +203,24 @@ type BlueprintReference struct {
 	// Revision pins an immutable revision of the referenced object.
 	// +optional
 	Revision string `json:"revision,omitempty"`
+}
+
+// BootstrapSpec names the plane whose components install the spoke's runtime.
+type BootstrapSpec struct {
+	// PlaneRef is the ClusterPlane in the SpokeCluster's namespace to render.
+	PlaneRef PlaneReference `json:"planeRef"`
+}
+
+// PlaneReference points at a ClusterPlane by name. It is name-only on purpose:
+// ClusterPlane has no revisions yet, and a revision pin like
+// BlueprintReference.revision would be rejected by the renderer anyway. MaxLength
+// 63 is safe here because bootstrap components keep the plane's own component
+// names with no plane prefix; the 31-character cap on ClusterBlueprint plane names
+// exists for the "<plane>-<component>" prefix the infra renderer adds.
+type PlaneReference struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
 }
 
 // CredentialSpec is a discriminated union of hub-to-spoke credentials keyed by
@@ -317,20 +370,35 @@ type SpokeClusterStatus struct {
 	// +optional
 	Cloud *SpokeClusterCloudStatus `json:"cloud,omitempty"`
 
-	// DispatchedRevision is the blueprint revision the hub last dispatched to the
-	// spoke. The dispatch controller advances a spoke when this differs from
-	// spec.blueprintRef.revision.
-	//
-	// Phase 2 stub: written by the dispatch controller once blueprint dispatch is
-	// built; empty in connect-only Phase 1.
+	// Provisioning mirrors the infraProvisioning Application in mode: provision.
+	// It is a projection for kubectl, not a second source of truth.
+	// +optional
+	Provisioning *ProvisioningStatus `json:"provisioning,omitempty"`
+
+	// InfraIncarnation is the index of the current infrastructure incarnation. Each
+	// completed release increments it, so the next provision or adopt renders its
+	// Application under a new name and vela-core applies the retained objects instead of
+	// skipping them on their stale revision markers. Zero until the first release.
+	// +optional
+	InfraIncarnation int32 `json:"infraIncarnation,omitempty"`
+
+	// Bootstrap mirrors the bootstrap Application once spec.bootstrap is set. A
+	// projection for kubectl, not a second source of truth.
+	// +optional
+	Bootstrap *ProvisioningStatus `json:"bootstrap,omitempty"`
+
+	// DispatchedRevision is the ClusterBlueprintRevision name the hub last shipped
+	// to the spoke. One ClusterBlueprint snapshots to one ClusterBlueprintRevision
+	// and the dispatched spoke Cluster names that revision in all three of its
+	// phase refs, so one name identifies the whole dispatch. The dispatch on the
+	// hub writes it after the bundle is applied and advances the spoke when the
+	// snapshot of spec.blueprintRef hashes to a different name.
 	// +optional
 	DispatchedRevision string `json:"dispatchedRevision,omitempty"`
 
-	// Health is the spoke's blueprint health, pulled from the spoke Cluster on
-	// demand while connected. The spoke never pushes it to the hub.
-	//
-	// Phase 2 stub: populated once blueprint dispatch and spoke-side health
-	// aggregation exist; nil in connect-only Phase 1.
+	// Health is the spoke's blueprint health, pulled from the spoke Cluster's
+	// status on demand while connected. The status pull on the hub fills it; the
+	// spoke never pushes it.
 	// +optional
 	Health *SpokeClusterHealth `json:"health,omitempty"`
 }
@@ -391,16 +459,42 @@ type SpokeClusterCloudIssue struct {
 	Severity string `json:"severity,omitempty"`
 }
 
+// ProvisioningStatus is what the hub observed on the Application this field mirrors
+// (the infraProvisioning Application under status.provisioning, the bootstrap
+// Application under status.bootstrap).
+type ProvisioningStatus struct {
+	// ApplicationName is the hub Application this field mirrors.
+	ApplicationName string `json:"applicationName"`
+
+	// Phase is the Application phase (rendering, runningWorkflow, running, workflowFailed).
+	// +optional
+	Phase string `json:"phase,omitempty"`
+
+	// Healthy is true when every component of the Application reports healthy.
+	Healthy bool `json:"healthy"`
+
+	// Message summarizes the component health messages.
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
 // SpokeClusterHealth is the blueprint health the hub pulls from the spoke
-// Cluster on demand. It summarizes how many of the dispatched blueprint's planes
-// are healthy at the time of the last pull.
-//
-// Phase 2 stub: no controller pulls this in Phase 1.
+// Cluster on demand. It is a projection of Cluster.status for kubectl on the
+// hub: the aggregate, the spoke's lifecycle phase and a per-plane breakdown as
+// of the last pull.
 type SpokeClusterHealth struct {
-	// Status is the aggregate blueprint health of the spoke (for example Healthy
-	// or Degraded).
+	// Status is the aggregate blueprint health of the spoke: Healthy,
+	// Progressing while the spoke converges, or Degraded.
 	// +optional
 	Status string `json:"status,omitempty"`
+
+	// Phase is the spoke Cluster's lifecycle phase at the last pull. It is a
+	// plain string on purpose: the hub copies whatever the spoke reports, so a
+	// spoke running a newer or older vela-cluster-core cannot make the pull fail
+	// on a value the hub does not know. Expected values are Pending,
+	// Initializing, Provisioning, Validating, Ready and Degraded.
+	// +optional
+	Phase string `json:"phase,omitempty"`
 
 	// PlanesHealthy is the number of blueprint planes reporting healthy.
 	// +optional
@@ -413,6 +507,30 @@ type SpokeClusterHealth struct {
 	// LastPulledAt is when the hub last pulled health from the spoke.
 	// +optional
 	LastPulledAt *metav1.Time `json:"lastPulledAt,omitempty"`
+
+	// Planes is the per-plane health as the spoke Cluster reported it.
+	// +optional
+	Planes []SpokePlaneHealth `json:"planes,omitempty"`
+}
+
+// SpokePlaneHealth is one plane's health as pulled from the spoke Cluster.
+type SpokePlaneHealth struct {
+	// Name is the plane's name within the dispatched blueprint.
+	Name string `json:"name"`
+
+	// Phase is the lifecycle stage the plane ran in on the spoke. A plain string
+	// for the same reason as SpokeClusterHealth.Phase: it is copied from the
+	// spoke across version skew. Expected values are clusterInit,
+	// planeProvisioning and healthValidation.
+	// +optional
+	Phase string `json:"phase,omitempty"`
+
+	// Healthy is true when every component of the plane's Application is healthy.
+	Healthy bool `json:"healthy"`
+
+	// Message summarizes the plane's component health messages.
+	// +optional
+	Message string `json:"message,omitempty"`
 }
 
 // SpokeClusterInfo is the discovered inventory of a managed cluster. Every field
@@ -550,12 +668,17 @@ type SpokePodsInfo struct {
 // +kubebuilder:printcolumn:name="MODE",type=string,JSONPath=`.spec.mode`
 // +kubebuilder:printcolumn:name="AUTH",type=string,JSONPath=`.spec.credential.type`,priority=1
 // +kubebuilder:printcolumn:name="ENDPOINT",type=string,JSONPath=`.status.clusterInfo.apiServerEndpoint`,priority=1
+// +kubebuilder:printcolumn:name="PROVISION",type=string,JSONPath=`.status.provisioning.phase`,priority=1
+// +kubebuilder:printcolumn:name="BOOTSTRAP",type=string,JSONPath=`.status.bootstrap.phase`,priority=1
+// +kubebuilder:printcolumn:name="SPOKE",type=string,JSONPath=`.status.health.phase`,priority=1
 // Then AGE. A column with priority=1 is shown only with -o wide.
 // +kubebuilder:printcolumn:name="AGE",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="self.metadata.name != 'local'",message="name must not be the reserved local cluster name"
 // +kubebuilder:validation:XValidation:rule="!self.metadata.name.startsWith('cluster-credential-provider-')",message="name must not start with cluster-credential-provider-, which is reserved for credential provider registrations"
-// +kubebuilder:validation:XValidation:rule="self.spec.mode == 'connect'",message="mode must be 'connect' in Phase 1 (provision and adopt are not supported yet)"
-// +kubebuilder:validation:XValidation:rule="self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)",message="infraProvisioning is not supported in connect mode (Phase 2)"
+// +kubebuilder:validation:XValidation:rule="self.spec.mode in ['connect', 'provision', 'adopt']",message="mode must be 'connect', 'provision' or 'adopt'"
+// +kubebuilder:validation:XValidation:rule="self.spec.mode == 'connect' || (has(self.spec.infraProvisioning) && has(self.spec.infraProvisioning.blueprintRef))",message="modes 'provision' and 'adopt' require infraProvisioning.blueprintRef"
+// +kubebuilder:validation:XValidation:rule="self.spec.mode == oldSelf.spec.mode || (oldSelf.spec.mode == 'connect' && self.spec.mode == 'adopt') || (oldSelf.spec.mode == 'provision' && self.spec.mode == 'adopt') || (oldSelf.spec.mode in ['provision', 'adopt'] && self.spec.mode == 'connect')",message="mode may only change connect to adopt, provision to adopt, or provision/adopt to connect (release)"
+// +kubebuilder:validation:XValidation:rule="self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)",message="infraProvisioning is only read in modes 'provision' and 'adopt'"
 // +genclient
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 

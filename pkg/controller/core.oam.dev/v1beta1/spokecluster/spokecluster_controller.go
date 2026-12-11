@@ -114,11 +114,13 @@ const reasonCAMismatch = "CAMismatch"
 
 // Reconcile brings one SpokeCluster's status in line with the spoke's live state.
 //
-// The order is fixed: fetch, deletion dispatch, finalizer, then connect. The finalizer is
-// persisted before any external side effect, so a spoke that got as far as a gateway Secret
-// always has teardown guaranteed. Adding it does trigger a follow-up reconcile, but this
-// pass carries on into the connect sequence rather than returning early, so a first-time
-// SpokeCluster reaches Connected in one pass instead of two.
+// The order is fixed: fetch, deletion dispatch, finalizer, then dispatch by mode: provision
+// and adopt render the infra Application (adopt with take-over), connect releases any
+// infrastructure the spoke used to manage and then runs the connect sequence. The finalizer is persisted before any external side effect, so a spoke that got as
+// far as a gateway Secret always has teardown guaranteed. Adding it does trigger a
+// follow-up reconcile, but this pass carries on into the connect sequence rather than
+// returning early, so a first-time SpokeCluster reaches Connected in one pass instead of
+// two.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	klog.InfoS("Reconcile SpokeCluster", "spokecluster", klog.KRef(req.Namespace, req.Name))
 
@@ -138,7 +140,30 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
-	return r.reconcileConnect(ctx, sc)
+	// Migration from the per-role Applications: they must be gone before the one
+	// Application renders, because take-over only claims objects that belong to no
+	// application. The Owns watch wakes the loop as each one disappears.
+	pending, err := r.deleteLegacyApplications(ctx, sc)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if pending {
+		klog.InfoS("Waiting for legacy Applications to finish deleting before rendering", "spokecluster", klog.KObj(sc))
+		return ctrl.Result{RequeueAfter: provisionRequeue}, nil
+	}
+
+	switch sc.Spec.Mode {
+	case v1beta1.SpokeClusterModeProvision, v1beta1.SpokeClusterModeAdopt:
+		return r.reconcileProvision(ctx, sc)
+	default:
+		// A connect spoke that still carries a provisioning projection was moved here
+		// from provision or adopt; its infrastructure has to be released before plain
+		// connect work resumes.
+		if sc.Status.Provisioning != nil {
+			return r.releaseInfra(ctx, sc)
+		}
+		return r.reconcileConnect(ctx, sc, nil, nil)
+	}
 }
 
 // reconcileConnect runs the connect sequence and writes status exactly once, whichever step
@@ -148,15 +173,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 //
 // The status copy starts from the object's current status, which is what lets a discovery
 // failure keep the last known good clusterInfo instead of blanking it.
-func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeCluster) (ctrl.Result, error) {
+//
+// app and render are the Application this pass already applied, when the caller is the
+// provision path; a connect spoke passes nil for both and the Application is rendered
+// here, before anything that can fail, so that removing spec.bootstrap or
+// spec.blueprintRef takes effect on a spoke that is down rather than leaving a stale
+// Bootstrapped=True until it came back.
+func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeCluster, app *v1beta1.Application, render *appRender) (ctrl.Result, error) {
 	status := sc.Status.DeepCopy()
 	forgetClusterIDOnSpecChange(sc, status)
 	r.forgetCloudOnSpecChange(sc, status)
 	status.ObservedGeneration = sc.Generation
 
-	// Re-check Phase 1 admission rules even when the validating webhook is Ignore
-	// (bootstrap window before vela-cluster-core serves it) or disabled. A stored provision/adopt/local/azure
-	// object must not register a gateway Secret.
+	if render == nil {
+		app, render = r.ensureConnectApplication(ctx, sc, status)
+	}
+
+	// Re-check admission rules even when the validating webhook is Ignore (job-patch
+	// bootstrap window) or disabled. A stored adopt, local or azure object must not
+	// register a gateway Secret; a provision or adopt object reaches this point only after
+	// its infrastructure is healthy, or after release.
 	if errs := spokeadmission.Validate(sc); len(errs) > 0 {
 		msg := errs.ToAggregate().Error()
 		setCondition(status, v1beta1.SpokeClusterConditionCredentialValid, metav1.ConditionFalse, reasonSpecInvalid, msg)
@@ -209,7 +245,7 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 				return r.finish(ctx, sc, status, probeInterval(sc), err)
 			}
 		}
-		return r.reconcileProviderConnect(ctx, sc, status, ref)
+		return r.reconcileProviderConnect(ctx, sc, status, ref, app, render)
 	}
 
 	// Only a provider spoke has a cloud status; a spoke switched to a kubeconfig drops it.
@@ -335,6 +371,12 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 
 	r.syncInventory(ctx, sc, status, materialized, latency)
 
+	// The spoke answered, so the workflow projections and the status pull run (see
+	// reconcileProviderConnect for why they come after the probe).
+	projectBootstrapped(sc, status, app, render)
+	projectDispatched(sc, status, app, render)
+	r.pullSpokeStatus(ctx, sc, status)
+
 	return r.finish(ctx, sc, status, nextRequeue(sc, materialized), nil)
 }
 
@@ -353,7 +395,7 @@ func (r *Reconciler) reconcileConnect(ctx context.Context, sc *v1beta1.SpokeClus
 //     the credential was not what failed, or nothing says so. A previous True is left
 //     alone; a previous provider failure is not kept, because it describes a refusal that
 //     did not just happen.
-func (r *Reconciler) reconcileProviderConnect(ctx context.Context, sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus, ref *credential.ProviderRef) (ctrl.Result, error) {
+func (r *Reconciler) reconcileProviderConnect(ctx context.Context, sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus, ref *credential.ProviderRef, app *v1beta1.Application, render *appRender) (ctrl.Result, error) {
 	// A spoke that was a kubeconfig spoke a moment ago may still have a credential cached
 	// under the same key. It must not outlive the switch.
 	r.credentials.Invalidate(client.ObjectKeyFromObject(sc))
@@ -426,6 +468,15 @@ func (r *Reconciler) reconcileProviderConnect(ctx context.Context, sc *v1beta1.S
 	inventoryPass := r.inventoryDue(sc, status)
 	r.syncInventory(ctx, sc, status, nil, latency)
 	r.syncCloud(ctx, sc, status, inventoryPass)
+
+	// Every failure path above returned already, so the projections run only on a pass that
+	// observed the spoke Connected. vela-core orders the steps itself (the connected step
+	// waits on this very condition), so the hub only reads back how far the workflow got.
+	// The pull then reports whatever Cluster the spoke has, dispatched or not. None of the
+	// three returns an error or changes the requeue.
+	projectBootstrapped(sc, status, app, render)
+	projectDispatched(sc, status, app, render)
+	r.pullSpokeStatus(ctx, sc, status)
 
 	return r.finish(ctx, sc, status, probeInterval(sc), nil)
 }
@@ -502,6 +553,35 @@ func (r *Reconciler) markRegistered(sc *v1beta1.SpokeCluster, status *v1beta1.Sp
 		"gateway secret is up to date")
 }
 
+// ensureConnectApplication renders and applies the Application for a connect spoke. With
+// neither spec.bootstrap nor spec.blueprintRef there is nothing to render and any owned
+// Application is deleted instead. A failure to apply is projected on the conditions the
+// spec asks for and the pass goes on to probe: the spoke is as reachable as it was.
+// The returned app is nil when nothing was applied; render is never nil.
+func (r *Reconciler) ensureConnectApplication(ctx context.Context, sc *v1beta1.SpokeCluster, status *v1beta1.SpokeClusterStatus) (*v1beta1.Application, *appRender) {
+	render, err := r.renderApplication(ctx, sc)
+	if err != nil {
+		// Only the infra part can fail the render, and a connect spoke has none.
+		render = &appRender{}
+	}
+	if render.empty() {
+		r.forgetApplication(ctx, sc, status)
+		return nil, render
+	}
+	spec, err := render.spec(sc)
+	if err != nil {
+		projectApplicationError(sc, status, err.Error())
+		return nil, render
+	}
+	app, err := r.ensureApplication(ctx, sc, spec)
+	if err != nil {
+		klog.ErrorS(err, "Application could not be applied", "spokecluster", klog.KObj(sc))
+		projectApplicationError(sc, status, err.Error())
+		return nil, render
+	}
+	return app, render
+}
+
 // probeSpoke dispatches to the probe seam when a test set one, and to the real probe
 // otherwise.
 func (r *Reconciler) probeSpoke(ctx context.Context, sc *v1beta1.SpokeCluster) (time.Duration, error) {
@@ -564,9 +644,9 @@ func (r *Reconciler) updateStatus(ctx context.Context, sc *v1beta1.SpokeCluster,
 }
 
 // statusNeedsWrite reports whether next differs from prev in any operator-facing
-// field. latencyMillis still moves on every healthy pass and is stripped from the
-// compare so it does not force a write alone. lastSyncedTime moves once per
-// inventory interval and is written, because it is what spaces inventory reads. lastProbeTime
+// field. latencyMillis, lastSyncedTime and health.lastPulledAt still move on every
+// healthy pass and are stripped from the compare so they do not force a write alone.
+// lastProbeTime
 // is written on the first probe and then at most once per probeHeartbeatInterval
 // while Connected stays True, so LAST PROBE stays recent without ~2 etcd writes
 // per spoke per interval. Connection flips always write. Repeated probe failures
@@ -601,6 +681,11 @@ func statusForCompare(in v1beta1.SpokeClusterStatus) *v1beta1.SpokeClusterStatus
 	out.LastProbeTime = nil
 	if out.ClusterInfo != nil {
 		out.ClusterInfo.LatencyMillis = 0
+	}
+	// health.lastPulledAt moves on every Connected pass like lastSyncedTime does, and
+	// is written alongside any real change or the probe heartbeat.
+	if out.Health != nil {
+		out.Health.LastPulledAt = nil
 	}
 	return out
 }
@@ -712,6 +797,10 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 			MaxConcurrentReconciles: r.concurrentReconciles,
 		}).
 		For(&v1beta1.SpokeCluster{}, builder.WithPredicates(ignoreOwnStatusWrites)).
+		// The Application's status moves while the substrate creates the cluster and the
+		// workflow steps run; owning it wakes the spoke on every change instead of on the
+		// backstop, and on the deletion of a legacy or released Application.
+		Owns(&v1beta1.Application{}).
 		// Source kubeconfig Secrets and configFrom Secrets in the gateway namespace
 		// already sit in the RBAC-01 informer. A cluster-wide Secret watch would need
 		// ClusterRole list/watch, which that change removed on purpose. Tenant-namespace

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	"github.com/stretchr/testify/require"
@@ -52,12 +53,13 @@ func splitYAMLDocuments(t GinkgoTInterface, path string) []string {
 	return docs
 }
 
-// Both envtest specs share one control plane. Starting a kube-apiserver and etcd
-// takes the better part of a minute, and nothing either spec does needs isolation
-// from the other: they use distinct object names inside one namespace.
+// Every envtest spec in this package shares one control plane. Starting a
+// kube-apiserver and etcd takes the better part of a minute, and nothing any spec
+// does needs isolation from the others: they use distinct object names inside one
+// namespace.
 //
 // ContinueOnFailure because Ordered otherwise skips the remaining specs once one
-// fails, and these two are independent. Without it a changed example document
+// fails, and these specs are independent. Without it a changed example document
 // failing InstallAndApply would silently take the CEL rejection coverage with it.
 var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 	var (
@@ -330,7 +332,7 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 			},
 			{
 				name: "phase-2-provisioning-in-connect-mode",
-				want: "infraProvisioning is not supported in connect mode",
+				want: "infraProvisioning is only read in modes 'provision' and 'adopt'",
 				spec: SpokeClusterSpec{
 					Mode:              SpokeClusterModeConnect,
 					Credential:        CredentialSpec{Type: CredentialTypeKubeconfig, Kubeconfig: kubeconfigArm()},
@@ -427,5 +429,295 @@ var _ = Describe("SpokeClusterCRD envtest", Ordered, ContinueOnFailure, func() {
 				},
 			}))
 		})
+
+		By("refusing a connect spoke that tries to move straight to provision", func() {
+			spoke := &SpokeCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "connect-to-provision", Namespace: "vela-system"},
+				Spec: SpokeClusterSpec{
+					Mode:       SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialTypeKubeconfig, Kubeconfig: kubeconfigArm()},
+				},
+			}
+			r.NoError(k8sClient.Create(ctx, spoke))
+			spoke.Spec.Mode = SpokeClusterModeProvision
+			spoke.Spec.InfraProvisioning = &InfraProvisioning{BlueprintRef: &BlueprintReference{Name: "infra"}}
+			err := k8sClient.Update(ctx, spoke)
+			r.Error(err, "connect to provision is not an allowed mode transition")
+			r.Contains(err.Error(), "release", "the rejection has to spell out the allowed transitions")
+		})
+
+		By("letting a connect spoke adopt its cluster", func() {
+			spoke := &SpokeCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "connect-to-adopt", Namespace: "vela-system"},
+				Spec: SpokeClusterSpec{
+					Mode:       SpokeClusterModeConnect,
+					Credential: CredentialSpec{Type: CredentialTypeKubeconfig, Kubeconfig: kubeconfigArm()},
+				},
+			}
+			r.NoError(k8sClient.Create(ctx, spoke))
+			spoke.Spec.Mode = SpokeClusterModeAdopt
+			spoke.Spec.InfraProvisioning = &InfraProvisioning{BlueprintRef: &BlueprintReference{Name: "infra"}}
+			r.NoError(k8sClient.Update(ctx, spoke), "connect to adopt is an allowed mode transition")
+		})
+	})
+
+	// The stored CRD has to carry the release counter through the status subresource,
+	// otherwise the controller's per-incarnation Application name resets on every pass.
+	It("StatusRoundTripsInfraIncarnation", func() {
+		t := GinkgoT()
+		r := require.New(t)
+		ctx := context.Background()
+
+		spoke := &SpokeCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "incarnation-counter", Namespace: "vela-system"},
+			Spec: SpokeClusterSpec{
+				Mode: SpokeClusterModeConnect,
+				Credential: CredentialSpec{
+					Type:       CredentialTypeKubeconfig,
+					Kubeconfig: &KubeconfigCredential{SecretRef: SecretKeyRef{Name: "some-kubeconfig"}},
+				},
+			},
+		}
+		r.NoError(k8sClient.Create(ctx, spoke))
+		spoke.Status.InfraIncarnation = 3
+		r.NoError(k8sClient.Status().Update(ctx, spoke))
+
+		got := &SpokeCluster{}
+		r.NoError(k8sClient.Get(ctx, client.ObjectKeyFromObject(spoke), got))
+		r.Equal(int32(3), got.Status.InfraIncarnation, "status.infraIncarnation must round-trip through the API server")
+	})
+
+	// spec.bootstrap names the ClusterPlane the hub renders into the spoke's runtime
+	// install. It is valid in every mode, so a connect spoke carries it unchanged.
+	It("AcceptsBootstrapPlaneRefInConnectMode", func() {
+		r := require.New(GinkgoT())
+		ctx := context.Background()
+
+		r.NoError(k8sClient.Create(ctx, &SpokeCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "bootstrap-connect", Namespace: "vela-system"},
+			Spec: SpokeClusterSpec{
+				Mode: SpokeClusterModeConnect,
+				Credential: CredentialSpec{
+					Type:       CredentialTypeKubeconfig,
+					Kubeconfig: &KubeconfigCredential{SecretRef: SecretKeyRef{Name: "some-kubeconfig"}},
+				},
+				Bootstrap: &BootstrapSpec{PlaneRef: PlaneReference{Name: "foundation-runtime"}},
+			},
+		}), "a connect spoke with spec.bootstrap.planeRef must be admitted")
+	})
+
+	// An empty bootstrap block says nothing about which plane to render, so the
+	// schema refuses it even with the webhook off.
+	It("RejectsBootstrapWithoutPlaneRef", func() {
+		r := require.New(GinkgoT())
+		ctx := context.Background()
+
+		err := k8sClient.Create(ctx, &SpokeCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "bootstrap-empty", Namespace: "vela-system"},
+			Spec: SpokeClusterSpec{
+				Mode: SpokeClusterModeConnect,
+				Credential: CredentialSpec{
+					Type:       CredentialTypeKubeconfig,
+					Kubeconfig: &KubeconfigCredential{SecretRef: SecretKeyRef{Name: "some-kubeconfig"}},
+				},
+				Bootstrap: &BootstrapSpec{},
+			},
+		})
+		r.Error(err, "the API server must refuse spec.bootstrap without a planeRef")
+		r.Contains(err.Error(), "planeRef", "the rejection has to name the missing field")
+	})
+
+	// status.bootstrap is the kubectl projection of the bootstrap Application and has
+	// to survive the status subresource like status.provisioning does.
+	It("StatusRoundTripsBootstrap", func() {
+		r := require.New(GinkgoT())
+		ctx := context.Background()
+
+		spoke := &SpokeCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "bootstrap-status", Namespace: "vela-system"},
+			Spec: SpokeClusterSpec{
+				Mode: SpokeClusterModeConnect,
+				Credential: CredentialSpec{
+					Type:       CredentialTypeKubeconfig,
+					Kubeconfig: &KubeconfigCredential{SecretRef: SecretKeyRef{Name: "some-kubeconfig"}},
+				},
+			},
+		}
+		r.NoError(k8sClient.Create(ctx, spoke))
+		want := &ProvisioningStatus{ApplicationName: "sc-x-bootstrap", Healthy: true, Phase: "running", Message: "m"}
+		spoke.Status.Bootstrap = want
+		r.NoError(k8sClient.Status().Update(ctx, spoke))
+
+		got := &SpokeCluster{}
+		r.NoError(k8sClient.Get(ctx, client.ObjectKeyFromObject(spoke), got))
+		r.Equal(want, got.Status.Bootstrap, "status.bootstrap must round-trip through the API server")
+	})
+
+	// A spoke Cluster names one blueprint revision per lifecycle phase, and the
+	// hub reads its status back, so every status field has to survive the
+	// subresource unchanged.
+	It("ClusterAdmitsAllPhaseRefsAndRoundTripsStatus", func() {
+		r := require.New(GinkgoT())
+		ctx := context.Background()
+
+		cluster := &Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "spoke-cluster", Namespace: "vela-system"},
+			Spec: ClusterSpec{
+				ClusterInit:       &PhaseSpec{BlueprintRef: BlueprintReference{Name: "init-abc12345"}},
+				PlaneProvisioning: &PhaseSpec{BlueprintRef: BlueprintReference{Name: "planes-abc12345"}},
+				HealthValidation:  &PhaseSpec{BlueprintRef: BlueprintReference{Name: "health-abc12345"}},
+			},
+		}
+		r.NoError(k8sClient.Create(ctx, cluster), "a Cluster with all three phase refs must be admitted")
+
+		now := metav1.NewTime(time.Now().Truncate(time.Second))
+		wantStatus := ClusterStatus{
+			ObservedGeneration: 1,
+			Phase:              ClusterPhaseDegraded,
+			Conditions: []metav1.Condition{{
+				Type: ClusterConditionBlueprintResolved, Status: metav1.ConditionTrue,
+				Reason: "Resolved", Message: "all revisions found", LastTransitionTime: now,
+			}},
+			Planes: []PlaneStatus{
+				{Name: "network", Phase: LifecyclePhaseClusterInit, Application: "network-abc12345", PlaneRevision: "network-abc12345", Healthy: true},
+				{Name: "storage", Phase: LifecyclePhasePlaneProvisioning, Application: "storage-abc12345", Healthy: false, Message: "pvc pending"},
+			},
+			Health: &ClusterHealth{Status: "Degraded", PlanesHealthy: 1, PlanesTotal: 2, LastCheckTime: &now},
+		}
+		cluster.Status = wantStatus
+		r.NoError(k8sClient.Status().Update(ctx, cluster))
+
+		got := &Cluster{}
+		r.NoError(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), got))
+		r.Equal(wantStatus, got.Status, "Cluster status must round-trip through the status subresource")
+	})
+
+	// A Cluster that names no phase at all has nothing to run, so the schema
+	// refuses it even with no webhook.
+	It("ClusterRejectsSpecWithoutAnyPhaseRef", func() {
+		r := require.New(GinkgoT())
+		ctx := context.Background()
+
+		err := k8sClient.Create(ctx, &Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "spoke-cluster-empty", Namespace: "vela-system"},
+		})
+		r.Error(err, "the API server must refuse a Cluster with no phase ref")
+		r.Contains(err.Error(), "clusterInit", "the rejection has to name the phases one of which is required")
+	})
+
+	// Blueprints written before phases existed carry no phase; they keep working
+	// as plain plane provisioning.
+	It("BlueprintPlanePhaseDefaultsToPlaneProvisioning", func() {
+		r := require.New(GinkgoT())
+		ctx := context.Background()
+
+		blueprint := &ClusterBlueprint{
+			ObjectMeta: metav1.ObjectMeta{Name: "phase-default", Namespace: "vela-system"},
+			Spec: ClusterBlueprintSpec{Planes: []BlueprintPlane{
+				{Name: "network", Ref: BlueprintReference{Name: "network"}},
+			}},
+		}
+		r.NoError(k8sClient.Create(ctx, blueprint))
+		got := &ClusterBlueprint{}
+		r.NoError(k8sClient.Get(ctx, client.ObjectKeyFromObject(blueprint), got))
+		r.Equal(LifecyclePhasePlaneProvisioning, got.Spec.Planes[0].Phase, "a plane without a phase is plane provisioning")
+	})
+
+	// Anything outside the phase enum is a typo and is refused.
+	It("BlueprintPlanePhaseRejectsValueOutsideEnum", func() {
+		r := require.New(GinkgoT())
+		ctx := context.Background()
+
+		err := k8sClient.Create(ctx, &ClusterBlueprint{
+			ObjectMeta: metav1.ObjectMeta{Name: "phase-nonsense", Namespace: "vela-system"},
+			Spec: ClusterBlueprintSpec{Planes: []BlueprintPlane{
+				{Name: "network", Ref: BlueprintReference{Name: "network"}, Phase: LifecyclePhase("nonsense")},
+			}},
+		})
+		r.Error(err, "the API server must refuse a phase outside the lifecycle enum")
+		r.Contains(err.Error(), "phase", "the rejection has to name the field")
+	})
+
+	// The revision kinds are what the hub ships to the spoke; each has to store
+	// and read back with its labels and pinned references intact.
+	It("ClusterPlaneRevisionRoundTrips", func() {
+		r := require.New(GinkgoT())
+		ctx := context.Background()
+
+		planeRev := &ClusterPlaneRevision{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "network-abc12345", Namespace: "vela-system",
+				Labels: map[string]string{LabelPlaneName: "network", LabelPlaneHash: "abc12345"},
+			},
+			Spec: ClusterPlaneRevisionSpec{
+				PlaneName: "network", Hash: "abc12345", Description: "cni and dns",
+				Components: []ClusterPlaneComponent{{Name: "cilium", Type: "helm"}},
+			},
+		}
+		r.NoError(k8sClient.Create(ctx, planeRev))
+		gotPlane := &ClusterPlaneRevision{}
+		r.NoError(k8sClient.Get(ctx, client.ObjectKeyFromObject(planeRev), gotPlane))
+		r.Equal(planeRev.Spec, gotPlane.Spec)
+		r.Equal("network", gotPlane.Labels[LabelPlaneName])
+	})
+
+	It("ClusterBlueprintRevisionRoundTrips", func() {
+		r := require.New(GinkgoT())
+		ctx := context.Background()
+
+		blueprintRev := &ClusterBlueprintRevision{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "base-def67890", Namespace: "vela-system",
+				Labels: map[string]string{LabelBlueprintName: "base", LabelBlueprintHash: "def67890"},
+			},
+			Spec: ClusterBlueprintRevisionSpec{
+				BlueprintName: "base", Hash: "def67890",
+				Planes: []BlueprintPlaneRevision{
+					{Name: "network", Phase: LifecyclePhaseClusterInit, PlaneRevision: "network-abc12345"},
+					{Name: "storage", Phase: LifecyclePhasePlaneProvisioning, PlaneRevision: "storage-abc12345", DependsOn: []string{"network"}},
+				},
+			},
+		}
+		r.NoError(k8sClient.Create(ctx, blueprintRev))
+		gotBlueprint := &ClusterBlueprintRevision{}
+		r.NoError(k8sClient.Get(ctx, client.ObjectKeyFromObject(blueprintRev), gotBlueprint))
+		r.Equal(blueprintRev.Spec, gotBlueprint.Spec)
+	})
+
+	// Phase has no omitempty, so a plane left without one serializes as the
+	// empty string, which the enum refuses. That is what keeps a snapshot from
+	// leaving a plane's stage blank; the field being required never comes into
+	// play here.
+	It("ClusterBlueprintRevisionRejectsEmptyPlanePhase", func() {
+		r := require.New(GinkgoT())
+		ctx := context.Background()
+
+		err := k8sClient.Create(ctx, &ClusterBlueprintRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: "base-nophase", Namespace: "vela-system"},
+			Spec: ClusterBlueprintRevisionSpec{
+				BlueprintName: "base", Hash: "nophase0",
+				Planes: []BlueprintPlaneRevision{{Name: "network", PlaneRevision: "network-abc12345"}},
+			},
+		})
+		r.Error(err, "the phase enum must refuse the empty string a plane without a phase serializes to")
+		r.Contains(err.Error(), "phase")
+	})
+
+	// The plane name becomes the spoke Application name, so the snapshot refuses
+	// anything that is not a DNS-1123 label even though the source blueprint
+	// already checked it.
+	It("ClusterBlueprintRevisionRejectsNonDNSPlaneName", func() {
+		r := require.New(GinkgoT())
+		ctx := context.Background()
+
+		err := k8sClient.Create(ctx, &ClusterBlueprintRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: "base-badname", Namespace: "vela-system"},
+			Spec: ClusterBlueprintRevisionSpec{
+				BlueprintName: "base", Hash: "badname0",
+				Planes: []BlueprintPlaneRevision{{Name: "Net_Work", Phase: LifecyclePhaseClusterInit, PlaneRevision: "network-abc12345"}},
+			},
+		})
+		r.Error(err, "the API server must refuse a plane name that is not a DNS-1123 label")
+		r.Contains(err.Error(), "name")
 	})
 })

@@ -20,6 +20,7 @@ package spokecluster
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,13 +32,15 @@ import (
 	"github.com/oam-dev/kubevela/pkg/spokecluster/credential"
 )
 
-// Validate checks a SpokeCluster against the Phase 1 policy rules that the
-// structural schema cannot express: connect-only mode, the reserved cluster
-// names (local, and the provider registration prefix), the credential union's
-// exactly-one-arm and per-provider required fields, same-namespace kubeconfig secretRef, and rejection of
-// infraProvisioning in connect mode. blueprintRef and rolloutStrategyRef are
-// accepted and ignored. It has no client or context dependency so it can run
-// identically in the webhook and in tests.
+// Validate checks a SpokeCluster against the admission policy rules that the
+// structural schema cannot express: connect, provision or adopt mode, the reserved
+// cluster name, the credential union's exactly-one-arm and per-provider required
+// fields, same-namespace kubeconfig secretRef, and infraProvisioning required
+// in provision and adopt modes and forbidden in connect, and a bootstrap block
+// that names its ClusterPlane. blueprintRef and rolloutStrategyRef are accepted
+// and ignored. It looks at one object only; the
+// mode transition rule on update lives in ValidateTransition. It has no client or
+// context dependency so it can run identically in the webhook and in tests.
 //
 // For the credentialProvider arm it checks the envelope only: a name in the
 // form of a DNS label other than kubeconfig, a config that is a JSON object,
@@ -47,9 +50,11 @@ import (
 func Validate(sc *v1beta1.SpokeCluster) field.ErrorList {
 	var errs field.ErrorList
 
-	if sc.Spec.Mode != v1beta1.SpokeClusterModeConnect {
+	switch sc.Spec.Mode {
+	case v1beta1.SpokeClusterModeConnect, v1beta1.SpokeClusterModeProvision, v1beta1.SpokeClusterModeAdopt:
+	default:
 		errs = append(errs, field.Invalid(field.NewPath("spec", "mode"), sc.Spec.Mode,
-			"mode must be 'connect' (provision and adopt are not supported in Phase 1)"))
+			"mode must be 'connect', 'provision' or 'adopt'"))
 	}
 
 	if sc.Name == multicluster.ClusterLocalName {
@@ -66,15 +71,37 @@ func Validate(sc *v1beta1.SpokeCluster) field.ErrorList {
 	// kubeconfig spoke that later moves to a provider then carries no invalid value.
 	errs = append(errs, ValidateSettingAnnotations(sc.Annotations)...)
 
-	// infraProvisioning belongs to mode: provision. blueprintRef and
-	// rolloutStrategyRef stay accepted and ignored so GitOps can land the
-	// Phase 2 shape early; no Phase 1 controller reads them.
+	// infraProvisioning belongs to the modes where the hub manages infrastructure:
+	// provision, where it is the blueprint the hub renders to create the cluster,
+	// and adopt, where it describes a cluster that already exists so the hub can
+	// take it over. In connect it is forbidden, so a stored object never implies
+	// infrastructure management the hub is not going to do.
 	//
-	// The CRD carries the same rule in CEL, so this holds with the webhook off.
-	// Both report the same message, so an operator sees one wording either way.
-	if sc.Spec.InfraProvisioning != nil {
-		errs = append(errs, field.Forbidden(field.NewPath("spec", "infraProvisioning"),
-			"infraProvisioning is not supported in connect mode (Phase 2)"))
+	// The CRD carries the same two rules in CEL so they hold with the webhook
+	// off. The mode and forbidden-in-connect messages match the CEL messages
+	// exactly; the required check is stricter here (it also rejects an empty
+	// name) and its message differs. The error path is deliberately the leaf,
+	// spec.infraProvisioning.blueprintRef.name, whichever level is missing, so
+	// the table test and kubectl output stay uniform.
+	switch sc.Spec.Mode {
+	case v1beta1.SpokeClusterModeProvision, v1beta1.SpokeClusterModeAdopt:
+		if sc.Spec.InfraProvisioning == nil || sc.Spec.InfraProvisioning.BlueprintRef == nil ||
+			sc.Spec.InfraProvisioning.BlueprintRef.Name == "" {
+			errs = append(errs, field.Required(field.NewPath("spec", "infraProvisioning", "blueprintRef", "name"),
+				"modes 'provision' and 'adopt' require the blueprint that describes the cluster"))
+		}
+	default:
+		if sc.Spec.InfraProvisioning != nil {
+			errs = append(errs, field.Forbidden(field.NewPath("spec", "infraProvisioning"),
+				"infraProvisioning is only read in modes 'provision' and 'adopt'"))
+		}
+	}
+
+	// bootstrap is valid in every mode; its only rule is that it names a plane, which
+	// the CRD also enforces (required plus minLength) so it holds with the webhook off.
+	if sc.Spec.Bootstrap != nil && sc.Spec.Bootstrap.PlaneRef.Name == "" {
+		errs = append(errs, field.Required(field.NewPath("spec", "bootstrap", "planeRef", "name"),
+			"bootstrap requires the ClusterPlane to render"))
 	}
 
 	return errs
@@ -111,6 +138,28 @@ func ValidateSettingAnnotations(annotations map[string]string) field.ErrorList {
 		}
 	}
 	return errs
+}
+
+// ValidateTransition enforces the mode state machine on update. connect may become
+// adopt (bring an attached cluster under management); provision may become adopt (the
+// honest mode after a retain and re-create); provision or adopt may become connect
+// (release: the hub stops managing the infrastructure). Everything else is refused:
+// connect to provision would try to create a cluster that exists, adopt to provision
+// would claim the hub created it. The CRD carries the same rule in CEL.
+func ValidateTransition(old, cur *v1beta1.SpokeCluster) field.ErrorList {
+	if old == nil || old.Spec.Mode == cur.Spec.Mode {
+		return nil
+	}
+	allowed := map[v1beta1.SpokeClusterMode][]v1beta1.SpokeClusterMode{
+		v1beta1.SpokeClusterModeConnect:   {v1beta1.SpokeClusterModeAdopt},
+		v1beta1.SpokeClusterModeProvision: {v1beta1.SpokeClusterModeAdopt, v1beta1.SpokeClusterModeConnect},
+		v1beta1.SpokeClusterModeAdopt:     {v1beta1.SpokeClusterModeConnect},
+	}
+	if slices.Contains(allowed[old.Spec.Mode], cur.Spec.Mode) {
+		return nil
+	}
+	return field.ErrorList{field.Forbidden(field.NewPath("spec", "mode"),
+		fmt.Sprintf("mode may not change from %q to %q; allowed: connect to adopt, provision to adopt, provision or adopt to connect (release)", old.Spec.Mode, cur.Spec.Mode))}
 }
 
 // validateCredential enforces the discriminated union: exactly the arm named

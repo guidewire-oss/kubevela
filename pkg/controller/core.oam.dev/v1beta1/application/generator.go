@@ -18,6 +18,7 @@ package application
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -348,8 +349,73 @@ func (h *AppHandler) checkComponentHealth(appParser *appfile.Parser, af *appfile
 			return false, nil, nil, nil, err
 		}
 
+		isHealth = h.markStaleRevision(isHealth, status, output, outputs)
+
 		return isHealth, status, output, outputs, err
 	}
+}
+
+// markStaleRevision adjusts a collected health result for live objects left behind by an older
+// Application revision. Both the deploy step's pre-check and the component dispatcher skip the
+// apply for a component whose health check passes. A resource recorded in the root
+// ResourceTracker (garbage-collect strategy never or onAppDelete) stays "contained" across
+// Application revisions, so a healthy live object left behind by the previous revision would
+// otherwise keep a new revision from ever reaching the cluster. When isHealth is true and one of
+// the live objects qualifies (see staleRevisionResource), status.Healthy is cleared, a note is
+// appended to status.Message, and false is returned; otherwise isHealth is returned unchanged.
+// The render hash covers the whole object including the appRevision label, so a new revision
+// never matches it; when the spec is unchanged the apply then changes only metadata, which is cheap.
+func (h *AppHandler) markStaleRevision(isHealth bool, status *common.ApplicationComponentStatus, output *unstructured.Unstructured, outputs []*unstructured.Unstructured) bool {
+	if !isHealth {
+		return isHealth
+	}
+	liveObjects := append([]*unstructured.Unstructured{output}, outputs...)
+	stale, found := h.staleRevisionResource(liveObjects...)
+	if !found {
+		return isHealth
+	}
+	if status != nil {
+		status.Healthy = false
+		note := fmt.Sprintf("%s %s applied by revision %s, current revision is %s; pending re-apply",
+			stale.GetKind(), stale.GetName(), stale.GetLabels()[oam.LabelAppRevision], h.currentAppRev.Name)
+		if status.Message == "" {
+			status.Message = note
+		} else {
+			status.Message = status.Message + "; " + note
+		}
+	}
+	return false
+}
+
+// staleRevisionResource returns the first live object that this Application controls, that the
+// resource keeper would relabel on apply, and whose app.oam.dev/appRevision label names a revision
+// other than the current one. Skipped: nil objects, objects without the label (for example adopted
+// via take-over), objects controlled by another Application (a shared-resource non-owner only
+// patches the shared-by annotation, so the owner's revision label stays), and objects an apply-once
+// "*" rule or a read-only rule keeps as they are (their labels are frozen at creation).
+func (h *AppHandler) staleRevisionResource(liveObjects ...*unstructured.Unstructured) (*unstructured.Unstructured, bool) {
+	currentRev := h.currentAppRev.Name
+	if currentRev == "" {
+		return nil, false
+	}
+	appKey := applicationKey(h.app)
+	for _, obj := range liveObjects {
+		if obj == nil {
+			continue
+		}
+		rev := obj.GetLabels()[oam.LabelAppRevision]
+		if rev == "" || rev == currentRev {
+			continue
+		}
+		if controllingApplication(obj) != appKey {
+			continue
+		}
+		if h.resourceKeeper.IsReadOnly(obj) || h.resourceKeeper.IsApplyOnceAll(obj) {
+			continue
+		}
+		return obj, true
+	}
+	return nil, false
 }
 
 func (h *AppHandler) applyComponentFunc(appParser *appfile.Parser, af *appfile.Appfile) oamprovidertypes.ComponentApply {
@@ -610,4 +676,27 @@ func getComponentResources(ctx context.Context, manifest *types.ComponentManifes
 		traits = append(traits, v)
 	}
 	return workload, traits, nil
+}
+
+// controllingApplication returns "<namespace>/<name>" of the Application whose ownership labels
+// the object carries, or "" when it carries none.
+func controllingApplication(obj client.Object) string {
+	labels := obj.GetLabels()
+	if labels == nil {
+		return ""
+	}
+	appName, appNs := labels[oam.LabelAppName], labels[oam.LabelAppNamespace]
+	if appName == "" || appNs == "" {
+		return ""
+	}
+	return appNs + "/" + appName
+}
+
+// applicationKey is the "<namespace>/<name>" key controllingApplication compares against.
+func applicationKey(app *v1beta1.Application) string {
+	ns := app.Namespace
+	if ns == "" {
+		ns = metav1.NamespaceDefault
+	}
+	return ns + "/" + app.GetName()
 }

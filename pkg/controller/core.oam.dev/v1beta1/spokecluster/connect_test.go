@@ -68,7 +68,7 @@ func newTestReconciler(t GinkgoTInterface, objs ...client.Object) *Reconciler {
 	cli := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(objs...).
-		WithStatusSubresource(&v1beta1.SpokeCluster{}).
+		WithStatusSubresource(&v1beta1.SpokeCluster{}, &v1beta1.Application{}).
 		WithIndex(&v1beta1.SpokeCluster{}, configMapRefIndex, configMapRefIndexKeys).
 		WithIndex(&v1beta1.SpokeCluster{}, configSecretRefIndex, configSecretRefIndexKeys).
 		Build()

@@ -54,6 +54,30 @@ func (r *Reconciler) emit(obj runtime.Object, e event.Event) {
 //   - CredentialValid False (new): Warning MaterializeFailed / NoProvider / SpecInvalid
 //   - Registered False (new): Warning RegisterFailed
 //   - InfoSynced False (new): Warning DiscoveryFailed
+//   - InfraProvisioned True, or False/Provisioning or False/Releasing (new): Normal
+//     InfraReady / Provisioning / Releasing
+//   - InfraProvisioned False, any other reason (new): Warning BlueprintUnresolved /
+//     InfraRenderFailed / InfraFailed / InfraUnmanagedExists / ReleaseRefused /
+//     SpecInvalid
+//   - InfraProvisioned removed after a release: Normal InfraReleased, emitted from
+//     releaseInfra itself because there is no condition left to compare
+//   - Bootstrapped True, or False/Bootstrapping (new): Normal Bootstrapped / Bootstrapping
+//   - Bootstrapped False, any other reason (new): Warning BootstrapFailed /
+//     BootstrapPlaneUnresolved
+//   - Dispatched True, or False/Dispatching (new): Normal Dispatched / Dispatching
+//   - Dispatched False, any other reason (new): Warning DispatchFailed /
+//     BlueprintUnresolved
+//   - Bootstrapped and Dispatched removed together once a connect spoke has neither
+//     spec.bootstrap nor spec.blueprintRef: Normal ApplicationReleased, emitted from
+//     forgetApplication itself for the same reason as InfraReleased
+//   - A failed Application workflow rerun by bumping publishVersion: Normal
+//     WorkflowRestarted, emitted from ensureApplication on the pass that bumped it
+//   - SpokeReady -> True: Normal SpokeReady. Its False reasons are silent: not-ready is
+//     the normal state of a spoke still provisioning, and ClusterAbsent is the steady
+//     state of every connect-only spoke
+//   - A pull that failed for any reason other than NotFound: Warning
+//     SpokeStatusPullFailed, emitted from pullSpokeStatus itself on every such pass
+//     because the condition is deliberately left unchanged
 //
 // Connection -> Unknown deliberately has no event of its own. It is always the
 // consequence of a credential or registration failure that already emitted, so a second
@@ -98,6 +122,83 @@ func (r *Reconciler) emitStatusEvents(sc *v1beta1.SpokeCluster, prev, next *v1be
 		cond.Reason != reasonClusterIDChanged || reportedReason != reasonClusterIDChanged {
 		emitWarningOnConditionFalse(r, sc, prev, next, v1beta1.SpokeClusterConditionInfoSynced)
 	}
+	emitInfraProvisionedEvent(r, sc, prev, next)
+	emitBootstrappedEvent(r, sc, prev, next)
+	emitDispatchedEvent(r, sc, prev, next)
+	emitSpokeReadyEvent(r, sc, prev, next)
+}
+
+// emitBootstrappedEvent reports runtime installation progress and failures, on the same
+// model as emitInfraProvisionedEvent: Bootstrapping is the normal in-flight state and
+// reaching True is progress, both Normal; BootstrapFailed and BootstrapPlaneUnresolved
+// are Warnings and count as condition failures. Each transition reports once, so a
+// runtime stuck installing on a 30s probe interval does not flood the Events API.
+func emitBootstrappedEvent(r *Reconciler, sc *v1beta1.SpokeCluster, prev, next *v1beta1.SpokeClusterStatus) {
+	emitProgressOrFault(r, sc, prev, next, v1beta1.SpokeClusterConditionBootstrapped, reasonBootstrapping)
+}
+
+// emitInfraProvisionedEvent reports provisioning progress and failures. Provisioning
+// and Releasing are the normal in-flight states and are Normal events; every other
+// False reason (BlueprintUnresolved, InfraRenderFailed, InfraUnhealthy,
+// InfraUnmanagedExists, ReleaseRefused, SpecInvalid) is a Warning and counts as a
+// condition failure, so a permanent misconfiguration is visible in events and metrics
+// rather than only in the condition.
+func emitInfraProvisionedEvent(r *Reconciler, sc *v1beta1.SpokeCluster, prev, next *v1beta1.SpokeClusterStatus) {
+	emitProgressOrFault(r, sc, prev, next, v1beta1.SpokeClusterConditionInfraProvisioned, reasonProvisioning, reasonReleasing)
+}
+
+// emitDispatchedEvent reports bundle shipping on the same model: Dispatching is in
+// flight, True is progress, DispatchFailed and BlueprintUnresolved are faults.
+func emitDispatchedEvent(r *Reconciler, sc *v1beta1.SpokeCluster, prev, next *v1beta1.SpokeClusterStatus) {
+	emitProgressOrFault(r, sc, prev, next, v1beta1.SpokeClusterConditionDispatched, reasonDispatching)
+}
+
+// emitSpokeReadyEvent reports only the arrival at True. See emitStatusEvents for why the
+// False reasons stay silent.
+func emitSpokeReadyEvent(r *Reconciler, sc *v1beta1.SpokeCluster, prev, next *v1beta1.SpokeClusterStatus) {
+	nextCond, changed := conditionTransition(prev, next, v1beta1.SpokeClusterConditionSpokeReady)
+	if !changed || nextCond.Status != metav1.ConditionTrue {
+		return
+	}
+	r.emit(sc, event.Normal(event.Reason(nextCond.Reason), nextCond.Message))
+}
+
+// emitProgressOrFault is the shared transition model for the render conditions: a new
+// True, or a new False carrying one of inFlight, is a Normal event; any other new False
+// is a Warning and counts as a condition failure. An unchanged status and reason emits
+// nothing, so a condition stuck on a 30s probe interval reports once.
+func emitProgressOrFault(r *Reconciler, sc *v1beta1.SpokeCluster, prev, next *v1beta1.SpokeClusterStatus, condType string, inFlight ...string) {
+	nextCond, changed := conditionTransition(prev, next, condType)
+	if !changed {
+		return
+	}
+	normal := nextCond.Status == metav1.ConditionTrue
+	for _, reason := range inFlight {
+		normal = normal || nextCond.Reason == reason
+	}
+	if normal {
+		r.emit(sc, event.Normal(event.Reason(nextCond.Reason), nextCond.Message))
+		return
+	}
+	r.emit(sc, event.Warning(event.Reason(nextCond.Reason), fmt.Errorf("%s", nextCond.Message)))
+	spokeConditionFailures.WithLabelValues(sc.Namespace, sc.Name, condType, nextCond.Reason).Inc()
+}
+
+// conditionTransition returns next's condition of condType and whether its status or
+// reason differs from prev's. A condition absent from next is never a transition.
+func conditionTransition(prev, next *v1beta1.SpokeClusterStatus, condType string) (*metav1.Condition, bool) {
+	nextCond := meta.FindStatusCondition(next.Conditions, condType)
+	if nextCond == nil {
+		return nil, false
+	}
+	var prevCond *metav1.Condition
+	if prev != nil {
+		prevCond = meta.FindStatusCondition(prev.Conditions, condType)
+	}
+	if prevCond != nil && prevCond.Status == nextCond.Status && prevCond.Reason == nextCond.Reason {
+		return nextCond, false
+	}
+	return nextCond, true
 }
 
 // countConnectionTransition counts transitions to Connected and Disconnected only. Unknown

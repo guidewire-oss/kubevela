@@ -46,6 +46,11 @@ type ResourceKeeper interface {
 	// PruneComponentResources deletes what a component no longer renders. See
 	// the implementation for why this is not part of Dispatch.
 	PruneComponentResources(context.Context, string, []*unstructured.Unstructured) ([]v1beta1.ManagedResource, error)
+	// IsApplyOnceAll reports whether an apply-once rule with path "*" keeps the whole live object,
+	// metadata included, on application update.
+	IsApplyOnceAll(*unstructured.Unstructured) bool
+	// IsReadOnly reports whether a read-only policy rule matches the resource.
+	IsReadOnly(*unstructured.Unstructured) bool
 
 	// GetAppliedResources returns the current applied resources from the ResourceTracker.
 	GetAppliedResources() []common.ClusterObjectReference

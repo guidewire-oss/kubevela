@@ -79,6 +79,18 @@ spec:
       name: ENDPOINT
       priority: 1
       type: string
+    - jsonPath: .status.provisioning.phase
+      name: PROVISION
+      priority: 1
+      type: string
+    - jsonPath: .status.bootstrap.phase
+      name: BOOTSTRAP
+      priority: 1
+      type: string
+    - jsonPath: .status.health.phase
+      name: SPOKE
+      priority: 1
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: AGE
       type: date
@@ -128,6 +140,27 @@ spec:
                     type: string
                 required:
                 - name
+                type: object
+              bootstrap:
+                description: |-
+                  Bootstrap, when set, makes the hub install the spoke's runtime (Flux and vela-core)
+                  by rendering the referenced ClusterPlane into an Application targeted at this spoke
+                  through the gateway. It is read in every mode once the spoke is Connected and is
+                  re-applied on each pass, so a deleted runtime is repaired; it is never a state sync.
+                properties:
+                  planeRef:
+                    description: PlaneRef is the ClusterPlane in the SpokeCluster's
+                      namespace to render.
+                    properties:
+                      name:
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
+                required:
+                - planeRef
                 type: object
               credential:
                 description: |-
@@ -261,22 +294,27 @@ spec:
                 - detach
                 - orphan
                 type: string
+              infraDeletionPolicy:
+                default: retain
+                description: |-
+                  InfraDeletionPolicy controls what happens to infrastructure created by
+                  infraProvisioning when this SpokeCluster is deleted. retain keeps the
+                  substrate objects (and so the cluster); delete lets vela-core's garbage
+                  collection remove them. Read in modes provision and adopt.
+                enum:
+                - retain
+                - delete
+                type: string
               infraProvisioning:
                 description: |-
-                  InfraProvisioning references the shared cloud infrastructure the hub
-                  reconciles against cloud APIs before the cluster is dispatched to (VPC,
-                  IAM, DNS, and cluster creation when mode is provision).
-
-                  Phase 2 stub: defined so the schema is forward-compatible. No Phase 1
-                  controller reconciles it. Rejected in connect mode by both the CRD's CEL
-                  rules and the admission webhook, because provisioning infrastructure is
-                  what mode: provision is for, and accepting the field would imply the hub
-                  was going to act on it.
+                  InfraProvisioning references the ClusterBlueprint the hub renders into an
+                  Application on itself to create (provision) or claim (adopt) the cluster.
+                  Rejected in connect mode by the CRD's CEL rules and the admission webhook.
                 properties:
                   blueprintRef:
                     description: |-
-                      BlueprintRef references the ClusterBlueprint that describes the shared
-                      infrastructure to reconcile on the hub.
+                      BlueprintRef names the ClusterBlueprint, in the SpokeCluster's namespace,
+                      whose components the hub renders into the infra Application.
                     properties:
                       name:
                         description: Name of the referenced object.
@@ -337,6 +375,30 @@ spec:
           status:
             description: SpokeClusterStatus is the observed state of a managed cluster.
             properties:
+              bootstrap:
+                description: |-
+                  Bootstrap mirrors the bootstrap Application once spec.bootstrap is set. A
+                  projection for kubectl, not a second source of truth.
+                properties:
+                  applicationName:
+                    description: ApplicationName is the hub Application this field
+                      mirrors.
+                    type: string
+                  healthy:
+                    description: Healthy is true when every component of the Application
+                      reports healthy.
+                    type: boolean
+                  message:
+                    description: Message summarizes the component health messages.
+                    type: string
+                  phase:
+                    description: Phase is the Application phase (rendering, runningWorkflow,
+                      running, workflowFailed).
+                    type: string
+                required:
+                - applicationName
+                - healthy
+                type: object
               cloud:
                 description: |-
                   Cloud is the spoke's control plane as the cloud sees it, for a provider
@@ -579,26 +641,63 @@ spec:
                 type: string
               dispatchedRevision:
                 description: |-
-                  DispatchedRevision is the blueprint revision the hub last dispatched to the
-                  spoke. The dispatch controller advances a spoke when this differs from
-                  spec.blueprintRef.revision.
-
-                  Phase 2 stub: written by the dispatch controller once blueprint dispatch is
-                  built; empty in connect-only Phase 1.
+                  DispatchedRevision is the ClusterBlueprintRevision name the hub last shipped
+                  to the spoke. One ClusterBlueprint snapshots to one ClusterBlueprintRevision
+                  and the dispatched spoke Cluster names that revision in all three of its
+                  phase refs, so one name identifies the whole dispatch. The dispatch on the
+                  hub writes it after the bundle is applied and advances the spoke when the
+                  snapshot of spec.blueprintRef hashes to a different name.
                 type: string
               health:
                 description: |-
-                  Health is the spoke's blueprint health, pulled from the spoke Cluster on
-                  demand while connected. The spoke never pushes it to the hub.
-
-                  Phase 2 stub: populated once blueprint dispatch and spoke-side health
-                  aggregation exist; nil in connect-only Phase 1.
+                  Health is the spoke's blueprint health, pulled from the spoke Cluster's
+                  status on demand while connected. The status pull on the hub fills it; the
+                  spoke never pushes it.
                 properties:
                   lastPulledAt:
                     description: LastPulledAt is when the hub last pulled health from
                       the spoke.
                     format: date-time
                     type: string
+                  phase:
+                    description: |-
+                      Phase is the spoke Cluster's lifecycle phase at the last pull. It is a
+                      plain string on purpose: the hub copies whatever the spoke reports, so a
+                      spoke running a newer or older vela-cluster-core cannot make the pull fail
+                      on a value the hub does not know. Expected values are Pending,
+                      Initializing, Provisioning, Validating, Ready and Degraded.
+                    type: string
+                  planes:
+                    description: Planes is the per-plane health as the spoke Cluster
+                      reported it.
+                    items:
+                      description: SpokePlaneHealth is one plane's health as pulled
+                        from the spoke Cluster.
+                      properties:
+                        healthy:
+                          description: Healthy is true when every component of the
+                            plane's Application is healthy.
+                          type: boolean
+                        message:
+                          description: Message summarizes the plane's component health
+                            messages.
+                          type: string
+                        name:
+                          description: Name is the plane's name within the dispatched
+                            blueprint.
+                          type: string
+                        phase:
+                          description: |-
+                            Phase is the lifecycle stage the plane ran in on the spoke. A plain string
+                            for the same reason as SpokeClusterHealth.Phase: it is copied from the
+                            spoke across version skew. Expected values are clusterInit,
+                            planeProvisioning and healthValidation.
+                          type: string
+                      required:
+                      - healthy
+                      - name
+                      type: object
+                    type: array
                   planesHealthy:
                     description: PlanesHealthy is the number of blueprint planes reporting
                       healthy.
@@ -609,10 +708,18 @@ spec:
                     type: integer
                   status:
                     description: |-
-                      Status is the aggregate blueprint health of the spoke (for example Healthy
-                      or Degraded).
+                      Status is the aggregate blueprint health of the spoke: Healthy,
+                      Progressing while the spoke converges, or Degraded.
                     type: string
                 type: object
+              infraIncarnation:
+                description: |-
+                  InfraIncarnation is the index of the current infrastructure incarnation. Each
+                  completed release increments it, so the next provision or adopt renders its
+                  Application under a new name and vela-core applies the retained objects instead of
+                  skipping them on their stale revision markers. Zero until the first release.
+                format: int32
+                type: integer
               lastProbeTime:
                 description: |-
                   LastProbeTime is when the hub last wrote a probe observation into status.
@@ -628,6 +735,30 @@ spec:
                   by the controller.
                 format: int64
                 type: integer
+              provisioning:
+                description: |-
+                  Provisioning mirrors the infraProvisioning Application in mode: provision.
+                  It is a projection for kubectl, not a second source of truth.
+                properties:
+                  applicationName:
+                    description: ApplicationName is the hub Application this field
+                      mirrors.
+                    type: string
+                  healthy:
+                    description: Healthy is true when every component of the Application
+                      reports healthy.
+                    type: boolean
+                  message:
+                    description: Message summarizes the component health messages.
+                    type: string
+                  phase:
+                    description: Phase is the Application phase (rendering, runningWorkflow,
+                      running, workflowFailed).
+                    type: string
+                required:
+                - applicationName
+                - healthy
+                type: object
             type: object
         type: object
         x-kubernetes-validations:
@@ -636,10 +767,18 @@ spec:
         - message: name must not start with cluster-credential-provider-, which is
             reserved for credential provider registrations
           rule: '!self.metadata.name.startsWith(''cluster-credential-provider-'')'
-        - message: mode must be 'connect' in Phase 1 (provision and adopt are not
-            supported yet)
-          rule: self.spec.mode == 'connect'
-        - message: infraProvisioning is not supported in connect mode (Phase 2)
+        - message: mode must be 'connect', 'provision' or 'adopt'
+          rule: self.spec.mode in ['connect', 'provision', 'adopt']
+        - message: modes 'provision' and 'adopt' require infraProvisioning.blueprintRef
+          rule: self.spec.mode == 'connect' || (has(self.spec.infraProvisioning) &&
+            has(self.spec.infraProvisioning.blueprintRef))
+        - message: mode may only change connect to adopt, provision to adopt, or provision/adopt
+            to connect (release)
+          rule: self.spec.mode == oldSelf.spec.mode || (oldSelf.spec.mode == 'connect'
+            && self.spec.mode == 'adopt') || (oldSelf.spec.mode == 'provision' &&
+            self.spec.mode == 'adopt') || (oldSelf.spec.mode in ['provision', 'adopt']
+            && self.spec.mode == 'connect')
+        - message: infraProvisioning is only read in modes 'provision' and 'adopt'
           rule: self.spec.mode != 'connect' || !has(self.spec.infraProvisioning)
     served: true
     storage: true

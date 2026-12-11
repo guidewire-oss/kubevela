@@ -18,6 +18,7 @@ package resourcekeeper
 
 import (
 	"context"
+	"slices"
 
 	pkgmulticluster "github.com/kubevela/pkg/multicluster"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -54,6 +55,26 @@ func (h *resourceKeeper) isReadOnly(manifest *unstructured.Unstructured) bool {
 		return false
 	}
 	return h.policies.ReadOnly.FindStrategy(manifest)
+}
+
+// IsReadOnly reports whether a read-only policy rule matches the resource.
+func (h *resourceKeeper) IsReadOnly(manifest *unstructured.Unstructured) bool {
+	return h.isReadOnly(manifest)
+}
+
+// IsApplyOnceAll reports whether an apply-once rule with path "*" matches the resource and takes
+// effect on application update. Such a rule keeps the whole live object, metadata included, so
+// its labels are frozen at creation. An apply-once policy without rules does not count: it still
+// updates metadata.
+func (h *resourceKeeper) IsApplyOnceAll(manifest *unstructured.Unstructured) bool {
+	if h.policies.ApplyOnce == nil {
+		return false
+	}
+	strategy := h.policies.ApplyOnce.FindStrategy(manifest)
+	if strategy == nil || !shouldMerge(strategy.ApplyOnceAffectStrategy, v1alpha1.ApplyOnceStrategyOnAppUpdate) {
+		return false
+	}
+	return slices.Contains(strategy.Path, "*")
 }
 
 func (h *resourceKeeper) getUpdateStrategy(manifest *unstructured.Unstructured) *v1alpha1.ResourceUpdateStrategy {

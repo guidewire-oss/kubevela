@@ -30,6 +30,40 @@ rules:
   - apiGroups: ["core.oam.dev"]
     resources: ["spokeclusters/finalizers"]
     verbs: ["update"]
+  # mode: provision renders the infraProvisioning blueprint into an owned Application
+  # and watches it for health. The blueprint and its planes are read by name.
+  - apiGroups: ["core.oam.dev"]
+    resources: ["applications"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Migration from the per-role Applications: their ResourceTrackers are read to strip
+  # the application markers from every object they applied before they are deleted.
+  - apiGroups: ["core.oam.dev"]
+    resources: ["resourcetrackers"]
+    verbs: ["get", "list"]
+  - apiGroups: ["core.oam.dev"]
+    resources: ["clusterblueprints", "clusterplanes"]
+    verbs: ["get", "list", "watch"]
+  # spec.blueprintRef: the hub snapshots the blueprint and its planes into immutable
+  # revisions (create only, never rewritten) and ships the custom ComponentDefinitions
+  # the planes use, read by name.
+  - apiGroups: ["core.oam.dev"]
+    resources: ["clusterblueprintrevisions", "clusterplanerevisions"]
+    verbs: ["get", "list", "watch", "create"]
+  - apiGroups: ["core.oam.dev"]
+    resources: ["componentdefinitions"]
+    verbs: ["get", "list", "watch"]
+  # Cluster: on the hub, pullSpokeStatus reads the spoke's Cluster through the gateway
+  # proxy; on a spoke, the same ClusterRole backs the spoke-side Cluster controller,
+  # which owns the object's status and finalizers.
+  - apiGroups: ["core.oam.dev"]
+    resources: ["clusters"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["core.oam.dev"]
+    resources: ["clusters/status"]
+    verbs: ["update", "patch"]
+  - apiGroups: ["core.oam.dev"]
+    resources: ["clusters/finalizers"]
+    verbs: ["update"]
   # Direct Get of a Secret in a SpokeCluster's namespace: the kubeconfig source credential
   # (reconcile and the admission webhook's kubeconfig check) and a configFrom secretRef.
   # list/watch stay off the ClusterRole so the manager never starts a
