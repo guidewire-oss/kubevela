@@ -15,7 +15,8 @@ aws ecr describe-images --repository-name $REPO --region $REGION --image-ids ima
 
 echo "== IAM"
 for r in $CAPA_ROLE $CP_ROLE $NODE_ROLE $SPOKE_ROLE; do aws iam get-role --role-name $r >/dev/null 2>&1 && ok "role $r" || miss "role $r"; done
-aws iam get-role-policy --role-name $HUB_ROLE --policy-name assume-cp-spoke-roles >/dev/null 2>&1 && ok "hub role policy assume-cp-spoke-roles" || miss "hub role policy assume-cp-spoke-roles"
+for hub in $HUB_ROLE_PODID $HUB_ROLE_IRSA; do aws iam get-role-policy --role-name $hub --policy-name assume-cp-spoke-roles >/dev/null 2>&1 && ok "$hub policy assume-cp-spoke-roles" || miss "$hub policy assume-cp-spoke-roles"; done
+grep -q "role/$SPOKE_ROLE" $CC/work/provider-values.yaml 2>/dev/null && ok "spoke role in the provider allowedRoles (values file)" || miss "spoke role missing from $CC/work/provider-values.yaml allowedRoles"
 
 echo "== CAPI on the hub"
 kubectl --kubeconfig $HUB_KC get deploy -n $CAPA_NS capa-controller-manager >/dev/null 2>&1 && ok "capa-controller-manager $(kubectl --kubeconfig $HUB_KC get deploy -n $CAPA_NS capa-controller-manager -o jsonpath='{.status.readyReplicas}/{.spec.replicas}')" || miss "capa-controller-manager"

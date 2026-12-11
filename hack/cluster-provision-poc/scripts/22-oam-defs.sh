@@ -9,7 +9,7 @@ export KUBECONFIG=$HUB_KC
 STEPS=$WORKTREE/vela-templates/definitions/cluster-infra/workflowstep
 
 apply_step() { # CUE file
-  /tmp/vela def apply "$1" -n $NS --dry-run | kubectl apply --server-side --force-conflicts --field-manager=cluster-provision-poc -f -
+  $VELA def apply "$1" -n $NS --dry-run | kubectl apply --server-side --force-conflicts --field-manager=cluster-provision-poc -f -
 }
 apply_step $STEPS/wait-spoke-connected.cue
 apply_step $STEPS/dispatch-blueprint.cue

@@ -1,0 +1,30 @@
+apiVersion: core.oam.dev/v1beta1
+kind: SpokeCluster
+metadata:
+  name: cpspoke1
+  namespace: vela-system
+  labels:
+    provider: aws
+    region: us-west-2
+    purpose: cluster-provision-poc
+spec:
+  mode: provision
+  infraDeletionPolicy: retain
+  infraProvisioning:
+    blueprintRef:
+      name: eks-capi
+  # The credential is the one the spoke will have once it exists. Every value is a literal:
+  # the blueprint chose the cluster name, and the spoke role is pre-created by 02-iam.sh with a
+  # predictable name (A-025, "prefer predictable names"). cluster-gateway asks the AWS provider
+  # for the endpoint and the CA once EKS is ACTIVE; nothing is read back from CAPA.
+  credential:
+    type: credentialProvider
+    credentialProvider:
+      name: aws
+      config:
+        clusterName: tenant-gokarna-cp-cpspoke1
+        region: us-west-2
+        roleArn: arn:aws:iam::776719623202:role/tenant-gokarna-cp-spoke-cpspoke1
+        externalId: us-west-2/776719623202/atmos-scratch-chub/vela-system/credential-provider-aws
+        identity: podIdentity
+  probeIntervalSeconds: 30

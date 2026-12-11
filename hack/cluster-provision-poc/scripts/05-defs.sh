@@ -5,7 +5,7 @@
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 export KUBECONFIG=$HUB_KC
-/tmp/vela def apply $POC/defs/eks-capi.cue -n $NS
+$VELA def apply $WORKTREE/vela-templates/definitions/cluster-infra/component/eks-capi.cue -n $NS
 
 addon_version() { aws eks describe-addon-versions --region $REGION --kubernetes-version $K8S_VERSION --addon-name $1 --query 'addons[0].addonVersions[0].addonVersion' --output text; }
 V_CNI=$(addon_version vpc-cni); V_PROXY=$(addon_version kube-proxy); V_DNS=$(addon_version coredns); V_PIA=$(addon_version eks-pod-identity-agent)

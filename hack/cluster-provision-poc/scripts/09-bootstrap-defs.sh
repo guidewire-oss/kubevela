@@ -17,7 +17,7 @@ DEF=$WORKTREE/vela-templates/definitions/cluster-infra/component/helm-flux.cue
 FLUX_URL=${FLUX_URL:-https://raw.githubusercontent.com/roguepikachu/kubevela/poc/cluster-provision/vela-templates/definitions/cluster-infra/manifests/flux-v2.9.6-source-helm.yaml}
 PLANE=$OUT/plane-foundation-runtime.yaml
 
-/tmp/vela def apply $DEF -n $NS
+$VELA def apply $DEF -n $NS
 curl -fsS -o /dev/null --max-time 15 "$FLUX_URL" || echo "WARNING: $FLUX_URL is not fetchable from here; the hub cannot render the flux component until the branch is pushed"
 
 # Namespaces go in their own first component: vela-core dry-runs every object of a component on the

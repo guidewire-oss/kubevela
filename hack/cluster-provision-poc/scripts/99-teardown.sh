@@ -49,7 +49,8 @@ fa=$(aws eks list-pod-identity-associations --cluster-name $EKS_NAME --region $R
 [ -n "$fa" ] && [ "$fa" != None ] && aws eks delete-pod-identity-association --cluster-name $EKS_NAME --region $REGION --association-id $fa && echo "deleted Pod Identity association $fa (flux-system/source-controller)"
 aws iam detach-role-policy --role-name ${PREFIX}-flux-ecr --policy-arn arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly 2>/dev/null
 aws iam delete-role --role-name ${PREFIX}-flux-ecr 2>/dev/null && echo "deleted role ${PREFIX}-flux-ecr"
-aws iam delete-role-policy --role-name $HUB_ROLE --policy-name assume-cp-spoke-roles || true
+for hub in $HUB_ROLE_PODID $HUB_ROLE_IRSA; do aws iam delete-role-policy --role-name $hub --policy-name assume-cp-spoke-roles || true; done
+echo "NOTE: remove arn:aws:iam::${ACCT}:role/$SPOKE_ROLE from allowedRoles in $CC/work/provider-values.yaml and helm upgrade credential-provider-aws"
 aws iam delete-role-policy --role-name $SPOKE_ROLE --policy-name describe-own-cluster || true
 for i in 1 2 3 4 5 6; do arn=arn:aws:iam::${ACCT}:policy/${CAPA_ROLE}-$i; aws iam detach-role-policy --role-name $CAPA_ROLE --policy-arn $arn 2>/dev/null; aws iam delete-policy --policy-arn $arn 2>/dev/null; done
 aws iam detach-role-policy --role-name $CP_ROLE --policy-arn arn:aws:iam::aws:policy/AmazonEKSClusterPolicy 2>/dev/null

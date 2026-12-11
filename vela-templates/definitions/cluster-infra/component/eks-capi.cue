@@ -1,3 +1,5 @@
+import "strings"
+
 "eks-capi": {
 	type: "component"
 	annotations: {"definition.oam.dev/scope": "cluster"}
@@ -27,6 +29,16 @@
 }
 
 template: {
+	// The username EKS assigns to a role access entry when none is given:
+	// arn:aws:sts::<account>:assumed-role/<role name>/{{SessionName}}. Derived from the spoke
+	// principal ARN (arn:aws:iam::<account>:role/<path/>name) unless the plane sets spokeUsername.
+	_arnParts: strings.Split(parameter.spokePrincipalArn, ":")
+	_roleName: strings.TrimPrefix(_arnParts[5], "role/")
+	_accessEntryUsername: *"arn:aws:sts::\(_arnParts[4]):assumed-role/\(_roleName)/{{SessionName}}" | string
+	if parameter.spokeUsername != _|_ {
+		_accessEntryUsername: parameter.spokeUsername
+	}
+
 	// The control plane is the primary output: its status.ready is the health signal.
 	output: {
 		apiVersion: "controlplane.cluster.x-k8s.io/v1beta2"
@@ -57,7 +69,13 @@ template: {
 			accessConfig: authenticationMode: "api_and_config_map"
 			accessEntries: [{
 				principalARN: parameter.spokePrincipalArn
-				type:         "standard"
+				// CAPA v2.13.1 recreates an access entry on every reconcile when spec.username differs
+				// from the live entry (pkg/cloud/services/eks/accessentry.go). An empty username is
+				// defaulted by EKS to the assumed-role form below, so it never matches and the entry
+				// flaps every few seconds, failing hub requests that land in the gap (seen 2026-10-13).
+				// Spelling the default out keeps the entry stable.
+				username: _accessEntryUsername
+				type:     "standard"
 				accessPolicies: [{
 					policyARN: "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
 					accessScope: type: "cluster"
@@ -158,6 +176,8 @@ template: {
 		nodeRoleName:         string
 		// +usage=IAM principal granted AmazonEKSClusterAdminPolicy through an access entry (the SpokeCluster's spoke role)
 		spokePrincipalArn: string
+		// +usage=Kubernetes username of the spoke's access entry. Leave unset for a plain role ARN: the default is what EKS assigns (arn:aws:sts::<account>:assumed-role/<role>/{{SessionName}}), spelled out so CAPA does not recreate the entry on every reconcile. Set it for a role with a path, or to pin a different username
+		spokeUsername?: string
 		// +usage=CIDRs allowed to reach the API server on 443 besides the cluster's own nodes; set the hub's VPC CIDR for a same-VPC hub
 		controlPlaneIngressCidrs: *[] | [...string]
 		// +usage=Adopting an EKS cluster CAPA did not create requires the cluster to carry the tag sigs.k8s.io/cluster-api-provider-aws/cluster/<eksClusterName>=owned; CAPA refuses an untagged cluster as not owned. The rendered objects are identical; this flag records intent on the plane and lets other substrates switch to their import form (Crossplane managementPolicies Observe, ACK adoption annotation)

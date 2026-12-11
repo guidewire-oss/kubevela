@@ -18,3 +18,30 @@ Order, by slice:
 
 `backup.sh` pushes the branch; `00-status.sh` prints the live state. Logs and generated manifests
 were written to an `out/` directory that is not committed.
+
+## Retarget of 2026-12-11: hub `chub`, credential provider, branch `poc/cluster-provision-cc`
+
+The scripts now run against `atmos-scratch-chub`, the hub that carries the Connect review build
+(kubevela#7918, cluster-gateway#224) and the AWS credential provider, from the branch
+`poc/cluster-provision-cc` (this POC squashed onto `feat/cluster-connect`). What changed:
+
+- `env.sh`: hub, VPC, subnets, Kubernetes 1.36, credentials from `~/.dev/aws.env`, the merged
+  kubeconfig and values files of `/workspaces/oam/cluster-connect-rebuild`, image repository
+  `tenant-gokarna-cc/vela-core`.
+- `manifests/`: the SpokeCluster uses `credential.type: credentialProvider` (`name: aws`,
+  `identity: podIdentity`). The typed `aws` arm is gone from the API.
+- `02-iam.sh`: the spoke role trusts the two Connect hub roles (`tenant-gokarna-cc-hub-podid`,
+  `-irsa`) with the provider's external ID and the session tag `vela-cluster=cpspoke1`; both hub
+  roles get the inline policy `assume-cp-spoke-roles`. The spoke role must also be in the
+  provider's `allowedRoles` (`cluster-connect-rebuild/work/provider-values.yaml`, then
+  `helm upgrade credential-provider-aws`).
+- `04-hub.sh`: no Pod Identity association for vela-cluster-core; the upgrade keeps the Connect
+  values file and only changes the vela-core image; it asserts cluster-core has no `AWS_*` env.
+- `01-image.sh`: cross-compiles and layers the binaries on the previous ECR image (Docker Hub is
+  unreachable from this daemon); also builds the `vela` CLI into `$BIN`.
+- `eks-capi.cue`: `accessEntries[0].username` is now set to the value EKS would default to, so
+  CAPA v2.13.1 stops recreating the entry every reconcile (the 2026-10-13 flap).
+
+Run order on resume (nothing has been run yet after the retarget): `02-iam.sh`, provider values
+upgrade, `01-image.sh`, `03-capi.sh` (jsPolicies on `chub` to Warn first), `04-hub.sh`, `05-defs.sh`,
+`06-spoke.sh`, then 07 and the later slices as in the table above.

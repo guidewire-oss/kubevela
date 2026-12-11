@@ -1,0 +1,26 @@
+apiVersion: core.oam.dev/v1beta1
+kind: SpokeCluster
+metadata:
+  name: cpspoke1
+  namespace: vela-system
+  labels:
+    provider: aws
+    region: us-west-2
+    purpose: cluster-provision-poc
+spec:
+  mode: adopt
+  infraDeletionPolicy: retain
+  infraProvisioning:
+    blueprintRef:
+      name: eks-capi
+  credential:
+    type: credentialProvider
+    credentialProvider:
+      name: aws
+      config:
+        clusterName: tenant-gokarna-cp-cpspoke1
+        region: us-west-2
+        roleArn: arn:aws:iam::776719623202:role/tenant-gokarna-cp-spoke-cpspoke1
+        externalId: us-west-2/776719623202/atmos-scratch-chub/vela-system/credential-provider-aws
+        identity: podIdentity
+  probeIntervalSeconds: 30

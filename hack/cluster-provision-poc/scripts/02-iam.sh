@@ -60,11 +60,16 @@ for p in AmazonEKSWorkerNodePolicy AmazonEKS_CNI_Policy AmazonEC2ContainerRegist
   aws iam attach-role-policy --role-name $NODE_ROLE --policy-arn arn:aws:iam::aws:policy/$p
 done
 
-# 3. Spoke role for the cluster CAPA will create, trusted by the Connect hub role
+# 3. Spoke role for the cluster CAPA will create. The AWS credential provider on the hub assumes it
+# with the Connect hub role that matches the SpokeCluster's config.identity (Pod Identity or IRSA),
+# the provider's external ID, and the session tag vela-cluster=<SpokeCluster name>. Same trust shape
+# as the Connect runbook page 5, with both hub roles as principals.
 cat > spoke-trust.json <<EOF
 {"Version":"2012-10-17","Statement":[
- {"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::${ACCT}:role/${HUB_ROLE}"},"Action":"sts:AssumeRole","Condition":{"StringEquals":{"sts:ExternalId":"${EXTERNAL_ID}"}}},
- {"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::${ACCT}:role/${HUB_ROLE}"},"Action":"sts:TagSession"}]}
+ {"Effect":"Allow","Principal":{"AWS":["arn:aws:iam::${ACCT}:role/${HUB_ROLE_PODID}","arn:aws:iam::${ACCT}:role/${HUB_ROLE_IRSA}"]},
+  "Action":"sts:AssumeRole","Condition":{"StringEquals":{"sts:ExternalId":"${EXTERNAL_ID}","aws:RequestTag/vela-cluster":"${SPOKE}"}}},
+ {"Effect":"Allow","Principal":{"AWS":["arn:aws:iam::${ACCT}:role/${HUB_ROLE_PODID}","arn:aws:iam::${ACCT}:role/${HUB_ROLE_IRSA}"]},
+  "Action":"sts:TagSession","Condition":{"StringEquals":{"aws:RequestTag/vela-cluster":"${SPOKE}"}}}]}
 EOF
 ensure_role $SPOKE_ROLE spoke-trust.json "Provisioning POC: spoke role for $EKS_NAME"
 cat > spoke-perms.json <<EOF
@@ -72,17 +77,23 @@ cat > spoke-perms.json <<EOF
 EOF
 aws iam put-role-policy --role-name $SPOKE_ROLE --policy-name describe-own-cluster --policy-document file://spoke-perms.json
 
-# 4. Let the hub role assume every cp spoke role (MODIFIES the pre-existing Connect hub role)
+# 4. Let both Connect hub roles assume every cp spoke role (MODIFIES the pre-existing Connect hub
+# roles: a second inline policy next to their assume-spoke). The provider also needs the spoke role
+# in its allowedRoles: $CC/work/provider-values.yaml, then helm upgrade credential-provider-aws.
 cat > hub-cp-perms.json <<EOF
 {"Version":"2012-10-17","Statement":[{"Sid":"AssumeCpSpokeRoles","Effect":"Allow","Action":["sts:AssumeRole","sts:TagSession"],"Resource":"arn:aws:iam::${ACCT}:role/${PREFIX}-spoke-*"}]}
 EOF
-aws iam put-role-policy --role-name $HUB_ROLE --policy-name assume-cp-spoke-roles --policy-document file://hub-cp-perms.json
+aws iam put-role-policy --role-name $HUB_ROLE_PODID --policy-name assume-cp-spoke-roles --policy-document file://hub-cp-perms.json
+aws iam put-role-policy --role-name $HUB_ROLE_IRSA --policy-name assume-cp-spoke-roles --policy-document file://hub-cp-perms.json
 
-echo "== simulator: hub -> spoke role (expect allowed), capa -> iam:PassRole to the cluster roles (expect allowed)"
-aws iam simulate-principal-policy --policy-source-arn arn:aws:iam::${ACCT}:role/$HUB_ROLE --action-names sts:AssumeRole \
-  --resource-arns arn:aws:iam::${ACCT}:role/$SPOKE_ROLE --output json | jq -r '.EvaluationResults[]?.ResourceSpecificResults[]? | [.EvalResourceName, .EvalResourceDecision] | @tsv'
+echo "== simulator: hub roles -> spoke role (expect allowed), capa -> iam:PassRole to the cluster roles (expect allowed)"
+for hub in $HUB_ROLE_PODID $HUB_ROLE_IRSA; do
+  aws iam simulate-principal-policy --policy-source-arn arn:aws:iam::${ACCT}:role/$hub --action-names sts:AssumeRole sts:TagSession \
+    --resource-arns arn:aws:iam::${ACCT}:role/$SPOKE_ROLE --output json | jq -r --arg hub "$hub" '.EvaluationResults[]? | [$hub, .EvalActionName, .EvalDecision] | @tsv'
+done
 aws iam simulate-principal-policy --policy-source-arn arn:aws:iam::${ACCT}:role/$CAPA_ROLE --action-names iam:PassRole \
   --resource-arns arn:aws:iam::${ACCT}:role/$CP_ROLE arn:aws:iam::${ACCT}:role/$NODE_ROLE \
   --context-entries ContextKeyName=iam:PassedToService,ContextKeyValues=eks.amazonaws.com,ContextKeyType=string \
   --output json | jq -r '.EvaluationResults[]? | [.EvalActionName, .EvalDecision] | @tsv'
-echo "REGISTER: roles $CAPA_ROLE $CP_ROLE $NODE_ROLE $SPOKE_ROLE, managed policies ${CAPA_ROLE}-1..${CAPA_ROLE}-$parts, hub role inline policy assume-cp-spoke-roles (modification)"
+echo "REGISTER: roles $CAPA_ROLE $CP_ROLE $NODE_ROLE $SPOKE_ROLE, managed policies ${CAPA_ROLE}-1..${CAPA_ROLE}-$parts, inline policy assume-cp-spoke-roles on $HUB_ROLE_PODID and $HUB_ROLE_IRSA (modification)"
+echo "NEXT: add arn:aws:iam::${ACCT}:role/$SPOKE_ROLE to allowedRoles in $CC/work/provider-values.yaml and helm upgrade credential-provider-aws, or the provider refuses the role before any STS call"
