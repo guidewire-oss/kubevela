@@ -50,7 +50,7 @@ metadata:
   namespace: ${NS}
 spec:
   description: ${SPOKE}: cluster provisioning arm only (CAPA); 13-planes-clusterinit.sh adds the spoke-side planes
-  clusterProvisioning:
+  hubPlanes:
     - name: eks
       ref: {name: eks-capi-foundation}
 EOF

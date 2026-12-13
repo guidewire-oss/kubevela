@@ -15,6 +15,6 @@ metadata:
   namespace: vela-system
 spec:
   description: Cluster provisioning arm only, the CAPI substrate
-  clusterProvisioning:
+  hubPlanes:
     - name: eks
       ref: {name: eks-capi-foundation}

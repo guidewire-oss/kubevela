@@ -98,11 +98,11 @@ metadata:
   namespace: $NS
 spec:
   description: $SPOKE: CAPA in the cluster provisioning arm, policy and certificates at clusterInit on the spoke
-  clusterProvisioning:
+  hubPlanes:
   - name: eks
     ref:
       name: eks-capi-foundation
-  planes:
+  spokePlanes:
   - name: foundation-policy
     ref:
       name: foundation-policy

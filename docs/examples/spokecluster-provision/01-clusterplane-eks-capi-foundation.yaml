@@ -7,7 +7,7 @@
 # parameter block, so swapping substrates means changing `type` and nothing else.
 #
 # A plane is a template. Applying it creates nothing; it becomes infrastructure when a
-# ClusterBlueprint listing it under spec.clusterProvisioning is named by a SpokeCluster's blueprintRef.
+# ClusterBlueprint listing it under spec.hubPlanes is named by a SpokeCluster's blueprintRef.
 apiVersion: core.oam.dev/v1beta1
 kind: ClusterPlane
 metadata:

@@ -10,11 +10,11 @@ spec:
   description: CAPA in the cluster provisioning arm; clusterInit planes for every spoke, policy and certificates
   # Hub-side, in order, before the spoke exists. A connect SpokeCluster that names this
   # blueprint ignores this arm; a provision or adopt SpokeCluster requires it.
-  clusterProvisioning:
+  hubPlanes:
   - name: eks
     ref:
       name: eks-capi-foundation
-  planes:
+  spokePlanes:
   - name: foundation-policy
     ref:
       name: foundation-policy
