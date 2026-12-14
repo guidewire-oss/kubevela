@@ -33,6 +33,7 @@ import (
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1alpha1"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/crate"
 	"github.com/oam-dev/kubevela/pkg/crate/naming"
 	"github.com/oam-dev/kubevela/pkg/crate/service/api"
@@ -51,6 +52,9 @@ type rendererImpl struct {
 	fetchFn func(ctx context.Context, registry, crateName, version string) (*crate.Crate, error)
 	// clusterFn is a seam for tests; production reads the hub's version.
 	clusterFn func() (crate.Cluster, error)
+	// clusterInfoFn is a seam for tests; production reads the cluster-info
+	// Config.
+	clusterInfoFn func(ctx context.Context) (map[string]any, error)
 	// factsFn is a seam for tests; production reads vela-core's own gates
 	// and the hub's kinds.
 	factsFn func(crate.Cluster) crate.Facts
@@ -133,6 +137,12 @@ func (r *rendererImpl) RenderCrate(ctx context.Context, req api.CrateRequest) (*
 	if err != nil {
 		return nil, err
 	}
+	var facts map[string]any
+	if parsed.ReadsClusterInfo() {
+		if facts, err = r.clusterInfo(ctx); err != nil {
+			return nil, err
+		}
+	}
 	var held []crate.Installed
 	if r.installedFn != nil {
 		if held, err = r.installedFn(ctx, parsed.Name); err != nil {
@@ -140,11 +150,12 @@ func (r *rendererImpl) RenderCrate(ctx context.Context, req api.CrateRequest) (*
 		}
 	}
 	app, err := RenderInstall(ctx, parsed, held, crate.Install{
-		Parameters: req.Parameters,
-		Lines:      req.Lines,
-		Deprecated: req.Deprecated,
-		Namespace:  req.Namespace,
-		Cluster:    cluster,
+		Parameters:  req.Parameters,
+		Lines:       req.Lines,
+		Deprecated:  req.Deprecated,
+		Namespace:   req.Namespace,
+		Cluster:     cluster,
+		ClusterInfo: facts,
 	}, req.Placement, func() crate.Facts { return r.facts(cluster) })
 	if err != nil {
 		return nil, err
@@ -179,6 +190,14 @@ func (r *rendererImpl) cluster() (crate.Cluster, error) {
 		return r.clusterFn()
 	}
 	return ClusterInfo(singleton.KubeConfig.Get())
+}
+
+// clusterInfo returns the injected facts (tests) or the cluster-info Config's.
+func (r *rendererImpl) clusterInfo(ctx context.Context) (map[string]any, error) {
+	if r.clusterInfoFn != nil {
+		return r.clusterInfoFn(ctx)
+	}
+	return clusterinfo.Read(ctx, singleton.KubeClient.Get())
 }
 
 // facts returns the injected facts (tests) or the hub's.

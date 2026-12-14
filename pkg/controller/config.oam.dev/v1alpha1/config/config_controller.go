@@ -47,6 +47,7 @@ import (
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/condition"
 	apitypes "github.com/oam-dev/kubevela/apis/types"
 	legacyconfig "github.com/oam-dev/kubevela/pkg/config"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	icontext "github.com/oam-dev/kubevela/pkg/config/context"
 	oamctrl "github.com/oam-dev/kubevela/pkg/controller/core.oam.dev"
 	"github.com/oam-dev/kubevela/pkg/utils/apply"
@@ -612,11 +613,16 @@ func (r *Reconciler) UpdateStatus(ctx context.Context, cfg *configv1alpha1.Confi
 	})
 }
 
-// findConfigsForTemplate re-triggers Configs when their ConfigTemplate's status changes.
+// findConfigsForTemplate re-triggers Configs when their ConfigTemplate's status changes,
+// and the cluster-info Config when the extension of its template does: the extension is
+// part of the schema the Config is checked against.
 func (r *Reconciler) findConfigsForTemplate(ctx context.Context, obj client.Object) []reconcile.Request {
 	ct, ok := obj.(*configv1alpha1.ConfigTemplate)
 	if !ok {
 		return nil
+	}
+	if _, ext := ct.Labels[clusterinfo.LabelExtends]; ext {
+		return []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: clusterinfo.Namespace(), Name: clusterinfo.Name}}}
 	}
 	var list configv1alpha1.ConfigList
 	if err := r.List(ctx, &list); err != nil {

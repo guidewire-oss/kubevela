@@ -37,6 +37,7 @@ import (
 	"github.com/oam-dev/kubevela/apis/types"
 	"github.com/oam-dev/kubevela/pkg/auth"
 	legacyconfig "github.com/oam-dev/kubevela/pkg/config"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/config/writer"
 	"github.com/oam-dev/kubevela/pkg/cue/script"
 	"github.com/oam-dev/kubevela/pkg/utils"
@@ -119,6 +120,12 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 		return admission.Denied(legacyconfig.SystemScopePlacementError(obj.Namespace, obj.Name).Error())
 	}
 
+	if denied, err := h.extensionDenial(ctx, obj); err != nil {
+		return admission.Errored(http.StatusInternalServerError, err)
+	} else if denied != "" {
+		return admission.Denied(denied)
+	}
+
 	// One parse of the template serves every check on its nacos block. A template that
 	// does not compile is admitted, as before: the ConfigTemplate controller reports that
 	// through status.phase=Error.
@@ -127,6 +134,12 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 		return admission.ValidationResponse(true, "")
 	}
 	template := v.LookupPath(cue.ParsePath("template"))
+
+	if denied, err := h.redeclaredDenial(ctx, obj, template); err != nil {
+		return admission.Errored(http.StatusInternalServerError, err)
+	} else if denied != "" {
+		return admission.Denied(denied)
+	}
 
 	// The shape of the nacos block is admission's question, so the mistake shows at apply
 	// time rather than on the first Config made from the template. Whether the endpoint
@@ -170,6 +183,60 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 		return admission.Denied(denied)
 	}
 	return admission.ValidationResponse(true, "")
+}
+
+// extensionDenial is the refusal of a template labelled config.oam.dev/extends that is
+// not the one extension of cluster-info: it extends cluster-info, lives in vela-system
+// beside it, and no other template extends it already.
+func (h *ValidatingHandler) extensionDenial(ctx context.Context, obj *configv1alpha1.ConfigTemplate) (string, error) {
+	target, ok := obj.Labels[clusterinfo.LabelExtends]
+	if !ok {
+		return "", nil
+	}
+	ns := clusterinfo.Namespace()
+	switch {
+	case target != clusterinfo.Name:
+		return fmt.Sprintf("config template %s/%s: %s=%s names a template that cannot be extended; only %s can", obj.Namespace, obj.Name, clusterinfo.LabelExtends, target, clusterinfo.Name), nil
+	case obj.Namespace != ns:
+		return fmt.Sprintf("config template %s/%s: an extension of %s lives in %s, beside it", obj.Namespace, obj.Name, clusterinfo.Name, ns), nil
+	case obj.Name == clusterinfo.Name:
+		return fmt.Sprintf("config template %s/%s cannot extend itself", obj.Namespace, obj.Name), nil
+	}
+	exts, err := clusterinfo.Extensions(ctx, h.Client)
+	if err != nil {
+		return "", err
+	}
+	for _, ext := range exts {
+		if ext.Name != obj.Name {
+			return fmt.Sprintf("config template %s/%s: %s/%s already extends %s/%s, and only one template may", obj.Namespace, obj.Name, ext.Namespace, ext.Name, ns, clusterinfo.Name), nil
+		}
+	}
+	return "", nil
+}
+
+// redeclaredDenial is the refusal of a cluster-info extension whose parameter declares
+// a field the base declares: an extension only adds fields. A base not installed, or
+// not compiling, is not compared; resolving the template checks again.
+func (h *ValidatingHandler) redeclaredDenial(ctx context.Context, obj *configv1alpha1.ConfigTemplate, template cue.Value) (string, error) {
+	if obj.Labels[clusterinfo.LabelExtends] != clusterinfo.Name {
+		return "", nil
+	}
+	var base configv1alpha1.ConfigTemplate
+	if err := h.Client.Get(ctx, client.ObjectKey{Namespace: clusterinfo.Namespace(), Name: clusterinfo.Name}, &base); err != nil {
+		return "", client.IgnoreNotFound(err)
+	}
+	baseVal, err := script.CUE(base.Spec.Template).ParseToValueWithCueX(ctx)
+	if err != nil {
+		return "", nil
+	}
+	redeclared, err := clusterinfo.Redeclared(baseVal.LookupPath(cue.ParsePath("template.parameter")), template.LookupPath(cue.ParsePath("parameter")))
+	if err != nil {
+		return fmt.Sprintf("config template %s/%s: %v", obj.Namespace, obj.Name, err), nil
+	}
+	if len(redeclared) > 0 {
+		return clusterinfo.RedeclaredError(obj.Name, redeclared).Error(), nil
+	}
+	return "", nil
 }
 
 // foreignNacosEndpoint is the endpoint the template's nacos block names when it lies outside

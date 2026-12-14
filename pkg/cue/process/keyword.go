@@ -60,6 +60,9 @@ const (
 	ContextCluster = "cluster"
 	// ContextClusterVersion is the version object info of cluster
 	ContextClusterVersion = "clusterVersion"
+	// ContextClusterInfo is the hub's facts, the cluster-info Config's
+	// properties; empty when rendering for another cluster
+	ContextClusterInfo = "clusterInfo"
 	// ContextPublishVersion is the publish version of the app
 	ContextPublishVersion = "publishVersion"
 	// ContextWorkflowName is the name of the workflow

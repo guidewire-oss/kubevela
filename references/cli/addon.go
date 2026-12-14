@@ -47,6 +47,7 @@ import (
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
 	pkgaddon "github.com/oam-dev/kubevela/pkg/addon"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/oam"
 	addonutil "github.com/oam-dev/kubevela/pkg/utils/addon"
 	"github.com/oam-dev/kubevela/pkg/utils/apply"
@@ -1515,6 +1516,7 @@ func NewAddonPlanCommand(c common.Args) *cobra.Command {
 			}
 			if !offline {
 				addonArgs = withInstalledParameters(ctx, c, pkg.Name, addonArgs, cmd.ErrOrStderr())
+				pkg.ClusterInfo = clusterInfoToPlan(ctx, c, cmd.ErrOrStderr())
 			}
 			planned, err := pkgaddon.PlanFor(ctx, pkg, addonArgs)
 			if err != nil {
@@ -1550,6 +1552,20 @@ func withInstalledParameters(ctx context.Context, c common.Args, name string, ar
 	}
 	fmt.Fprintf(errOut, "Could not read the installed parameters of addon %s, planning with those given: %v\n", name, err)
 	return args
+}
+
+// clusterInfoToPlan is the cluster's facts the scenarios read as
+// context.clusterInfo, none when they cannot be read.
+func clusterInfoToPlan(ctx context.Context, c common.Args, errOut io.Writer) map[string]any {
+	k8sClient, err := c.GetClient()
+	if err == nil {
+		var info map[string]any
+		if info, err = clusterinfo.Read(ctx, k8sClient); err == nil {
+			return info
+		}
+	}
+	fmt.Fprintf(errOut, "Could not read the cluster's facts (config %s), planning without them: %v\n", clusterinfo.Name, err)
+	return nil
 }
 
 // loadAddonToPlan reads the addon in the directory addonOrDir, or the addon

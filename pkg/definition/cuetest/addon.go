@@ -92,6 +92,9 @@ type AddonFacts struct {
 	Vela         string          `json:"vela,omitempty"`
 	Kubernetes   string          `json:"kubernetes,omitempty"`
 	FeatureGates map[string]bool `json:"featureGates,omitempty"`
+	// ClusterInfo is the cluster-info Config's properties, read as
+	// context.clusterInfo.
+	ClusterInfo map[string]any `json:"clusterInfo,omitempty"`
 }
 
 // RenderAddon renders the addon in dir with the given parameters; see
@@ -126,6 +129,9 @@ func RenderAddonWith(dir string, in AddonInput) (*RenderedAddon, error) {
 		return nil, fmt.Errorf("inUse needs previousVersion: only an upgrade leaves out what is installed")
 	}
 	pkg.Namespace = in.Namespace
+	if in.Facts != nil {
+		pkg.ClusterInfo = in.Facts.ClusterInfo
+	}
 	parameter := in.Parameter
 	if parameter == nil {
 		parameter = map[string]any{}
@@ -350,13 +356,17 @@ func toMap(v any) (map[string]any, error) {
 }
 
 // hub stands in for the hub an inline crate's conditions and requirements
-// read. Without facts every requirement is met and the cluster's version
-// is unknown.
+// read. Without facts, or with only clusterInfo, every requirement is met
+// and the cluster's version is unknown.
 func (in AddonInput) hub() addon.HubReader {
 	return func() (crate.Cluster, crate.Facts, error) {
 		f := in.Facts
-		if f == nil {
-			return crate.Cluster{}, crate.Facts{Gate: func(string) (bool, bool) { return true, true }}, nil
+		if f == nil || (f.Vela == "" && f.Kubernetes == "" && f.FeatureGates == nil && f.ClusterInfo != nil) {
+			met := crate.Facts{Gate: func(string) (bool, bool) { return true, true }}
+			if f != nil {
+				met.ClusterInfo = f.ClusterInfo
+			}
+			return crate.Cluster{}, met, nil
 		}
 		cluster := crate.Cluster{VelaVersion: f.Vela, KubernetesVersion: crate.Version{GitVersion: f.Kubernetes}}
 		if v, err := utilversion.ParseGeneric(f.Kubernetes); err == nil {
@@ -370,6 +380,7 @@ func (in AddonInput) hub() addon.HubReader {
 				on, known := f.FeatureGates[name]
 				return on, known
 			},
+			ClusterInfo: f.ClusterInfo,
 		}, nil
 	}
 }

@@ -1,0 +1,16 @@
+{{- if .Values.clusterInfo.installConfigTemplate }}
+apiVersion: config.oam.dev/v1alpha1
+kind: ConfigTemplate
+metadata:
+  name: cluster-info
+  namespace: {{ .Release.Namespace }}
+spec:
+  {{- /* A system-scoped template must live in vela-system. Elsewhere it stays
+         namespace-scoped next to the controller. */}}
+  scope: {{ if eq .Release.Namespace "vela-system" }}system{{ else }}namespace{{ end }}
+  sensitive: false
+  alias: Cluster Info
+  description: Facts about the hub cluster, read as context.clusterInfo.
+  template: |
+{{ .Files.Get "config-templates/cluster-info.cue" | indent 4 }}
+{{- end }}

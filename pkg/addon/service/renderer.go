@@ -48,6 +48,7 @@ import (
 	pkgaddon "github.com/oam-dev/kubevela/pkg/addon"
 	"github.com/oam-dev/kubevela/pkg/addon/service/api"
 	pkgappfile "github.com/oam-dev/kubevela/pkg/appfile"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/crate"
 	crateservice "github.com/oam-dev/kubevela/pkg/crate/service"
 	"github.com/oam-dev/kubevela/pkg/oam"
@@ -89,6 +90,10 @@ type rendererImpl struct {
 
 	// clusterFn is a seam for tests; production reads the hub's version.
 	clusterFn func() (crate.Cluster, error)
+
+	// clusterInfoFn is a seam for tests; production reads the cluster-info
+	// Config.
+	clusterInfoFn func(ctx context.Context) (map[string]any, error)
 
 	// hub is the hub's versions as last read, kept for hubFactsTTL.
 	hub hubClusterCache
@@ -262,7 +267,7 @@ func Register() { api.SetDefaultRenderer(NewRenderer()) }
 
 // crateDecider decides an inline crate against the hub vela-core runs on.
 func (r *rendererImpl) crateDecider(ctx context.Context, namespace string, plan *pkgaddon.Plan) pkgaddon.CrateDecider {
-	return pkgaddon.NewCrateDecider(ctx, namespace, plan, r.hubReader(), r.installedCrate(ctx))
+	return pkgaddon.NewCrateDecider(ctx, namespace, plan, r.hubReader(ctx), r.installedCrate(ctx))
 }
 
 // installedMemoKey holds, in a request's context, what the cluster holds of
@@ -307,16 +312,40 @@ func (r *rendererImpl) installedCrate(ctx context.Context) crate.InstalledReader
 	}
 }
 
-// hubReader reads the hub vela-core runs on: the cluster's version, and
-// vela-core's own version and feature gates.
-func (r *rendererImpl) hubReader() pkgaddon.HubReader {
+// hubReader reads the hub vela-core runs on: the cluster's version,
+// vela-core's own version and feature gates, and the cluster-info Config.
+func (r *rendererImpl) hubReader(ctx context.Context) pkgaddon.HubReader {
 	return func() (crate.Cluster, crate.Facts, error) {
 		cluster, err := r.hubCluster()
 		if err != nil {
 			return crate.Cluster{}, crate.Facts{}, err
 		}
-		return cluster, crateservice.HubFacts(cluster), nil
+		facts := crateservice.HubFacts(cluster)
+		if facts.ClusterInfo, err = r.clusterInfo(ctx); err != nil {
+			return crate.Cluster{}, crate.Facts{}, err
+		}
+		return cluster, facts, nil
 	}
+}
+
+// withClusterInfo is a copy of pkg, the cached registry package, carrying the
+// hub's facts for its scenarios and templates to read.
+func (r *rendererImpl) withClusterInfo(ctx context.Context, pkg *pkgaddon.InstallPackage) (*pkgaddon.InstallPackage, error) {
+	info, err := r.clusterInfo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := *pkg
+	out.ClusterInfo = info
+	return &out, nil
+}
+
+// clusterInfo returns the injected facts (tests) or the cluster-info Config's.
+func (r *rendererImpl) clusterInfo(ctx context.Context) (map[string]any, error) {
+	if r.clusterInfoFn != nil {
+		return r.clusterInfoFn(ctx)
+	}
+	return clusterinfo.Read(ctx, r.client())
 }
 
 // hubFactsTTL is how long the hub's versions are kept between reads.
@@ -539,7 +568,13 @@ func (r *rendererImpl) clusterFacts(ctx context.Context, req api.AddonRequest, p
 		Plan               *pkgaddon.Plan       `json:"plan,omitempty"`
 		Crates             []*crate.Crate       `json:"crates,omitempty"`
 		Kept               []string             `json:"kept,omitempty"`
+		ClusterInfo        map[string]any       `json:"clusterInfo,omitempty"`
 	}
+	pkg, err := r.withClusterInfo(ctx, pkg)
+	if err != nil {
+		return "", err
+	}
+	facts.ClusterInfo = pkg.ClusterInfo
 	previous, err := pkgaddon.PreviousAddonVersion(ctx, r.client(), pkg.Name, pkg.Version)
 	if err != nil {
 		return "", err
@@ -581,7 +616,7 @@ func (r *rendererImpl) clusterFacts(ctx context.Context, req api.AddonRequest, p
 		}
 		facts.Crates = append(facts.Crates, decided)
 	}
-	if facts.Hub, err = pkgaddon.NewHubContext(r.hubReader()); err != nil {
+	if facts.Hub, err = pkgaddon.NewHubContext(r.hubReader(ctx)); err != nil {
 		return "", err
 	}
 	b, err := json.Marshal(facts) //nolint:musttag // hashed into the cache key, never decoded
@@ -641,8 +676,11 @@ func (r *rendererImpl) fetchPackage(ctx context.Context, req api.AddonRequest) (
 
 // renderPackage renders a fetched addon package for req.
 func (r *rendererImpl) renderPackage(ctx context.Context, req api.AddonRequest, installPkg *pkgaddon.InstallPackage, registryName string) (*api.AddonResult, error) {
-	var err error
 	resolved := installPkg.Version
+	installPkg, err := r.withClusterInfo(ctx, installPkg)
+	if err != nil {
+		return nil, err
+	}
 
 	// Planned before anything else, so bad arguments are refused first; the
 	// planned copy leaves the registry's package as it was.
@@ -669,7 +707,7 @@ func (r *rendererImpl) renderPackage(ctx context.Context, req api.AddonRequest, 
 	if installPkg.PreviousVersion, err = pkgaddon.PreviousAddonVersion(ctx, r.client(), installPkg.Name, installPkg.Version); err != nil {
 		return nil, err
 	}
-	if installPkg.Hub, err = pkgaddon.NewHubContext(r.hubReader()); err != nil {
+	if installPkg.Hub, err = pkgaddon.NewHubContext(r.hubReader(ctx)); err != nil {
 		return nil, err
 	}
 	if err := pkgaddon.ReadPreviousParameters(ctx, r.client(), installPkg, req.Properties); err != nil {

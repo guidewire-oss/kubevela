@@ -94,12 +94,14 @@ type Context struct {
 	AppAnnotations map[string]string `json:"appAnnotations,omitempty"`
 	Cluster        string            `json:"cluster,omitempty"`
 	ClusterVersion *ClusterVersion   `json:"clusterVersion,omitempty"`
-	PublishVersion string            `json:"publishVersion,omitempty"`
-	WorkflowName   string            `json:"workflowName,omitempty"`
-	Revision       string            `json:"revision,omitempty"`
-	ReplicaKey     string            `json:"replicaKey,omitempty"`
-	Custom         map[string]any    `json:"custom,omitempty"`
-	StepName       string            `json:"stepName,omitempty"`
+	// ClusterInfo is the hub's facts; a render for another cluster reads none.
+	ClusterInfo    map[string]any `json:"clusterInfo,omitempty"`
+	PublishVersion string         `json:"publishVersion,omitempty"`
+	WorkflowName   string         `json:"workflowName,omitempty"`
+	Revision       string         `json:"revision,omitempty"`
+	ReplicaKey     string         `json:"replicaKey,omitempty"`
+	Custom         map[string]any `json:"custom,omitempty"`
+	StepName       string         `json:"stepName,omitempty"`
 	// Each runs a workflow step as one pass of a forEach.
 	Each *LoopPass `json:"each,omitempty"`
 	// ComponentType is the type of the workload a trait under test patches.
@@ -329,6 +331,7 @@ func renderApplication(app *v1beta1.Application, defs []*unstructured.Unstructur
 			d.Cluster = c.Cluster
 		}
 		d.ClusterVersion = clusterVersion(c.ClusterVersion)
+		d.ClusterInfo = c.ClusterInfo
 		if c.Namespace != "" {
 			d.Namespace = c.Namespace
 		}

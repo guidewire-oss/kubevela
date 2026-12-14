@@ -61,6 +61,16 @@
 	workflowName: string
 }
 
+// #ClusterInfo is the hub's facts: the properties of the cluster-info Config in
+// vela-system, from its ConfigTemplate and its extension. They describe the hub
+// only, so a render dispatched to another cluster reads them empty, as does a
+// hub that has not described itself. The fields are whatever the template
+// declares, so a read needs a type assertion and a default.
+#ClusterInfo: {
+	// +usage=The hub's facts, from the cluster-info Config; empty when rendering for another cluster
+	clusterInfo: [string]: _
+}
+
 // #ComponentIdentity is what a component or trait render knows about the
 // component being rendered.
 //
@@ -173,6 +183,7 @@ surfaces: {
 		#AppIdentity
 		#DeliveryIdentity
 		#ClusterIdentity
+		#ClusterInfo
 		#ComponentIdentity
 		#PublishedContext
 
@@ -190,6 +201,7 @@ surfaces: {
 		#AppIdentity
 		#DeliveryIdentity
 		#ClusterIdentity
+		#ClusterInfo
 		#PublishedContext
 		#StepIdentity
 
@@ -206,6 +218,7 @@ surfaces: {
 		#AppIdentity
 		#DeliveryIdentity
 		#ClusterIdentity
+		#ClusterInfo
 		#PublishedContext
 		#PolicyIdentity
 
@@ -226,6 +239,7 @@ surfaces: {
 	// no cluster at all.
 	"policy-app": {
 		#AppIdentity
+		#ClusterInfo
 		#PolicyIdentity
 		#PolicyRevisionIdentity
 
@@ -253,6 +267,7 @@ templates: {
 	"workflowstep-template": {
 		#AppIdentity
 		#DeliveryIdentity
+		#ClusterInfo
 		#PublishedContext
 		#StepRun
 

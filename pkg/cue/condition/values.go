@@ -93,7 +93,8 @@ func onlyFields(decls []ast.Decl) error {
 }
 
 // Eval computes the values over the parameters and their schema defaults.
-// A field that reads a parameter still unset is left out.
+// A field that reads a parameter still unset, or a context.clusterInfo field
+// the cluster does not set, is left out.
 func (v *Values) Eval(_ context.Context, in Inputs) (map[string]any, error) {
 	fail := func(err error) (map[string]any, error) {
 		return nil, &Error{Where: v.Where, Field: valuesField, Err: err}
@@ -115,7 +116,7 @@ func (v *Values) Eval(_ context.Context, in Inputs) (map[string]any, error) {
 	if !ok {
 		return fail(errors.New("must be a struct"))
 	}
-	lit.Elts = withoutUnset(lit.Elts, params)
+	lit.Elts = withoutUnset(lit.Elts, in)
 	src, err := format.Node(lit)
 	if err != nil {
 		return fail(err)
@@ -132,8 +133,9 @@ func (v *Values) Eval(_ context.Context, in Inputs) (map[string]any, error) {
 }
 
 // withoutUnset drops every field of decls whose value reads a parameter
-// unset in params, descending into structs.
-func withoutUnset(decls []ast.Decl, params map[string]any) []ast.Decl {
+// unset in in, or a context.clusterInfo field it does not set, descending
+// into structs.
+func withoutUnset(decls []ast.Decl, in Inputs) []ast.Decl {
 	var kept []ast.Decl
 	for _, d := range decls {
 		f, ok := d.(*ast.Field)
@@ -142,17 +144,20 @@ func withoutUnset(decls []ast.Decl, params map[string]any) []ast.Decl {
 			continue
 		}
 		if lit, ok := f.Value.(*ast.StructLit); ok {
-			lit.Elts = withoutUnset(lit.Elts, params)
+			lit.Elts = withoutUnset(lit.Elts, in)
 			kept = append(kept, f)
 			continue
 		}
-		var paths [][]string
+		var params, facts [][]string
 		walkRefs(f.Value, func(*ast.Ident) {}, func(root string, path []string) {
-			if root == RootParameter {
-				paths = append(paths, path)
+			switch {
+			case root == RootParameter:
+				params = append(params, path)
+			case root == RootContext && len(path) > 1 && path[0] == contextClusterInfo:
+				facts = append(facts, path)
 			}
 		})
-		if !unset(paths, params) {
+		if !unset(params, in.Parameter) && !unset(facts, in.Context) {
 			kept = append(kept, f)
 		}
 	}

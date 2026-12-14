@@ -33,6 +33,7 @@ import (
 
 	configv1alpha1 "github.com/oam-dev/kubevela/apis/config.oam.dev/v1alpha1"
 	apitypes "github.com/oam-dev/kubevela/apis/types"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/config/writer"
 	"github.com/oam-dev/kubevela/pkg/utils/common"
 )
@@ -444,4 +445,67 @@ func TestRenderedEndpointError(t *testing.T) {
 	legacy := &ResolvedTemplate{Name: "t", Namespace: "wf-a", Legacy: true, ExpandedWriter: cr.ExpandedWriter}
 	r.Error(RenderedEndpointError(legacy, named("wf-b")), "a legacy ConfigMap was never reviewed: no foreign endpoint, even the one it names")
 	r.NoError(RenderedEndpointError(legacy, named("wf-a")))
+}
+
+// The cluster-info template resolves with its extension unified in and closed to the
+// fields the two declare, so the Config webhook and controller enforce both.
+func TestResolveConfigTemplate_ClusterInfo(t *testing.T) {
+	ctx := context.Background()
+	available := configv1alpha1.ConfigTemplateStatus{Phase: configv1alpha1.ConfigTemplatePhaseAvailable}
+	base := &configv1alpha1.ConfigTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: clusterinfo.Name, Namespace: apitypes.DefaultKubeVelaNS},
+		Spec:       configv1alpha1.ConfigTemplateSpec{Scope: configv1alpha1.ConfigTemplateScopeSystem, Template: "template: parameter: {provider: string, region?: string}"},
+		Status:     available,
+	}
+	ext := func(name, cue string) *configv1alpha1.ConfigTemplate {
+		return &configv1alpha1.ConfigTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: apitypes.DefaultKubeVelaNS, Labels: map[string]string{clusterinfo.LabelExtends: clusterinfo.Name}},
+			Spec:       configv1alpha1.ConfigTemplateSpec{Scope: configv1alpha1.ConfigTemplateScopeSystem, Template: cue},
+			Status:     available,
+		}
+	}
+	resolve := func(t *testing.T, objs ...client.Object) (*ResolvedTemplate, error) {
+		cli := fake.NewClientBuilder().WithScheme(common.Scheme).WithObjects(objs...).Build()
+		tmpl, waiting, err := ResolveConfigTemplate(ctx, cli, &configv1alpha1.ConfigTemplateReference{Name: clusterinfo.Name})
+		require.False(t, waiting)
+		return tmpl, err
+	}
+
+	t.Run("without an extension, unknown fields are refused", func(t *testing.T) {
+		tmpl, err := resolve(t, base)
+		require.NoError(t, err)
+		require.NoError(t, tmpl.CUE.ValidatePropertiesWithCueX(ctx, map[string]interface{}{"provider": "aws"}))
+		require.Error(t, tmpl.CUE.ValidatePropertiesWithCueX(ctx, map[string]interface{}{"provider": "aws", "galaxy": "prod"}))
+	})
+
+	t.Run("an extension's fields are allowed and enforced", func(t *testing.T) {
+		tmpl, err := resolve(t, base, ext("galaxy", `template: parameter: galaxy: "alpha" | "prod"`))
+		require.NoError(t, err)
+		require.NoError(t, tmpl.CUE.ValidatePropertiesWithCueX(ctx, map[string]interface{}{"provider": "aws", "galaxy": "prod"}))
+		require.Error(t, tmpl.CUE.ValidatePropertiesWithCueX(ctx, map[string]interface{}{"provider": "aws", "galaxy": "gamma"}))
+		require.Error(t, tmpl.CUE.ValidatePropertiesWithCueX(ctx, map[string]interface{}{"provider": "aws"}), "galaxy is required")
+		require.Error(t, tmpl.CUE.ValidatePropertiesWithCueX(ctx, map[string]interface{}{"provider": "aws", "galaxy": "prod", "galxy": "prod"}))
+	})
+
+	t.Run("an extension that redeclares a base field fails the resolve", func(t *testing.T) {
+		_, err := resolve(t, base, ext("galaxy", `template: parameter: {galaxy: string, provider: "aws"}`))
+		require.ErrorContains(t, err, "it redeclares provider")
+	})
+
+	t.Run("two extensions fail the resolve", func(t *testing.T) {
+		_, err := resolve(t, base, ext("a", `template: parameter: a: string`), ext("b", `template: parameter: b: string`))
+		require.ErrorContains(t, err, "has 2 extensions")
+	})
+
+	t.Run("other templates are left alone", func(t *testing.T) {
+		plain := &configv1alpha1.ConfigTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: "plain", Namespace: apitypes.DefaultKubeVelaNS},
+			Spec:       configv1alpha1.ConfigTemplateSpec{Template: "template: parameter: {provider: string}"},
+			Status:     available,
+		}
+		cli := fake.NewClientBuilder().WithScheme(common.Scheme).WithObjects(plain, ext("galaxy", `template: parameter: galaxy: string`)).Build()
+		tmpl, _, err := ResolveConfigTemplate(ctx, cli, &configv1alpha1.ConfigTemplateReference{Name: "plain"})
+		require.NoError(t, err)
+		require.Equal(t, plain.Spec.Template, string(tmpl.CUE))
+	})
 }

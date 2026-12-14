@@ -130,9 +130,9 @@ func TestParseConditionsRefuses(t *testing.T) {
 			doc:     `scenarios: "crossplane-2": {when: parameter.verison == "2"}`,
 			wantErr: "addon crossplane: metadata.cue: scenarios.crossplane-2: when: reads parameter.verison, which the parameters do not declare",
 		},
-		"context, which addon conditions cannot read": {
+		"context other than clusterInfo, which addon conditions cannot read": {
 			doc:     `scenarios: x: {when: context.namespace == "x"}`,
-			wantErr: "addon crossplane: metadata.cue: scenarios.x: when: may read only parameter; found context",
+			wantErr: "addon crossplane: metadata.cue: scenarios.x: when: reads context.namespace; may read only context.clusterInfo",
 		},
 		"system.apis, which a parameter replaces": {
 			doc:     `scenarios: x: {when: !system.apis.gateway}`,

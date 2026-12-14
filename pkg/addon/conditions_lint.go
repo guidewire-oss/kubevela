@@ -83,7 +83,7 @@ func lintExample(ctx context.Context, s Scenario, path string) (LintFinding, boo
 	if s.cond == nil {
 		return LintFinding{Severity: LintError, Path: path, Message: "the scenario was not parsed from " + MetadataCUEFileName}, true
 	}
-	holds, err := s.cond.Eval(ctx, condition.Inputs{Parameter: s.Example.Parameter})
+	holds, err := s.cond.Eval(ctx, condition.Inputs{Parameter: s.Example.Parameter, Context: s.Example.Context})
 	if err != nil {
 		var ce *condition.Error
 		msg := err.Error()

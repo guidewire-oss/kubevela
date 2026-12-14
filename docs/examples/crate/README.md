@@ -9,6 +9,9 @@ You can choose the clusters in two ways. Apply an Application of
 `--clusters` or `--cluster-selector` to `vela crate deploy`. Without either,
 the runtime objects go to every cluster, the hub included.
 
+To install lines by the hub's provider, region or other facts rather than by
+cluster, see [crate-cluster-info](../crate-cluster-info/README.md).
+
 ## Enabling the feature
 
 `EnableCrateComponent` is off by default:

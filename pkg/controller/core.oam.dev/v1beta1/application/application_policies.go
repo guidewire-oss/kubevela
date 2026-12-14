@@ -54,6 +54,7 @@ import (
 	"github.com/oam-dev/kubevela/pkg/appfile"
 	"github.com/oam-dev/kubevela/pkg/auth"
 	"github.com/oam-dev/kubevela/pkg/config"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	common2 "github.com/oam-dev/kubevela/pkg/controller/common"
 	"github.com/oam-dev/kubevela/pkg/crate/naming"
 	velaprocess "github.com/oam-dev/kubevela/pkg/cue/process"
@@ -636,7 +637,7 @@ func (h *AppHandler) renderPolicy(ctx monitorContext.Context, app *v1beta1.Appli
 // renderPolicyCUETemplate compiles and executes the policy CUE template.
 // newPolicyProcessContext builds the context an Application-scoped policy template renders with.
 // Admission builds its view of that context from the same function (policyContextShape).
-func newPolicyProcessContext(goCtx context.Context, app *v1beta1.Application, appRevisionName, policyName, policyType string, versionMetadata *v1beta1.PolicyVersionMetadata) wfprocess.Context {
+func newPolicyProcessContext(goCtx context.Context, app *v1beta1.Application, appRevisionName, policyName, policyType string, versionMetadata *v1beta1.PolicyVersionMetadata, clusterInfo map[string]interface{}) wfprocess.Context {
 	var revisionName string
 	var revision int64
 	var revisionHash string
@@ -655,6 +656,7 @@ func newPolicyProcessContext(goCtx context.Context, app *v1beta1.Application, ap
 		AppAnnotations:  oam.FilterInternalMetadata(app.Annotations),
 		PublishVersion:  app.Annotations[oam.AnnotationPublishVersion],
 		Ctx:             goCtx,
+		ClusterInfo:     clusterInfo,
 	})
 	pCtx.PushData(velaprocess.ContextAppComponents, app.Spec.Components)
 	pCtx.PushData(velaprocess.ContextAppWorkflow, app.Spec.Workflow)
@@ -690,7 +692,11 @@ func (h *AppHandler) renderPolicyCUETemplate(ctx monitorContext.Context, app *v1
 		appRevisionName = h.currentAppRev.Name
 	}
 
-	pCtx := newPolicyProcessContext(runtimeCtx, app, appRevisionName, policyName, policyType, versionMetadata)
+	facts, err := clusterinfo.Read(ctx.GetContext(), h.Client)
+	if err != nil {
+		return cue.Value{}, err
+	}
+	pCtx := newPolicyProcessContext(runtimeCtx, app, appRevisionName, policyName, policyType, versionMetadata, facts)
 
 	// Substitute $(context...) expressions in the policy's properties before the
 	// template compiles.

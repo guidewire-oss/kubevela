@@ -270,3 +270,20 @@ func TestNewContextAppNamespace(t *testing.T) {
 	assert.Equal(t, "team-a", read(ContextData{AppName: "shop", CompName: "redis", Namespace: "team-a-prod", AppNamespace: "team-a"}))
 	assert.Equal(t, "team-a", read(ContextData{AppName: "shop", CompName: "redis", Namespace: "team-a"}))
 }
+
+// The facts describe the hub, so only a render for the hub reads them.
+func TestNewContextClusterInfo(t *testing.T) {
+	read := func(data ContextData) map[string]interface{} {
+		c, err := NewContext(data).BaseContextFile()
+		assert.NoError(t, err)
+		v := cuecontext.New().CompileString(c)
+		out := map[string]interface{}{}
+		assert.NoError(t, v.LookupPath(value.FieldPath("context", ContextClusterInfo)).Decode(&out))
+		return out
+	}
+	facts := map[string]interface{}{"provider": "aws", "region": "us-east-1"}
+	assert.Equal(t, facts, read(ContextData{AppName: "shop", ClusterInfo: facts}))
+	assert.Equal(t, facts, read(ContextData{AppName: "shop", Cluster: types.ClusterLocalName, ClusterInfo: facts}))
+	assert.Equal(t, map[string]interface{}{}, read(ContextData{AppName: "shop", Cluster: "eu-1", ClusterInfo: facts}), "a spoke reads no hub facts")
+	assert.Equal(t, map[string]interface{}{}, read(ContextData{AppName: "shop"}), "a hub that has not described itself")
+}

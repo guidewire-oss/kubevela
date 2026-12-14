@@ -22,9 +22,19 @@ import (
 	"maps"
 	"strings"
 
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/crate"
 	"github.com/oam-dev/kubevela/pkg/cue/condition"
 )
+
+// clusterInfoOf is the facts pkg reads as context.clusterInfo: empty when it
+// was given none.
+func clusterInfoOf(pkg *InstallPackage) map[string]any {
+	if pkg.ClusterInfo == nil {
+		return map[string]any{}
+	}
+	return pkg.ClusterInfo
+}
 
 // Plan is what one enable or upgrade of an addon installs and requires, for
 // the arguments it was given. The only values it carries are its crates'
@@ -127,7 +137,7 @@ func PlanAddon(ctx context.Context, pkg *InstallPackage, args map[string]any) (*
 		return p, nil
 	}
 
-	in := condition.Inputs{Parameter: args}
+	in := condition.Inputs{Parameter: args, Context: map[string]any{clusterinfo.ContextKey: clusterInfoOf(pkg)}}
 	p.Scenarios = map[string]bool{}
 	for _, name := range sortedKeys(c.Scenarios) {
 		s := c.Scenarios[name]

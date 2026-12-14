@@ -224,6 +224,19 @@ func TestHandle_MutuallyExclusivePropertiesIsDenied(t *testing.T) {
 	assert.Contains(t, string(resp.Result.Message), "mutually exclusive")
 }
 
+// The cluster-info Config is read by every render, so its properties are inline.
+func TestHandle_ClusterInfoPropertiesFromIsDenied(t *testing.T) {
+	h := newHandler()
+	from := &configv1alpha1.PropertiesReference{SecretRef: configv1alpha1.SecretKeySelector{Name: "facts"}}
+	cfg := &configv1alpha1.Config{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster-info", Namespace: "vela-system"},
+		Spec:       configv1alpha1.ConfigSpec{PropertiesFrom: from},
+	}
+	resp := h.Handle(context.TODO(), newRequest(t, admissionv1.Create, metav1.GroupVersionResource(configGVR), cfg))
+	assert.False(t, resp.Allowed)
+	assert.Contains(t, string(resp.Result.Message), "config cluster-info must set spec.properties")
+}
+
 // The mutual-exclusivity check must short-circuit before template resolution, so it
 // denies even when the referenced template doesn't exist (no cluster lookup needed).
 func TestHandle_MutuallyExclusivePropertiesIsDeniedBeforeTemplateResolution(t *testing.T) {

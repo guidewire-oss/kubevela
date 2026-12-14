@@ -16,16 +16,6 @@ limitations under the License.
 
 package placement
 
-const (
-	// ClusterIdentityConfigMapName is the well-known name of the ConfigMap
-	// that stores cluster identity labels for definition placement.
-	ClusterIdentityConfigMapName = "vela-cluster-identity"
-
-	// ClusterIdentityNamespace is the namespace where the cluster identity
-	// ConfigMap is expected to be found.
-	ClusterIdentityNamespace = "vela-system"
-)
-
 // Operator represents a comparison operator for label matching.
 type Operator string
 

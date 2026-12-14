@@ -36,6 +36,7 @@ import (
 	configv1alpha1 "github.com/oam-dev/kubevela/apis/config.oam.dev/v1alpha1"
 	"github.com/oam-dev/kubevela/pkg/auth"
 	legacyconfig "github.com/oam-dev/kubevela/pkg/config"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	icontext "github.com/oam-dev/kubevela/pkg/config/context"
 	velacue "github.com/oam-dev/kubevela/pkg/cue"
 	"github.com/oam-dev/kubevela/pkg/features"
@@ -88,6 +89,9 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 
 	if obj.Spec.Properties != nil && obj.Spec.PropertiesFrom != nil {
 		return admission.Denied(fmt.Sprintf("%s (requestUID=%s)", legacyconfig.ErrMutuallyExclusiveProperties, req.UID))
+	}
+	if obj.Spec.PropertiesFrom != nil && clusterinfo.Is(client.ObjectKeyFromObject(obj)) {
+		return admission.Denied(fmt.Sprintf("%s (requestUID=%s)", clusterinfo.ErrPropertiesFrom, req.UID))
 	}
 
 	asController := h.ControllerUser != "" && req.UserInfo.Username == h.ControllerUser

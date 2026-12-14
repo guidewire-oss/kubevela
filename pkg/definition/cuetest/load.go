@@ -41,6 +41,7 @@ import (
 	"github.com/oam-dev/kubevela/apis/types"
 	"github.com/oam-dev/kubevela/pkg/addon"
 	"github.com/oam-dev/kubevela/pkg/appfile"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/crate"
 	cuedefinition "github.com/oam-dev/kubevela/pkg/cue/definition"
 	"github.com/oam-dev/kubevela/pkg/cue/definition/health"
@@ -352,6 +353,9 @@ func scenarioCase(file, dir string, pkg *addon.InstallPackage, name string) (*Ca
 	c.Generated = true
 	if ex := pkg.Conditions.Scenarios[name].Example; ex != nil {
 		c.Input.Parameter = ex.Parameter
+		if facts, ok := ex.Context[clusterinfo.ContextKey].(map[string]any); ok {
+			c.AddonFacts = &AddonFacts{ClusterInfo: facts}
+		}
 	} else {
 		c.failure = "scenarios." + name + ": example is required: a parameter set under which the scenario holds"
 	}

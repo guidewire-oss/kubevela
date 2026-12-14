@@ -1973,6 +1973,7 @@ func TestRenderedPolicySurfaceMatchesTheRender(t *testing.T) {
 		"clusterVersion": "clusterVersion.major",
 		"appLabels":      `appLabels["team"]`,
 		"appAnnotations": `appAnnotations["owner"]`,
+		"clusterInfo":    `clusterInfo["region"]`,
 	}
 	skip := map[string]bool{"custom": true}
 
@@ -1995,6 +1996,7 @@ func TestRenderedPolicySurfaceMatchesTheRender(t *testing.T) {
 		Namespace:       "drift-ns",
 		AppRevisionName: "drift-app-v3",
 		AppLabels:       map[string]string{"team": "platform"},
+		ClusterInfo:     map[string]interface{}{"region": "eu-west-1"},
 		// publishVersion and workflowName reach the render from annotations, and
 		// clusterVersion from the control-plane default, so the fixture supplies
 		// all three. An empty result then means the render path dropped the field,
@@ -2406,6 +2408,7 @@ func TestWorkflowStepTemplateSurfaceMatchesTheRender(t *testing.T) {
 		"appLabels":      `appLabels["team"]`,
 		"appAnnotations": `appAnnotations["owner"]`,
 		"custom":         `custom.region`,
+		"clusterInfo":    `clusterInfo.region`,
 	}
 	var lines []string
 	for _, f := range readable {
@@ -2428,7 +2431,10 @@ func TestWorkflowStepTemplateSurfaceMatchesTheRender(t *testing.T) {
 		},
 	}}
 	goCtx := context.WithValue(context.Background(), oam.PolicyAdditionalContextKey, map[string]interface{}{"region": "eu-west"})
-	pCtx := process.NewContext(WorkflowContextData(goCtx, app, "drift-app-v3"))
+	// The controller adds the appfile's facts to the workflow context it builds.
+	data := WorkflowContextData(goCtx, app, "drift-app-v3")
+	data.ClusterInfo = map[string]interface{}{"region": "eu-west-1"}
+	pCtx := process.NewContext(data)
 	wfprocess.NewStepRunTimeMeta().Fill(pCtx, []wfprocess.StepMetaKV{
 		wfprocess.WithName("probe-step"),
 		wfprocess.WithSessionID("step-id-1"),

@@ -29,6 +29,7 @@ import (
 
 	common2 "github.com/oam-dev/kubevela/apis/core.oam.dev/common"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/crate"
 	"github.com/oam-dev/kubevela/pkg/crate/defkitcrate"
 	crateservice "github.com/oam-dev/kubevela/pkg/crate/service"
@@ -149,6 +150,10 @@ func NewCLIHubReader(ctx context.Context, cli client.Client, config *rest.Config
 				published[name] = state == "true"
 			}
 		}
+		info, err := clusterinfo.Read(ctx, cli)
+		if err != nil {
+			return crate.Cluster{}, crate.Facts{}, err
+		}
 		return cluster, crate.Facts{
 			VelaVersion:       cluster.VelaVersion,
 			KubernetesVersion: cluster.KubernetesVersion.GitVersion,
@@ -157,6 +162,7 @@ func NewCLIHubReader(ctx context.Context, cli client.Client, config *rest.Config
 				on, known := published[name]
 				return on, known
 			},
+			ClusterInfo: info,
 		}, nil
 	}
 }

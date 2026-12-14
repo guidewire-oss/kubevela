@@ -44,6 +44,7 @@ import (
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1alpha1"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/cue/nesting"
 	"github.com/oam-dev/kubevela/pkg/cue/process"
 	"github.com/oam-dev/kubevela/pkg/multicluster"
@@ -71,7 +72,8 @@ type addonCueTemplateRender struct {
 // outputs render with: parameter, and context with metadata (metadata.yaml),
 // addon (namespace, targetVersion, and previousVersion, previousParameters
 // and previousScenarios after a change), cluster (kubernetesVersion and
-// velaVersion) and system (featureGates). A semantic version is {semver,
+// velaVersion), system (featureGates) and clusterInfo (the cluster-info
+// Config's properties, empty when the hub has none). A semantic version is {semver,
 // major, minor, patch}; any other version is {semver} alone. Each part that can be unknown is absent then, so a
 // template guards it before reading inside it, in a nested if, since CUE's
 // && does not short-circuit:
@@ -80,7 +82,7 @@ type addonCueTemplateRender struct {
 //		if context.addon.previousVersion.major < 2 {...}
 //	}
 //
-// metadata.cue's scenarios read none of it.
+// metadata.cue's scenarios read none of it but clusterInfo.
 func (a addonCueTemplateRender) formatContext() (string, error) {
 	args := a.inputArgs
 	if args == nil {
@@ -112,6 +114,7 @@ func (a addonCueTemplateRender) formatContext() (string, error) {
 	if cluster := a.addon.Hub.clusterContext(); len(cluster) > 0 {
 		contextInfo["cluster"] = cluster
 	}
+	contextInfo[clusterinfo.ContextKey] = clusterInfoOf(a.addon)
 	contextJSON, err := json.Marshal(contextInfo)
 	if err != nil {
 		return "", err

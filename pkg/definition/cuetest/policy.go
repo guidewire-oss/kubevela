@@ -87,6 +87,7 @@ func RenderPolicy(s Subject, in Input) (*Rendered, error) {
 		return nil, err
 	}
 	af.AppRevisionName = or(c.AppRevision, app.Name+"-v1")
+	af.ClusterInfo = c.ClusterInfo
 	if c.Custom != nil {
 		// Where an Application-scoped policy's output.ctx is carried.
 		af.Context = context.WithValue(af.Context, oam.PolicyAdditionalContextKey, c.Custom)

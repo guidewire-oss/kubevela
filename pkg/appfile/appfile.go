@@ -243,6 +243,11 @@ type Appfile struct {
 	// though nothing were known of it.
 	PolicyContext *ctxschema.View
 
+	// ClusterInfo is the hub's facts, the cluster-info Config's properties,
+	// read once when the appfile is parsed. Templates rendered for the hub read
+	// them as context.clusterInfo.
+	ClusterInfo map[string]interface{}
+
 	Debug bool
 }
 
@@ -1098,6 +1103,7 @@ func GenerateContextDataFromAppFile(appfile *Appfile, wlName string) velaprocess
 		SourceTemplates:      map[string]string{},
 		SourceSensitivePaths: map[string][]string{},
 		SourceCacheStore:     appfile.SourceCacheStore,
+		ClusterInfo:          appfile.ClusterInfo,
 	}
 	if data.SourceCacheStore == nil {
 		data.SourceCacheStore = sources.NewSecretSourceCacheStore(appfile.KubeClient)

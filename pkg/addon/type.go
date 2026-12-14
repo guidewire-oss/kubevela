@@ -103,6 +103,11 @@ type InstallPackage struct {
 	// could not be.
 	Hub *HubContext `json:"-"`
 
+	// ClusterInfo is the hub's facts, the cluster-info Config's properties,
+	// which scenarios, crate parameters and templates read as
+	// context.clusterInfo. Nil reads as a cluster with no facts.
+	ClusterInfo map[string]any `json:"-"`
+
 	// PreviousParameters and PreviousScenarios are the parameters and
 	// scenarios the addon's most recent parameter change came from; nil on a
 	// fresh install.

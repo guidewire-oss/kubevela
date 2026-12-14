@@ -81,6 +81,12 @@ helm install --create-namespace -n vela-system kubevela kubevela/vela-core --wai
 | `workflow.httpDeny.defaultConfig.denyHosts`             | Default deny hostnames                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `["metadata.google.internal"]`                                     |
 | `workflow.httpDeny.defaultConfig.denyCIDRs`             | Default deny CIDRs and addresses                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | `["169.254.0.0/16","fe80::/10","fd00:ec2::254","100.100.100.200"]` |
 
+### Cluster info parameters
+
+| Name                                | Description                                                                                                                                                                                                        | Value  |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------ |
+| `clusterInfo.installConfigTemplate` | Install the cluster-info ConfigTemplate. A Config named cluster-info made from it in vela-system is read as context.clusterInfo by crates, addons, definitions and DefKit placement. No Config is installed. | `true` |
+
 ### KubeVela Helm cache parameters
 
 | Name                      | Description                                                                                                                                                                                               | Value       |

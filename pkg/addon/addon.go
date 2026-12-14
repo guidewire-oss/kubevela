@@ -57,6 +57,7 @@ import (
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
 	"github.com/oam-dev/kubevela/pkg/config"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/cue/nesting"
 	"github.com/oam-dev/kubevela/pkg/definition"
 	"github.com/oam-dev/kubevela/pkg/multicluster"
@@ -927,6 +928,11 @@ func (h *Installer) enableAddon(ctx context.Context, addon *InstallPackage) (str
 	h.addon = addon
 	if h.schedulingErr != nil {
 		return "", errors.Wrap(h.schedulingErr, "invalid addon scheduling args")
+	}
+	if h.cli != nil {
+		if addon.ClusterInfo, err = clusterinfo.Read(ctx, h.cli); err != nil {
+			return "", err
+		}
 	}
 	addon, err = PlanFor(ctx, addon, h.args)
 	if err != nil {

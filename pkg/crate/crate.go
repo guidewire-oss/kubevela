@@ -138,10 +138,28 @@ type Crate struct {
 	Condition *condition.File
 	// Requirements are _crate.cue's system block.
 	Requirements Requirements
+	// RequiredContext is _crate.cue's context.required: the context.clusterInfo
+	// fields the crate cannot install without.
+	RequiredContext []string
 	// Disabled is a literal enabled: false in _crate.cue.
 	Disabled bool
 	// decided records that Decide has run.
 	decided bool
+}
+
+// ReadsClusterInfo reports whether deciding the crate reads context.clusterInfo:
+// it requires context fields, or an enabled condition reads them. Install.ClusterInfo
+// need only be read for such a crate.
+func (c *Crate) ReadsClusterInfo() bool {
+	if len(c.RequiredContext) > 0 || (c.Condition != nil && c.Condition.ReadsClusterInfo()) {
+		return true
+	}
+	for _, l := range c.Lines {
+		if l.Condition != nil && l.Condition.ReadsClusterInfo() {
+			return true
+		}
+	}
+	return false
 }
 
 // NeedsDecide reports whether the crate has an enabled condition that Decide
