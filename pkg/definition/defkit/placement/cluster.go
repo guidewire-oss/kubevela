@@ -18,69 +18,34 @@ package placement
 
 import (
 	"context"
+	"fmt"
+	"sort"
+	"strings"
 
-	"github.com/pkg/errors"
-	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 )
 
-// GetClusterLabels retrieves the cluster identity labels from the well-known
-// ConfigMap in the vela-system namespace.
+// ClusterLabels returns the labels placement matches against: the cluster's
+// facts, the properties of the cluster-info Config in vela-system, as strings.
+// A fact that is a struct or a list is not a label and is left out.
 //
-// The ConfigMap is expected to be named "vela-cluster-identity" and contain
-// labels as key-value pairs in its Data field.
-//
-// Returns an empty map (not an error) if the ConfigMap does not exist,
-// allowing definitions without placement constraints to work on any cluster.
-func GetClusterLabels(ctx context.Context, c client.Client) (map[string]string, error) {
-	cm := &corev1.ConfigMap{}
-	key := types.NamespacedName{
-		Name:      ClusterIdentityConfigMapName,
-		Namespace: ClusterIdentityNamespace,
+// Returns an empty map (not an error) when the cluster has no cluster-info
+// Config, so definitions without placement constraints work on any cluster.
+func ClusterLabels(ctx context.Context, c client.Reader) (map[string]string, error) {
+	facts, err := clusterinfo.Read(ctx, c)
+	if err != nil {
+		return nil, err
 	}
-
-	if err := c.Get(ctx, key, cm); err != nil {
-		if apierrors.IsNotFound(err) {
-			// ConfigMap doesn't exist - return empty labels
-			// This allows definitions without placement constraints to work
-			return map[string]string{}, nil
+	labels := make(map[string]string, len(facts))
+	for k, v := range facts {
+		switch v.(type) {
+		case string, bool, float64, int, int64:
+			labels[k] = fmt.Sprint(v)
 		}
-		return nil, errors.Wrapf(err, "failed to get cluster identity ConfigMap %s/%s",
-			ClusterIdentityNamespace, ClusterIdentityConfigMapName)
 	}
-
-	if cm.Data == nil {
-		return map[string]string{}, nil
-	}
-
-	// Return a copy to prevent mutation
-	labels := make(map[string]string, len(cm.Data))
-	for k, v := range cm.Data {
-		labels[k] = v
-	}
-
 	return labels, nil
-}
-
-// ClusterLabelsExist checks if the cluster identity ConfigMap exists.
-// This can be used to warn users that cluster labels are not configured.
-func ClusterLabelsExist(ctx context.Context, c client.Client) (bool, error) {
-	cm := &corev1.ConfigMap{}
-	key := types.NamespacedName{
-		Name:      ClusterIdentityConfigMapName,
-		Namespace: ClusterIdentityNamespace,
-	}
-
-	if err := c.Get(ctx, key, cm); err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		return false, errors.Wrapf(err, "failed to check cluster identity ConfigMap")
-	}
-
-	return true, nil
 }
 
 // FormatClusterLabels returns a formatted string representation of cluster labels
@@ -89,15 +54,14 @@ func FormatClusterLabels(labels map[string]string) string {
 	if len(labels) == 0 {
 		return "(no labels)"
 	}
-
-	result := ""
-	first := true
-	for k, v := range labels {
-		if !first {
-			result += ", "
-		}
-		result += k + "=" + v
-		first = false
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
 	}
-	return result
+	sort.Strings(keys)
+	pairs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		pairs = append(pairs, k+"="+labels[k])
+	}
+	return strings.Join(pairs, ", ")
 }

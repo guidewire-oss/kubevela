@@ -404,7 +404,7 @@ func (o *crateDeployOptions) localApplication(ctx context.Context, cli client.Cl
 
 	var cluster pkgcrate.Cluster
 	var facts pkgcrate.Facts
-	if parsed.NeedsDecide() || parsed.HasRequirements() {
+	if parsed.NeedsDecide() || parsed.HasRequirements() || parsed.ReadsClusterInfo() {
 		hub := o.hub
 		if hub == nil {
 			hub = pkgaddon.NewCLIHubReader(ctx, cli, o.config)
@@ -421,7 +421,7 @@ func (o *crateDeployOptions) localApplication(ctx context.Context, cli client.Cl
 	if err != nil {
 		return nil, err
 	}
-	in := pkgcrate.Install{Parameters: params, Lines: o.lineSelection(), Namespace: o.namespace, Cluster: cluster}
+	in := pkgcrate.Install{Parameters: params, Lines: o.lineSelection(), Namespace: o.namespace, Cluster: cluster, ClusterInfo: facts.ClusterInfo}
 	owned, err := cratesvc.RenderInstall(ctx, parsed, installed, in, place, func() pkgcrate.Facts { return facts })
 	if err != nil {
 		return nil, err

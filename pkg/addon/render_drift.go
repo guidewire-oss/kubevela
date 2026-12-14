@@ -80,9 +80,9 @@ type DriftInputs struct {
 	Hub HubReader
 }
 
-// RenderDrift is how the hub has changed since an addon last rendered. A
-// scenario reads only parameters, so a change to the hub re-renders the
-// templates and leaves the plan as it is.
+// RenderDrift is how the hub's versions and feature gates have changed since
+// an addon last rendered. A scenario reads none of them, so such a change
+// re-renders the templates and leaves the plan as it is.
 type RenderDrift struct {
 	Changes []FactChange `json:"changes"`
 	// Unmet is the requirements the hub no longer meets, which fail the

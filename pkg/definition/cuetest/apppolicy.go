@@ -23,10 +23,15 @@ import (
 
 	upstreamcuex "github.com/kubevela/pkg/cue/cuex"
 	cuexruntime "github.com/kubevela/pkg/cue/cuex/runtime"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	configv1alpha1 "github.com/oam-dev/kubevela/apis/config.oam.dev/v1alpha1"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	appctrl "github.com/oam-dev/kubevela/pkg/controller/core.oam.dev/v1beta1/application"
 	"github.com/oam-dev/kubevela/pkg/oam"
 )
@@ -103,8 +108,12 @@ func RenderApplicationPolicy(s Subject, in Input) (*RenderedApplicationPolicy, e
 	}
 	restoreVersion := useClusterVersion(c.ClusterVersion)
 	defer restoreVersion()
+	cli, err := clusterInfoClient(c.ClusterInfo)
+	if err != nil {
+		return nil, err
+	}
 
-	out, result, err := appctrl.RenderApplicationPolicy(ctx, fake.NewClientBuilder().Build(), appctrl.ApplicationPolicyRender{
+	out, result, err := appctrl.RenderApplicationPolicy(ctx, cli, appctrl.ApplicationPolicyRender{
 		App:         app,
 		AppRevision: or(c.AppRevision, app.Name+"-v1"),
 		Policy:      v1beta1.AppPolicy{Name: or(c.PolicyName, "test-policy"), Type: s.Name, Properties: props},
@@ -129,4 +138,28 @@ func RenderApplicationPolicy(s Subject, in Input) (*RenderedApplicationPolicy, e
 		return nil, fmt.Errorf("reading the Application: %w", err)
 	}
 	return r, nil
+}
+
+// clusterInfoClient is the cluster an Application-scoped policy renders
+// against: one holding a cluster-info Config with facts, when there are any.
+func clusterInfoClient(facts map[string]any) (client.Client, error) {
+	if facts == nil {
+		return fake.NewClientBuilder().Build(), nil
+	}
+	raw, err := json.Marshal(facts)
+	if err != nil {
+		return nil, fmt.Errorf("context.clusterInfo: %w", err)
+	}
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	if err := configv1alpha1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	cfg := &configv1alpha1.Config{
+		ObjectMeta: metav1.ObjectMeta{Name: clusterinfo.Name, Namespace: clusterinfo.Namespace()},
+		Spec:       configv1alpha1.ConfigSpec{Properties: &runtime.RawExtension{Raw: raw}},
+	}
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(cfg).Build(), nil
 }

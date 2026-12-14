@@ -313,13 +313,13 @@ func TestHubClusterIsReadOnceAMinute(t *testing.T) {
 
 	minor = 32
 	now = now.Add(59 * time.Second)
-	cluster, _, err := r.hubReader()()
+	cluster, _, err := r.hubReader(context.Background())()
 	require.NoError(t, err)
 	assert.Equal(t, "v1.31.0", cluster.KubernetesVersion.GitVersion, "within the minute")
 	assert.Equal(t, 1, reads)
 
 	now = now.Add(time.Second)
-	cluster, _, err = r.hubReader()()
+	cluster, _, err = r.hubReader(context.Background())()
 	require.NoError(t, err)
 	assert.Equal(t, "v1.32.0", cluster.KubernetesVersion.GitVersion, "a minute on")
 	assert.Equal(t, 2, reads)
@@ -335,9 +335,9 @@ func TestHubClusterDoesNotKeepAFailedRead(t *testing.T) {
 		}
 		return icHub()
 	}}
-	_, _, err := r.hubReader()()
+	_, _, err := r.hubReader(context.Background())()
 	assert.ErrorIs(t, err, errICBoom)
-	cluster, _, err := r.hubReader()()
+	cluster, _, err := r.hubReader(context.Background())()
 	require.NoError(t, err)
 	assert.Equal(t, "v1.31.0", cluster.KubernetesVersion.GitVersion)
 	assert.Equal(t, 2, reads)

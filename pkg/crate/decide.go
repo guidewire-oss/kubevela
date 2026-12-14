@@ -26,6 +26,7 @@ import (
 	"cuelang.org/go/cue"
 	cueerrors "cuelang.org/go/cue/errors"
 
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/crate/naming"
 	"github.com/oam-dev/kubevela/pkg/cue/condition"
 	"github.com/oam-dev/kubevela/pkg/oam"
@@ -75,6 +76,9 @@ type Install struct {
 	// Namespace is where the definitions install.
 	Namespace string
 	Cluster   Cluster
+	// ClusterInfo is the hub's facts, the cluster-info Config's properties,
+	// read as context.clusterInfo. Nil reads as a cluster with no facts.
+	ClusterInfo map[string]any
 }
 
 // conditionScope is what a crate's enabled may read: its own parameters and
@@ -113,10 +117,18 @@ func decide(ctx context.Context, c *Crate, in Install, compiler condition.Compil
 	if err != nil {
 		return err
 	}
+	facts := in.ClusterInfo
+	if facts == nil {
+		facts = map[string]any{}
+	}
+	if missing := clusterinfo.Missing(facts, c.RequiredContext); len(missing) > 0 {
+		return fmt.Errorf("crate %s requires context fields %v but they are not set", c.Name, missing)
+	}
 	base := map[string]any{
-		"crate":     map[string]any{"name": c.Name, "version": c.Version},
-		"namespace": in.Namespace,
-		"cluster":   in.Cluster,
+		"crate":                map[string]any{"name": c.Name, "version": c.Version},
+		"namespace":            in.Namespace,
+		"cluster":              in.Cluster,
+		clusterinfo.ContextKey: facts,
 	}
 	inputs := condition.Inputs{Parameter: params, Context: base}
 

@@ -18,6 +18,7 @@ package crate
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -83,6 +84,11 @@ func ParseCrate(fsys fs.FS) (*Crate, error) {
 		return nil, fmt.Errorf("parse crate: %w", err)
 	}
 
+	requiredContext, err := readRequiredContext(fsys, "_crate.cue")
+	if err != nil {
+		return nil, fmt.Errorf("parse crate: %w", err)
+	}
+
 	typ, err := readCrateType(fsys, "_crate.cue")
 	if err != nil {
 		return nil, fmt.Errorf("parse crate: %w", err)
@@ -139,8 +145,40 @@ func ParseCrate(fsys fs.FS) (*Crate, error) {
 
 	return &Crate{
 		Name: name, Version: version, Type: typ, DefKit: defkit, Placement: place, FromPolicy: fromPolicy, Warnings: warnings, Auxiliary: auxiliary, KStatus: tierKStatus, Lines: lines,
-		Parameters: params, Condition: crateCond, Disabled: !crateEnabled, Requirements: reqs,
+		Parameters: params, Condition: crateCond, Disabled: !crateEnabled, Requirements: reqs, RequiredContext: requiredContext,
 	}, nil
+}
+
+// readRequiredContext reads _crate.cue's optional context block. Its one key,
+// required, lists the context.clusterInfo fields the crate needs.
+func readRequiredContext(fsys fs.FS, p string) ([]string, error) {
+	field, exists, err := lookupCUEField(fsys, p, "context")
+	if err != nil || !exists {
+		return nil, err
+	}
+	raw, err := field.MarshalJSON()
+	if err != nil {
+		return nil, fmt.Errorf("%s: context: %w", p, err)
+	}
+	var block struct {
+		Required []string `json:"required"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&block); err != nil {
+		return nil, fmt.Errorf("%s: context takes required, a list of context.clusterInfo fields: %w", p, err)
+	}
+	seen := map[string]bool{}
+	for i, f := range block.Required {
+		switch {
+		case f == "":
+			return nil, fmt.Errorf("%s: context.required[%d] is empty", p, i)
+		case seen[f]:
+			return nil, fmt.Errorf("%s: context.required lists %s twice", p, f)
+		}
+		seen[f] = true
+	}
+	return block.Required, nil
 }
 
 // ParseCrateDir reads a crate from a local directory. It is the

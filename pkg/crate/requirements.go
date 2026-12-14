@@ -53,6 +53,9 @@ type Facts struct {
 	// FeatureGates are vela-core's gates by name, on or off; nil when
 	// unknown.
 	FeatureGates map[string]bool
+	// ClusterInfo is the cluster-info Config's properties, what a condition
+	// reads as context.clusterInfo; nil reads as a cluster with no facts.
+	ClusterInfo map[string]any
 }
 
 func (r Requirements) empty() bool {

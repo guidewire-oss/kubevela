@@ -1,0 +1,20 @@
+apiVersion: core.oam.dev/v1beta1
+kind: ComponentDefinition
+metadata:
+  name: bucket
+spec:
+  workload:
+    type: autodetects.core.oam.dev
+  schematic:
+    cue:
+      template: |
+        output: {
+          apiVersion: "v1"
+          kind:       "ConfigMap"
+          metadata: name: context.name
+          data: {
+            store:  "s3"
+            region: *context.clusterInfo.region | "unknown"
+          }
+        }
+        parameter: {}

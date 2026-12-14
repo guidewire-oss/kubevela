@@ -183,7 +183,7 @@ var policyContextFields = sync.OnceValues(func() (map[string]bool, error) {
 		},
 	}
 	pCtx := newPolicyProcessContext(context.Background(), app, "app-v1", "p", "p",
-		&v1beta1.PolicyVersionMetadata{DefinitionRevisionName: "p-v1", Revision: 1, RevisionHash: "h"})
+		&v1beta1.PolicyVersionMetadata{DefinitionRevisionName: "p-v1", Revision: 1, RevisionHash: "h"}, nil)
 	base, err := pCtx.BaseContextFile()
 	if err != nil {
 		return nil, err

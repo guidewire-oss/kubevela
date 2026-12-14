@@ -34,7 +34,7 @@ func TestPolicyProcessContextPublishVersion(t *testing.T) {
 		Name: "shop", Namespace: "team-a",
 		Annotations: map[string]string{oam.AnnotationPublishVersion: "v7"},
 	}}
-	pCtx := newPolicyProcessContext(context.Background(), app, "shop-v3", "audit", "audit", nil)
+	pCtx := newPolicyProcessContext(context.Background(), app, "shop-v3", "audit", "audit", nil, nil)
 	file, err := pCtx.BaseContextFile()
 	require.NoError(t, err)
 

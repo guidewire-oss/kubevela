@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	configv1alpha1 "github.com/oam-dev/kubevela/apis/config.oam.dev/v1alpha1"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/common"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	pkgaddon "github.com/oam-dev/kubevela/pkg/addon"
@@ -160,7 +161,8 @@ func TestICClusterFacts(t *testing.T) {
 	})
 	t.Run("definition use that cannot be read", func(t *testing.T) {
 		r := &rendererImpl{clusterFn: icHub, cli: icClient(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, app := obj.(*v1beta1.Application); app {
+			switch obj.(type) {
+			case *v1beta1.Application, *configv1alpha1.Config:
 				return c.Get(ctx, key, obj, opts...)
 			}
 			return errICBoom

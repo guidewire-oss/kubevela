@@ -45,6 +45,7 @@ import (
 	"github.com/oam-dev/kubevela/apis/types"
 	"github.com/oam-dev/kubevela/pkg/auth"
 	"github.com/oam-dev/kubevela/pkg/component"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/cue/definition"
 	"github.com/oam-dev/kubevela/pkg/definition/celexpr"
 	"github.com/oam-dev/kubevela/pkg/definition/inherit"
@@ -138,6 +139,9 @@ func (p *Parser) GenerateAppFileFromApp(ctx context.Context, app *v1beta1.Applic
 
 	appFile := newAppFile(app)
 	appFile.KubeClient = p.client
+	if err := p.readClusterInfo(ctx, appFile); err != nil {
+		return nil, err
+	}
 	if err := p.parseSources(ctx, appFile); err != nil {
 		return nil, errors.Wrap(err, "failed to parseSources")
 	}
@@ -169,6 +173,17 @@ func (p *Parser) GenerateAppFileFromApp(ctx context.Context, app *v1beta1.Applic
 	}
 
 	return appFile, nil
+}
+
+// readClusterInfo reads the hub's facts once for every template the appfile
+// renders.
+func (p *Parser) readClusterInfo(ctx context.Context, af *Appfile) error {
+	info, err := clusterinfo.Read(ctx, p.client)
+	if err != nil {
+		return err
+	}
+	af.ClusterInfo = info
+	return nil
 }
 
 func newAppFile(app *v1beta1.Application) *Appfile {
@@ -276,6 +291,9 @@ func (p *Parser) generateAppFileFromRevision(ctx context.Context, appRev *v1beta
 		auth.CarryIdentity(runsAs, &appfile.app.ObjectMeta)
 	}
 	appfile.KubeClient = p.client
+	if err := p.readClusterInfo(ctx, appfile); err != nil {
+		return nil, err
+	}
 	appfile.AppRevision = appRev
 	appfile.AppRevisionName = appRev.Name
 	appfile.AppRevisionHash = appRev.Labels[oam.LabelAppRevisionHash]

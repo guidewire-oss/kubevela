@@ -78,6 +78,9 @@ type Scope struct {
 	// condition reads must exist in it, and its defaults fill what the inputs
 	// leave out.
 	Parameters *cue.Value
+	// Context, when set, is the context fields a condition may read: a read
+	// of another, or of context as a whole, is refused.
+	Context []string
 }
 
 // Inputs are the values a condition is evaluated with.
@@ -170,8 +173,9 @@ func newExpression(where string, expr ast.Expr, scope Scope) (*Expression, error
 }
 
 // Eval evaluates the expression over the parameters and their schema
-// defaults. A term that reads a parameter still unset is false; the rest of
-// the expression still counts.
+// defaults. A term that reads a parameter still unset, or a context.clusterInfo
+// field the cluster does not set, is false; the rest of the expression still
+// counts.
 func (e *Expression) Eval(_ context.Context, in Inputs) (bool, error) {
 	fail := func(err error) (bool, error) {
 		return false, &Error{Where: e.Where, Field: whenField, Source: e.Source, Err: err}
@@ -189,7 +193,7 @@ func (e *Expression) Eval(_ context.Context, in Inputs) (bool, error) {
 	if err != nil {
 		return fail(err)
 	}
-	src, err := format.Node(falsifyUnset(expr, in.Parameter))
+	src, err := format.Node(falsifyUnset(expr, in))
 	if err != nil {
 		return fail(err)
 	}
@@ -205,6 +209,15 @@ type File struct {
 	src     string
 	imports []string
 	params  *cue.Value
+	// clusterInfo records that the file reads context.clusterInfo, or context
+	// whole, which holds it.
+	clusterInfo bool
+}
+
+// ReadsClusterInfo reports whether evaluating the file reads context.clusterInfo,
+// so a caller reads the cluster's facts only for a file that needs them.
+func (f *File) ReadsClusterInfo() bool {
+	return f.clusterInfo
 }
 
 // ParseFile parses a CUE file deciding by field, and checks its imports and
@@ -237,12 +250,34 @@ func ParseFile(name, src, field string, scope Scope) (*File, error) {
 	if err := checkReads(f, scope, importNames); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
-	return &File{Name: name, Field: field, src: src, imports: imports, params: scope.Parameters}, nil
+	return &File{Name: name, Field: field, src: src, imports: imports, params: scope.Parameters, clusterInfo: readsContextField(f, contextClusterInfo)}, nil
+}
+
+// readsContextField reports whether n reads context.<field>, or reads context
+// in a way that is not a static path, which may reach it.
+func readsContextField(n ast.Node, field string) bool {
+	reads := false
+	unresolved := 0
+	walkRefs(n, func(id *ast.Ident) {
+		if id.Name == RootContext {
+			unresolved++
+		}
+	}, func(root string, path []string) {
+		if root != RootContext {
+			return
+		}
+		unresolved--
+		if path[0] == field {
+			reads = true
+		}
+	})
+	return reads || unresolved > 0
 }
 
 // Eval evaluates the file and reports its field's value, and whether the file
 // sets the field at all. A file that imports needs compiler. In every field,
-// a term that reads a parameter still unset is false.
+// a term that reads a parameter still unset, or a context.clusterInfo field the
+// cluster does not set, is false.
 func (f *File) Eval(ctx context.Context, in Inputs, compiler Compiler) (value bool, present bool, err error) {
 	if in.Parameter, err = withDefaults(f.params, in.Parameter); err != nil {
 		return false, false, fmt.Errorf("%s: %w", f.Name, err)
@@ -255,7 +290,7 @@ func (f *File) Eval(ctx context.Context, in Inputs, compiler Compiler) (value bo
 	if err != nil {
 		return false, false, err
 	}
-	falsifyUnsetFields(parsed.Decls, in.Parameter)
+	falsifyUnsetFields(parsed.Decls, in)
 	parsed.Decls = withoutField(parsed.Decls, systemField)
 	body, err := format.Node(parsed)
 	if err != nil {
@@ -318,7 +353,38 @@ func checkReads(n ast.Node, scope Scope, importNames map[string]bool) error {
 			}
 		}
 	}
-	return nil
+	return checkContextReads(n, scope)
+}
+
+// checkContextReads refuses a read of a context field scope.Context does not
+// list, and a read of context that is not a static path to one.
+func checkContextReads(n ast.Node, scope Scope) error {
+	if scope.Context == nil {
+		return nil
+	}
+	allowed := map[string]bool{}
+	for _, f := range scope.Context {
+		allowed[f] = true
+	}
+	var err error
+	unresolved := 0
+	walkRefs(n, func(id *ast.Ident) {
+		if id.Name == RootContext && id.Node == nil {
+			unresolved++
+		}
+	}, func(root string, path []string) {
+		if root != RootContext {
+			return
+		}
+		unresolved--
+		if err == nil && !allowed[path[0]] {
+			err = fmt.Errorf("reads context.%s; may read only context.%s", strings.Join(path, "."), strings.Join(scope.Context, ", context."))
+		}
+	})
+	if err == nil && unresolved > 0 {
+		err = fmt.Errorf("reads context as a whole; may read only context.%s", strings.Join(scope.Context, ", context."))
+	}
+	return err
 }
 
 // walkRefs calls ref for every identifier used as a reference (not a label or
@@ -492,25 +558,33 @@ func concrete(v cue.Value) any {
 	return x
 }
 
-// falsifyUnset returns expr with every term that reads an unset parameter
-// replaced by false. A term is an operand of && or ||, through parentheses;
-// the input nodes are not changed.
-func falsifyUnset(expr ast.Expr, params map[string]any) ast.Expr {
+// contextClusterInfo is the context field holding the cluster's facts. A
+// cluster may not describe itself, so a read of a fact it does not set is
+// treated as a read of an unset parameter.
+const contextClusterInfo = "clusterInfo"
+
+// falsifyUnset returns expr with every term that reads an unset parameter, or
+// an unset context.clusterInfo field, replaced by false. A term is an operand
+// of && or ||, through parentheses; the input nodes are not changed.
+func falsifyUnset(expr ast.Expr, in Inputs) ast.Expr {
 	switch x := expr.(type) {
 	case *ast.ParenExpr:
-		return &ast.ParenExpr{X: falsifyUnset(x.X, params)}
+		return &ast.ParenExpr{X: falsifyUnset(x.X, in)}
 	case *ast.BinaryExpr:
 		if x.Op == token.LAND || x.Op == token.LOR {
-			return &ast.BinaryExpr{X: falsifyUnset(x.X, params), Op: x.Op, Y: falsifyUnset(x.Y, params)}
+			return &ast.BinaryExpr{X: falsifyUnset(x.X, in), Op: x.Op, Y: falsifyUnset(x.Y, in)}
 		}
 	}
-	var paths [][]string
+	var params, facts [][]string
 	walkRefs(expr, func(*ast.Ident) {}, func(root string, path []string) {
-		if root == RootParameter {
-			paths = append(paths, path)
+		switch {
+		case root == RootParameter:
+			params = append(params, path)
+		case root == RootContext && len(path) > 1 && path[0] == contextClusterInfo:
+			facts = append(facts, path)
 		}
 	})
-	if unset(paths, params) {
+	if unset(params, in.Parameter) || unset(facts, in.Context) {
 		return ast.NewBool(false)
 	}
 	return expr
@@ -518,7 +592,7 @@ func falsifyUnset(expr ast.Expr, params map[string]any) ast.Expr {
 
 // falsifyUnsetFields applies falsifyUnset to every field value in decls,
 // descending into structs.
-func falsifyUnsetFields(decls []ast.Decl, params map[string]any) {
+func falsifyUnsetFields(decls []ast.Decl, in Inputs) {
 	for _, d := range decls {
 		fd, ok := d.(*ast.Field)
 		if !ok || fd.Value == nil {
@@ -526,10 +600,10 @@ func falsifyUnsetFields(decls []ast.Decl, params map[string]any) {
 		}
 		switch v := fd.Value.(type) {
 		case *ast.StructLit:
-			falsifyUnsetFields(v.Elts, params)
+			falsifyUnsetFields(v.Elts, in)
 		case *ast.ListLit:
 		default:
-			fd.Value = falsifyUnset(v, params)
+			fd.Value = falsifyUnset(v, in)
 		}
 	}
 }

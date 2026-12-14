@@ -1,0 +1,17 @@
+# Adds a field to the cluster-info template. At most one ConfigTemplate may
+# carry the label, in vela-system, and it may only add fields: one that
+# redeclares clusterName, provider, region or accountId is refused.
+apiVersion: config.oam.dev/v1alpha1
+kind: ConfigTemplate
+metadata:
+  name: cluster-info-galaxy
+  namespace: vela-system
+  labels:
+    config.oam.dev/extends: cluster-info
+spec:
+  scope: system
+  template: |
+    template: parameter: {
+      // +usage=The galaxy the cluster belongs to
+      galaxy: "alpha" | "beta" | "prod"
+    }

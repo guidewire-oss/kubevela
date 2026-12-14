@@ -25,11 +25,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	configv1alpha1 "github.com/oam-dev/kubevela/apis/config.oam.dev/v1alpha1"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/common"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/pkg/features"
 	"github.com/oam-dev/kubevela/pkg/oam"
+	common2 "github.com/oam-dev/kubevela/pkg/utils/common"
 )
 
 func TestRenderApplicationPolicyAppliesItsOutput(t *testing.T) {
@@ -154,6 +158,33 @@ output: {}
 	require.Equal(t, int64(3), result.Revision)
 	require.Equal(t, "abc123", result.RevisionHash)
 	require.Same(t, def, result.PolicyDefinitionUsed)
+}
+
+// An Application-scoped policy renders on the hub, so it reads the hub's facts.
+func TestRenderApplicationPolicyReadsClusterInfo(t *testing.T) {
+	facts := &configv1alpha1.Config{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster-info", Namespace: "vela-system"},
+		Spec:       configv1alpha1.ConfigSpec{Properties: &runtime.RawExtension{Raw: []byte(`{"provider":"aws","region":"us-east-1"}`)}},
+	}
+	def := &v1beta1.PolicyDefinition{
+		ObjectMeta: metav1.ObjectMeta{Name: "placer"},
+		Spec: v1beta1.PolicyDefinitionSpec{Scope: v1beta1.ApplicationScope, Schematic: &common.Schematic{CUE: &common.CUE{Template: `
+parameter: {}
+output: labels: "platform.io/region": *context.clusterInfo.region | "unknown"
+`}}},
+	}
+	render := func(objs ...client.Object) map[string]string {
+		cli := fake.NewClientBuilder().WithScheme(common2.Scheme).WithObjects(objs...).Build()
+		out, _, err := RenderApplicationPolicy(context.Background(), cli, ApplicationPolicyRender{
+			App:        &v1beta1.Application{ObjectMeta: metav1.ObjectMeta{Name: "shop", Namespace: "team-a"}},
+			Policy:     v1beta1.AppPolicy{Name: "place", Type: "placer"},
+			Definition: def,
+		})
+		require.NoError(t, err)
+		return out.Labels
+	}
+	require.Equal(t, "us-east-1", render(facts)["platform.io/region"])
+	require.Equal(t, "unknown", render()["platform.io/region"], "a hub without facts")
 }
 
 func TestRenderApplicationPolicyRequiresADefinition(t *testing.T) {

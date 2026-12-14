@@ -19,17 +19,19 @@ package v1alpha1
 import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	"github.com/oam-dev/kubevela/pkg/controller/config.oam.dev/v1alpha1/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/controller/config.oam.dev/v1alpha1/config"
 	"github.com/oam-dev/kubevela/pkg/controller/config.oam.dev/v1alpha1/configtemplate"
 	"github.com/oam-dev/kubevela/pkg/controller/config.oam.dev/v1alpha1/migration"
 	controller "github.com/oam-dev/kubevela/pkg/controller/core.oam.dev"
 )
 
-// Setup config management controllers, and the startup migration sweep when the
+// Setup config management controllers, the one restarting Applications when the
+// cluster's facts change, and the startup migration sweep when the
 // AutoMigrateLegacyConfigs gate is on.
 func Setup(mgr ctrl.Manager, args controller.Args) error {
 	for _, setup := range []func(ctrl.Manager, controller.Args) error{
-		configtemplate.Setup, config.Setup, migration.Setup,
+		configtemplate.Setup, config.Setup, clusterinfo.Setup, migration.Setup,
 	} {
 		if err := setup(mgr, args); err != nil {
 			return err

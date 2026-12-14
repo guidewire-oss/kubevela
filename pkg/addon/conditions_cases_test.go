@@ -65,8 +65,12 @@ func TestParseConditionsRefusesMalformedBlocks(t *testing.T) {
 			wantErr: "scenarios.flux.example.parameter must be a struct",
 		},
 		"an unknown example field": {
-			doc:     `scenarios: flux: {when: true, example: context: {}}`,
-			wantErr: `scenarios.flux.example: unknown field "context"`,
+			doc:     `scenarios: flux: {when: true, example: values: {}}`,
+			wantErr: `scenarios.flux.example: unknown field "values"`,
+		},
+		"an example context field other than clusterInfo": {
+			doc:     `scenarios: flux: {when: true, example: context: namespace: {}}`,
+			wantErr: `scenarios.flux.example.context: unknown field "namespace"`,
 		},
 		"dependencies that are not a list": {
 			doc:     `dependencies: {name: "fluxcd"}`,

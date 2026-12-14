@@ -76,6 +76,45 @@ func TestContextReachesTheRender(t *testing.T) {
 	}
 }
 
+// A template reads the hub's facts as context.clusterInfo, and reads none
+// when rendered for another cluster.
+func TestContextClusterInfoReachesTheRender(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "d.cue", `d: type: "component"
+template: {
+	output: {
+		apiVersion: "v1"
+		kind:       "ConfigMap"
+		data: provider: *context.clusterInfo.provider | "none"
+	}
+	parameter: {}
+}`)
+	write(t, dir, "a_test.cue", `import "vela/test"
+
+hub: test.#ComponentRender & {
+	definition: "d"
+	context: clusterInfo: {provider: "aws", region: "us-east-1"}
+	expect: output: data: provider: "aws"
+}
+spoke: test.#ComponentRender & {
+	definition: "d"
+	context: {cluster: "eu-1", clusterInfo: provider: "aws"}
+	expect: output: data: provider: "none"
+}
+undescribed: test.#ComponentRender & {
+	definition: "d"
+	expect: output: data: provider: "none"
+}
+`)
+	suites, err := Load(dir)
+	require.NoError(t, err)
+	require.NoError(t, suites[0].Err)
+	require.Len(t, suites[0].Cases, 3)
+	for _, c := range suites[0].Cases {
+		require.Empty(t, c.Run(), c.Name)
+	}
+}
+
 func TestContextErrors(t *testing.T) {
 	cases := map[string]struct {
 		test, context, err string

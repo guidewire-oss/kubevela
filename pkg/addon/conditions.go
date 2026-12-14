@@ -30,6 +30,7 @@ import (
 	"cuelang.org/go/cue/parser"
 	"k8s.io/apimachinery/pkg/util/validation"
 
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/crate/naming"
 	"github.com/oam-dev/kubevela/pkg/cue/condition"
 )
@@ -84,10 +85,12 @@ func (s Scenario) Title() string {
 	return s.Label
 }
 
-// ScenarioExample is a parameter set under which the scenario holds. Lint
-// checks it; nothing installs from it.
+// ScenarioExample is a parameter set, and the hub's facts as
+// context.clusterInfo, under which the scenario holds. Lint checks it;
+// nothing installs from it.
 type ScenarioExample struct {
 	Parameter map[string]any `json:"parameter,omitempty"`
+	Context   map[string]any `json:"context,omitempty"`
 }
 
 // Conditional is what every entry carries: where it was written and the
@@ -150,7 +153,8 @@ type failFunc func(format string, args ...any) error
 // ParseConditions reads metadata.cue without evaluating anything. Only a
 // scenario's when and the values of a crate's parameters are expressions;
 // they may read parameter, checked against parameterSrc (the addon's
-// parameter file). Everything else is static data.
+// parameter file), and context.clusterInfo, the hub's facts. Everything else
+// is static data.
 func ParseConditions(addonName, src, parameterSrc string) (*Conditions, error) {
 	fail := func(format string, args ...any) error {
 		return fmt.Errorf("addon %s: %s: %s", addonName, MetadataCUEFileName, fmt.Sprintf(format, args...))
@@ -192,7 +196,7 @@ func ParseConditions(addonName, src, parameterSrc string) (*Conditions, error) {
 	if err != nil {
 		return nil, fail("parameter.cue: %v", err)
 	}
-	scope := condition.Scope{Roots: []string{condition.RootParameter}, Parameters: &schema}
+	scope := condition.Scope{Roots: []string{condition.RootParameter, condition.RootContext}, Parameters: &schema, Context: []string{clusterinfo.ContextKey}}
 	if c.Scenarios, err = readScenarios(addonName, data, whens, scope, fail); err != nil {
 		return nil, err
 	}
@@ -478,6 +482,20 @@ func readExample(v any, path string, fail failFunc) (*ScenarioExample, error) {
 				return nil, fail("%s.example.parameter must be a struct", path)
 			}
 			ex.Parameter = p
+		case "context":
+			c, ok := m[k].(map[string]any)
+			if !ok {
+				return nil, fail("%s.example.context must be a struct", path)
+			}
+			for field, v := range c {
+				if field != clusterinfo.ContextKey {
+					return nil, fail("%s.example.context: unknown field %q; a scenario reads context.%s only", path, field, clusterinfo.ContextKey)
+				}
+				if _, ok := v.(map[string]any); !ok {
+					return nil, fail("%s.example.context.%s must be a struct", path, field)
+				}
+			}
+			ex.Context = c
 		case "apis":
 			return nil, fail("%s.example.apis: a scenario cannot read the cluster's APIs; read a parameter instead", path)
 		default:

@@ -132,6 +132,7 @@ func RenderCrate(dir string, in CrateInput) (*RenderedCrate, error) {
 		Deprecated:            in.DeprecatedLines,
 		DeprecatedDefinitions: in.DeprecatedDefinitions,
 		Cluster:               cluster,
+		ClusterInfo:           facts.ClusterInfo,
 	}, nil, func() crate.Facts { return facts })
 	if err != nil {
 		return nil, err

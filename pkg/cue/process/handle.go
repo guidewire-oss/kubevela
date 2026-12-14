@@ -61,7 +61,10 @@ type ContextData struct {
 	AppAnnotations map[string]string
 
 	ClusterVersion types.ClusterVersion
-	Output         interface{}
+	// ClusterInfo is the hub's facts, the cluster-info Config's properties.
+	// They describe the hub only, so a render for another cluster reads none.
+	ClusterInfo map[string]interface{}
+	Output      interface{}
 }
 
 // SourceCacheWriteMeta carries identity and lifetime metadata stamped onto a
@@ -197,10 +200,20 @@ func NewContext(data ContextData) process.Context {
 	ctx.PushData(ContextAppRevisionNum, revNum)
 	ctx.PushData(ContextCluster, data.Cluster)
 	ctx.PushData(ContextClusterVersion, parseClusterVersion(data.ClusterVersion))
+	ctx.PushData(ContextClusterInfo, hubClusterInfo(data))
 	if data.Output != nil {
 		ctx.PushData(OutputFieldName, data.Output)
 	}
 	return ctx
+}
+
+// hubClusterInfo is data's cluster-info for a render on the hub, and empty for
+// a render dispatched to another cluster, which the facts do not describe.
+func hubClusterInfo(data ContextData) map[string]interface{} {
+	if (data.Cluster != "" && data.Cluster != types.ClusterLocalName) || data.ClusterInfo == nil {
+		return map[string]interface{}{}
+	}
+	return data.ClusterInfo
 }
 
 func parseClusterVersion(cv types.ClusterVersion) map[string]interface{} {

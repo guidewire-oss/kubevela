@@ -30,6 +30,7 @@ import (
 
 	configv1alpha1 "github.com/oam-dev/kubevela/apis/config.oam.dev/v1alpha1"
 	apitypes "github.com/oam-dev/kubevela/apis/types"
+	"github.com/oam-dev/kubevela/pkg/config/clusterinfo"
 	"github.com/oam-dev/kubevela/pkg/config/writer"
 	"github.com/oam-dev/kubevela/pkg/cue/script"
 )
@@ -233,8 +234,42 @@ func ResolveConfigTemplate(ctx context.Context, cli client.Client, ref *configv1
 		tmpl = templateOfConfigMap(ref.Name, cm)
 		tmpl.CUE = script.CUE(cm.Data[SaveTemplateKey])
 	}
+	if clusterinfo.Is(client.ObjectKey{Namespace: tmpl.Namespace, Name: tmpl.Name}) {
+		if tmpl.CUE, err = withClusterInfoExtension(ctx, cli, tmpl.CUE); err != nil {
+			return nil, false, err
+		}
+	}
 	tmpl.ExpandedWriter = expandedWriterOf(ctx, tmpl.CUE)
 	return tmpl, false, nil
+}
+
+// withClusterInfoExtension is base, the cluster-info template, with its
+// extension's parameter unified in and the parameter closed to the fields the
+// two declare. Every reader resolves the template here, so the Config webhook and
+// the Config controller enforce the same schema.
+func withClusterInfoExtension(ctx context.Context, cli client.Client, base script.CUE) (script.CUE, error) {
+	baseVal, err := base.ParseToTemplateValueWithCueX(ctx)
+	if err != nil {
+		return "", fmt.Errorf("config template %s/%s: %w", clusterinfo.Namespace(), clusterinfo.Name, err)
+	}
+	ext, err := clusterinfo.Extension(ctx, cli)
+	if err != nil {
+		return "", err
+	}
+	var extParam cue.Value
+	var extName string
+	if ext != nil {
+		extVal, err := script.CUE(ext.Spec.Template).ParseToTemplateValueWithCueX(ctx)
+		if err != nil {
+			return "", fmt.Errorf("config template %s/%s: %w", ext.Namespace, ext.Name, err)
+		}
+		extParam, extName = extVal.LookupPath(cue.ParsePath("template.parameter")), ext.Name
+	}
+	combined, err := clusterinfo.Combine(string(base), baseVal.LookupPath(cue.ParsePath("template.parameter")), extParam, extName)
+	if err != nil {
+		return "", err
+	}
+	return script.CUE(combined), nil
 }
 
 // TemplateScopeOf is ResolveConfigTemplate without the CUE: name, namespace, stored scope,

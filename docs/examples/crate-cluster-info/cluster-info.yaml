@@ -1,0 +1,16 @@
+# The hub's facts. vela-core reads the Config of this name in vela-system as
+# context.clusterInfo. The chart installs its template, cluster-info.
+apiVersion: config.oam.dev/v1alpha1
+kind: Config
+metadata:
+  name: cluster-info
+  namespace: vela-system
+spec:
+  templateRef:
+    name: cluster-info
+  properties:
+    clusterName: prod-east
+    provider: aws
+    region: us-east-1
+    accountId: "123456789012"
+    galaxy: prod

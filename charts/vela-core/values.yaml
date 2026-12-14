@@ -95,6 +95,13 @@ workflow:
         - 100.100.100.200
 
 
+## @section Cluster info parameters
+
+## @param clusterInfo.installConfigTemplate Install the cluster-info ConfigTemplate. A Config named cluster-info made from it in vela-system is read as context.clusterInfo by crates, addons, definitions and DefKit placement. No Config is installed.
+clusterInfo:
+  installConfigTemplate: true
+
+
 ## @section KubeVela Helm cache parameters
 
 ## @param helmCache.maxBytes Maximum number of bytes to keep in the Helm chart cache. Tune this down on memory-constrained deployments (the default 256MiB can be a quarter of a 1Gi container). Set to 0 to use the built-in default.

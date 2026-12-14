@@ -291,7 +291,8 @@ func NewCrateResolver(ctx context.Context, fetch crate.ModuleFetcher, compile cr
 
 // HubReader reads what deciding a crate and checking its requirements need of
 // the hub: the cluster a condition reads as context.cluster, and the facts
-// requirements are checked against.
+// requirements are checked against, with the cluster-info a condition reads
+// as context.clusterInfo.
 type HubReader func() (crate.Cluster, crate.Facts, error)
 
 // NewCrateDecider settles an inline crate's enabled conditions over the
@@ -323,22 +324,23 @@ func newCrateDecider(ctx context.Context, namespace string, plan *Plan, hub HubR
 		lines, members := plan.CrateSelection(c.Name)
 		params := plan.CrateParameters(c.Name)
 		given := lines != nil || members != nil || params != nil
-		if !c.NeedsDecide() && !given && !c.HasRequirements() {
+		needsDecide := c.NeedsDecide() || c.ReadsClusterInfo()
+		if !needsDecide && !given && !c.HasRequirements() {
 			return c, nil
 		}
 		var cluster crate.Cluster
 		var facts crate.Facts
-		if c.NeedsDecide() || c.HasRequirements() {
+		if needsDecide || c.HasRequirements() {
 			var err error
 			if cluster, facts, err = hub(); err != nil {
 				return nil, err
 			}
 		}
 		decided := c
-		if c.NeedsDecide() || given {
+		if needsDecide || given {
 			var err error
 			in := crate.Install{Namespace: namespace, Parameters: params, Lines: lines, Definitions: members, Deprecated: plan.CrateDeprecated(c.Name),
-				DeprecatedDefinitions: plan.CrateDeprecatedDefinitions(c.Name), Cluster: cluster}
+				DeprecatedDefinitions: plan.CrateDeprecatedDefinitions(c.Name), Cluster: cluster, ClusterInfo: facts.ClusterInfo}
 			if decided, err = crate.Decide(ctx, c, in, velacuex.ConditionCompiler.Get()); err != nil {
 				return nil, err
 			}

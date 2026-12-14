@@ -355,7 +355,7 @@ func applyModule(ctx context.Context, c common.Args, streams util.IOStreams, mod
 		// Fetch cluster labels if there's any placement to check
 		if hasAnyPlacement {
 			var labelErr error
-			clusterLabels, labelErr = placement.GetClusterLabels(ctx, k8sClient)
+			clusterLabels, labelErr = placement.ClusterLabels(ctx, k8sClient)
 			if labelErr != nil {
 				streams.Infof("Warning: Could not fetch cluster labels: %v\n", labelErr)
 				streams.Infof("Placement constraints will not be enforced.\n\n")

@@ -1,0 +1,13 @@
+apiVersion: core.oam.dev/v1beta1
+kind: Application
+metadata:
+  name: cloud-storage
+  namespace: default
+spec:
+  components:
+    - name: cloud-storage
+      type: crate
+      properties:
+        crate: cloud-storage
+        registry: crates
+        version: "1.0.0"
